@@ -213,6 +213,39 @@ ifconfig lo1 2>/dev/null | grep -q "127.0.1.1" && bad "lo1 address still present
 if route -n get -net 10.99.0.0/24 >/dev/null 2>&1; then bad "route still present"; else ok "static route removed"; fi
 
 echo
+echo "== T13: privilege separation structure =="
+PARENT_PID=$(ps -axo pid,uid,command | grep "omnidd" | grep -v grep | awk '$2 == 0 {print $1}' | head -1)
+CHILD_PID=$(ps -axo pid,uid,command | grep "omnidd" | grep -v grep | awk '$2 != 0 {print $1}' | head -1)
+[ -n "$PARENT_PID" ] && ok "privileged parent (uid 0) running" || bad "no root parent process"
+[ -n "$CHILD_PID" ] && ok "child process running" || bad "no child process"
+CHILD_UID=$(ps -o uid= -p "$CHILD_PID" 2>/dev/null | tr -d ' ')
+[ "$CHILD_UID" != "0" ] && [ -n "$CHILD_UID" ] && ok "child dropped privileges (uid $CHILD_UID)" || bad "child still root"
+
+echo
+echo "== T14: parent respawns a crashed child =="
+kill -9 "$CHILD_PID" && ok "child killed" || bad "kill child failed"
+sleep 5
+if $OMNID status >/dev/null 2>&1; then ok "daemon answering after child crash (respawned)"; else bad "daemon dead after child crash"; fi
+NEW_CHILD=$(ps -axo pid,uid,command | grep "omnidd" | grep -v grep | awk '$2 != 0 {print $1}' | head -1)
+[ -n "$NEW_CHILD" ] && ok "unprivileged child running again" || bad "no child after respawn"
+
+echo
+echo "== T15: child exits when the parent dies (no orphan) =="
+PARENT_PID=$(ps -axo pid,uid,command | grep "omnidd" | grep -v grep | awk '$2 == 0 {print $1}' | head -1)
+# SIGTERM (what rcctl stop sends): the supervisor must forward it down
+# the tree; the child must exit via its liveness ping.
+kill "$PARENT_PID" && ok "supervisor terminated" || bad "kill supervisor failed"
+sleep 4
+if ps -axo pid,uid,command | grep "omnidd" | grep -v grep >/dev/null 2>&1; then
+    bad "orphaned omnidd processes remain after parent death"
+else
+    ok "no orphaned processes (child exited via liveness ping)"
+fi
+rcctl start omnid 2>/dev/null
+sleep 2
+$OMNID status >/dev/null 2>&1 && ok "daemon restarted cleanly" || bad "daemon did not restart"
+
+echo
 echo "== summary =="
 echo "PASS: $PASS  FAIL: $FAIL"
 echo

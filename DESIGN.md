@@ -1,10 +1,11 @@
-# omnid — design (v0.2)
+# omnid — design (v0.3)
 
 A transactional, unified control plane for OpenBSD: one canonical config
 file, atomic works-or-reverts commits, health-verified applies, verified
 rollback with an escalation ladder, continuous drift enforcement
-(kqueue watcher + audit), and adapters for pf, interfaces, and static
-routes. `mgd`-shaped, built on OpenBSD primitives.
+(kqueue watcher + audit), adapters for pf, interfaces, and static
+routes, and OpenSSH-style privilege separation. `mgd`-shaped, built on
+OpenBSD primitives.
 
 ## The five requirements (from the product discussion, Nov 2026)
 
@@ -87,6 +88,59 @@ file to itself). The authoritative committed blob is now
 the watcher reverts (with the hand copy stashed to quarantine, so a
 human edit is never lost — adopt it via `omnid load <stash>` +
 `commit`).
+
+## Privilege separation (v0.3)
+
+Three processes, arranged around the key OpenBSD semantics that **pledge
+and unveil are inherited across `fork()` and can only be tightened**:
+
+```
+supervisor (root, unpledged; only fork/waitpid/reap)
+└─ server-parent (root; forked from clean supervisor, THEN pledged)
+    pledged: stdio rpath wpath exec proc inet route unix
+    unveil:  /dev/pf and /dev/null are the ONLY writable paths
+└─ child (_omnid user; forked from clean server-parent, THEN hardened)
+    pledged: stdio rpath wpath cpath unix flock fattr
+             — NO exec, NO inet, NO route
+    unveil:  only /etc/omnid and /var/omnid (plus /dev/null, /dev/log)
+```
+
+**Why the tree is shaped this way:** the child is forked from the
+server-parent *before* the parent pledges/unveils — a child forked from
+an already-hardened process inherits its locked-down set and could
+never establish the child's wider unveil (the first respawn attempt
+died at `setuid`: privilege drop requires the `setid` promise). So
+respawning is a supervisor concern: when the child dies, the
+server-parent (which served it over a socketpair) exits too, and the
+supervisor forks a fresh, clean server-parent, which forks a clean
+child. Crash-rate limiting lives in the supervisor.
+
+**Threat model:**
+- All untrusted parsing — TOML, client JSON, tool output — happens in
+  the child, which **cannot exec anything** (no `exec` promise, no
+  `/sbin` in its unveil). A memory-corruption bug in any parser can
+  crash the child but cannot run code.
+- The parent accepts only typed, field-validated messages — never raw
+  argv. `PrivReq` validation enforces: interface names
+  `[a-z0-9]{1,15}`, paths strictly under `/var/omnid/` with no `..`,
+  addresses parsed as IPv4, descriptions printable-ASCII and never
+  flag-leading, MTU bounds. Everything else is rejected and logged.
+- The parent's unveil makes `/dev/pf` and `/dev/null` its only
+  writable paths: **a compromised parent cannot rewrite the committed
+  config or the artifacts it loads** — worst case is network
+  misconfiguration by loading artifacts it was told to load.
+- The child drops to `_omnid` (created by install.sh); the data
+  directories are owned by that user, so the child manages all store
+  state (history, WAL, pending, artifacts) without privilege.
+- The commit-confirm guarantee is preserved across child crashes:
+  the pending deadline is on disk, and the respawned child re-arms
+  it during startup.
+
+**Signal lifecycle:** the supervisor forwards SIGTERM down the tree
+(async-signal-safe handler: `kill()` + `_exit(0)`); the child pings the
+parent every second and exits when the parent dies, so rcctl stop never
+orphans anything. The client socket is 0600 owned by `_omnid`; root
+clients connect by bypassing DAC checks.
 
 ## Adapters (v0.2)
 
@@ -196,10 +250,10 @@ recorded so later versions do not rediscover them:
   and content-check every cycle; content comparison (not events) is
   the real drift detector, and the daemon's own writes compare equal.
 
-## Deliberately NOT in v0.2
+## Deliberately NOT in v0.3
 
-- privsep split (front/back daemon processes; today: one root process
-  with pledge+unveil active from boot)
 - interface routes (`-iface`), /32 host routes, rdomain management
 - bgpd/iked adapters (imsg/`*ctl` live push for minimal-action applies)
 - YANG/OpenConfig, gNMI northbound, HA config sync
+- supervisor is unpledged (documented compromise: it only forks, reaps,
+  and chowns; OpenSSH's listener makes the same tradeoff)

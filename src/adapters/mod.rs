@@ -15,9 +15,6 @@ pub mod route;
 
 // pf stays in src/pf.rs (v0.1 layout) and is treated as the third adapter.
 
-pub const IFCONFIG: &str = "/sbin/ifconfig";
-pub const ROUTE: &str = "/sbin/route";
-
 /// Dependency-ordered apply: interfaces -> routes -> pf.
 /// `old` is the config the system most recently reflected (committed
 /// config for a commit; the failed candidate when reverting a failure).

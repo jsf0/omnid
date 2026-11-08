@@ -12,9 +12,14 @@
 //!   used for verified reverts
 
 use crate::model::Config;
+use crate::ops;
 use crate::sys;
 use std::path::Path;
 
+/// Legacy reference path: /etc/pf.conf is a symlink to the managed
+/// boot artifact. The CHILD cannot read /etc (unveil), so all code
+/// reads the artifact path directly; this constant documents the
+/// system-visible name only.
 pub const BOOT_PF: &str = "/etc/pf.conf";
 
 fn one_or_many(items: &[String]) -> String {
@@ -71,7 +76,7 @@ pub fn generate(cfg: &Config, txn_id: &str) -> String {
 pub fn validate(text: &str, tmpdir: &Path) -> Result<(), String> {
     let p = tmpdir.join("validate.conf");
     sys::atomic_write(&p, text, 0o600)?;
-    let (code, _out, err) = sys::run(sys::PFCTL, &["-n", "-f", &p.to_string_lossy()])?;
+    let (code, _out, err) = ops::get().pf_validate(&p.to_string_lossy())?;
     if code == 0 {
         Ok(())
     } else {
@@ -84,7 +89,7 @@ pub fn validate(text: &str, tmpdir: &Path) -> Result<(), String> {
 /// filtered out so the hash is transaction-id independent — a config and
 /// its verified revert hash identically.
 pub fn state_hash() -> Result<String, String> {
-    let (code, out, err) = sys::run(sys::PFCTL, &["-sr"])?;
+    let (code, out, err) = ops::get().pf_rules()?;
     if code != 0 {
         return Err(format!("pfctl -sr failed: {}", err.trim()));
     }
@@ -101,7 +106,7 @@ pub fn state_hash() -> Result<String, String> {
 }
 
 pub fn is_enabled() -> Result<bool, String> {
-    let (code, out, err) = sys::run(sys::PFCTL, &["-si"])?;
+    let (code, out, err) = ops::get().pf_info()?;
     if code != 0 {
         return Err(format!("pfctl -si failed: {}", err.trim()));
     }
@@ -125,12 +130,11 @@ pub fn apply(text: &str, txn_id: &str, artifacts_dir: &Path, boot_artifact: &Pat
     let art = artifacts_dir.join(format!("pf-{}.conf", txn_id));
     sys::atomic_write(&art, text, 0o600)?;
     sys::atomic_write(boot_artifact, text, 0o600)?;
-    let (code, _out, err) = sys::run(sys::PFCTL, &["-f", &boot_artifact.to_string_lossy()])?;
+    let (code, _out, err) = ops::get().pf_load(&boot_artifact.to_string_lossy())?;
     if code != 0 {
         return Err(format!("pfctl -f failed: {}", err.trim()));
     }
-    // Enable if not already (ignore "already enabled" failures).
-    let _ = sys::run(sys::PFCTL, &["-e"]);
+    // Enable if not already is handled by the privileged side of PfLoad.
     Ok(())
 }
 
@@ -140,7 +144,7 @@ pub fn verify(txn_id: &str) -> Result<(), String> {
     if !is_enabled()? {
         return Err("pf is not enabled".to_string());
     }
-    let (code, out, _err) = sys::run(sys::PFCTL, &["-sr"])?;
+    let (code, out, _err) = ops::get().pf_rules()?;
     if code != 0 {
         return Err("pfctl -sr failed".to_string());
     }

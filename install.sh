@@ -7,6 +7,13 @@ cargo build --release
 install -m 0755 target/release/omnidd /usr/local/sbin/omnidd
 install -m 0755 target/release/omnid  /usr/local/bin/omnid
 
+# Unprivileged user for the child process (privsep).
+if ! id _omnid >/dev/null 2>&1; then
+    useradd -c "omnid unprivileged child" -d /nonexistent -s /sbin/nologin _omnid
+    echo "created _omnid user"
+fi
+chown -R _omnid:_omnid /var/omnid /etc/omnid 2>/dev/null || true
+
 cat > /etc/rc.d/omnid <<'EOF'
 #!/bin/ksh
 

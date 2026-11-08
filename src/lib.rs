@@ -8,10 +8,11 @@
 pub mod adapters;
 pub mod diff;
 pub mod model;
+pub mod ops;
 pub mod pf;
+pub mod privsep;
 pub mod proto;
 pub mod store;
 pub mod sys;
 pub mod txn;
 pub mod watcher;
-

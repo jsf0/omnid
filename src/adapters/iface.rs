@@ -5,9 +5,8 @@
 //! live state; hashing feeds the combined snapshot used for verified
 //! reverts.
 
-use super::IFCONFIG;
 use crate::model::{parse_addr_prefix, Config, InterfaceCfg};
-use crate::sys;
+use crate::ops;
 use serde_json::{json, Value};
 
 /// Parsed live state of one interface (from `ifconfig <name>`).
@@ -70,7 +69,7 @@ pub fn parse_ifconfig_output(out: &str) -> IfaceState {
 }
 
 pub fn state(name: &str) -> Result<IfaceState, String> {
-    let (code, out, err) = sys::run(IFCONFIG, &[name])?;
+    let (code, out, err) = ops::get().if_show(name)?;
     if code != 0 {
         return Err(format!("ifconfig {}: {}", name, err.trim()));
     }
@@ -122,7 +121,7 @@ pub fn apply(cfg: &Config, old: &Config) -> Result<(), String> {
     for (name, icfg) in &cfg.interfaces {
         let mut cur = state(name);
         if cur.is_err() && icfg.create {
-            let (code, _o, err) = sys::run(IFCONFIG, &[name, "create"])?;
+            let (code, _o, err) = ops::get().if_create(name)?;
             if code != 0 {
                 return Err(format!("ifconfig {}: create: {}", name, err.trim()));
             }
@@ -143,7 +142,7 @@ pub fn apply(cfg: &Config, old: &Config) -> Result<(), String> {
                 old_desired.iter().any(|(a, _)| a == addr) && !desired.iter().any(|(a, _)| a == addr)
             };
             if remove {
-                let (code, _o, err) = sys::run(IFCONFIG, &[name, "inet", addr, "delete"])?;
+                let (code, _o, err) = ops::get().if_del_addr(name, addr)?;
                 if code != 0 {
                     return Err(format!("ifconfig {}: delete {}: {}", name, addr, err.trim()));
                 }
@@ -152,27 +151,25 @@ pub fn apply(cfg: &Config, old: &Config) -> Result<(), String> {
         // Additions.
         for (addr, prefix) in &desired {
             if !cur.addrs.iter().any(|(a, p)| a == addr && p == prefix) {
-                let spec = format!("{}/{}", addr, prefix);
-                let (code, _o, err) = sys::run(IFCONFIG, &[name, "inet", &spec, "alias"])?;
+                let (code, _o, err) = ops::get().if_alias(name, addr, *prefix)?;
                 if code != 0 {
-                    return Err(format!("ifconfig {}: add {}: {}", name, spec, err.trim()));
+                    return Err(format!("ifconfig {}: add {}/{}: {}", name, addr, prefix, err.trim()));
                 }
             }
         }
         // MTU.
         if let Some(m) = icfg.mtu {
             if cur.mtu != Some(m) {
-                let ms = m.to_string();
-                let (code, _o, err) = sys::run(IFCONFIG, &[name, "mtu", &ms])?;
+                let (code, _o, err) = ops::get().if_mtu(name, m)?;
                 if code != 0 {
-                    return Err(format!("ifconfig {}: mtu {}: {}", name, ms, err.trim()));
+                    return Err(format!("ifconfig {}: mtu {}: {}", name, m, err.trim()));
                 }
             }
         }
         // Description.
         if let Some(d) = &icfg.description {
             if cur.description.as_deref() != Some(d.as_str()) {
-                let (code, _o, err) = sys::run(IFCONFIG, &[name, "description", d])?;
+                let (code, _o, err) = ops::get().if_desc(name, d)?;
                 if code != 0 {
                     return Err(format!("ifconfig {}: description: {}", name, err.trim()));
                 }
@@ -181,13 +178,13 @@ pub fn apply(cfg: &Config, old: &Config) -> Result<(), String> {
         // Link state.
         match icfg.up {
             Some(true) if !cur.up => {
-                let (code, _o, err) = sys::run(IFCONFIG, &[name, "up"])?;
+                let (code, _o, err) = ops::get().if_up(name)?;
                 if code != 0 {
                     return Err(format!("ifconfig {}: up: {}", name, err.trim()));
                 }
             }
             Some(false) if cur.up => {
-                let (code, _o, err) = sys::run(IFCONFIG, &[name, "down"])?;
+                let (code, _o, err) = ops::get().if_down(name)?;
                 if code != 0 {
                     return Err(format!("ifconfig {}: down: {}", name, err.trim()));
                 }
@@ -206,7 +203,7 @@ pub fn apply(cfg: &Config, old: &Config) -> Result<(), String> {
             Err(_) => continue, // already gone
             Ok(cur) => {
                 if ocfg.create {
-                    let (code, _o, err) = sys::run(IFCONFIG, &[name, "destroy"])?;
+                    let (code, _o, err) = ops::get().if_destroy(name)?;
                     if code != 0 {
                         return Err(format!("ifconfig {}: destroy: {}", name, err.trim()));
                     }
@@ -214,7 +211,7 @@ pub fn apply(cfg: &Config, old: &Config) -> Result<(), String> {
                     let old_desired = desired_addrs(ocfg);
                     for (addr, _p) in &cur.addrs {
                         if old_desired.iter().any(|(a, _)| a == addr) {
-                            let (code, _o, err) = sys::run(IFCONFIG, &[name, "inet", addr, "delete"])?;
+                            let (code, _o, err) = ops::get().if_del_addr(name, addr)?;
                             if code != 0 {
                                 return Err(format!("ifconfig {}: delete {}: {}", name, addr, err.trim()));
                             }

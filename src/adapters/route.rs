@@ -5,39 +5,17 @@
 //! `route get <addr>` falls through to the default route and is never
 //! used here.
 
-use super::ROUTE;
 use crate::model::Config;
-use crate::sys;
+use crate::ops;
 use serde_json::{json, Value};
-
-fn get_args(prefix: &str) -> Vec<String> {
-    vec!["-n".into(), "get".into(), "-net".into(), prefix.into()]
-}
-
-fn add_args(prefix: &str, gateway: &str) -> Vec<String> {
-    vec!["-n".into(), "add".into(), "-net".into(), prefix.into(), gateway.into()]
-}
-
-fn delete_args(prefix: &str) -> Vec<String> {
-    vec!["-n".into(), "delete".into(), "-net".into(), prefix.into()]
-}
-
-fn run_route(args: &[String]) -> (i32, String, String) {
-    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    match sys::run(ROUTE, &refs) {
-        Ok(t) => t,
-        Err(e) => (-1, String::new(), e),
-    }
-}
 
 /// Ok(None) = no route, Ok(Some((gateway, interface))) = present.
 pub fn get(prefix: &str) -> Result<Option<(String, String)>, String> {
-    let (code, out, err) = run_route(&get_args(prefix));
+    let (code, out, err) = ops::get().route_get(prefix)?;
     if code != 0 {
         if code < 0 {
-            // Helper died to a signal: classic pledge violation in the
-            // child (routing socket needs the "route" promise).
-            return Err(format!("route get {}: helper killed by signal (check pledge)", prefix));
+            // Helper died to a signal — parent-side pledge problem.
+            return Err(format!("route get {}: helper killed by signal", prefix));
         }
         // NOTE: route(8) prints "not in table" on STDOUT (stderr is
         // empty) — check both.
@@ -91,14 +69,14 @@ pub fn apply(cfg: &Config, old: &Config) -> Result<(), String> {
         match get(prefix)? {
             Some((g, _)) if g == gateway => continue,
             Some(_) => {
-                let (code, _o, err) = run_route(&delete_args(prefix));
+                let (code, _o, err) = ops::get().route_delete(prefix)?;
                 if code != 0 {
                     return Err(format!("route delete {} (replace): {}", prefix, err.trim()));
                 }
             }
             None => {}
         }
-        let (code, _o, err) = run_route(&add_args(prefix, gateway));
+        let (code, _o, err) = ops::get().route_add(prefix, gateway)?;
         if code != 0 {
             return Err(format!("route add {}: {}", prefix, err.trim()));
         }
@@ -106,7 +84,7 @@ pub fn apply(cfg: &Config, old: &Config) -> Result<(), String> {
     for prefix in old.routing.static_routes.keys() {
         if !cfg.routing.static_routes.contains_key(prefix) {
             if get(prefix)?.is_some() {
-                let (code, _o, err) = run_route(&delete_args(prefix));
+                let (code, _o, err) = ops::get().route_delete(prefix)?;
                 if code != 0 {
                     return Err(format!("route delete {}: {}", prefix, err.trim()));
                 }

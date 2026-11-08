@@ -94,28 +94,54 @@ pub fn syslog(level: i32, msg: &str) {
     eprintln!("omnid[{}]: {}", tag, msg);
 }
 
-/// Best-effort unveil(2) + pledge(2). The daemon logs and continues on
-/// failure rather than dying — v0.1 hardening; the privsep split in v0.2
-/// will make this fatal.
+/// Privsep: hardening for the unprivileged CHILD process. It parses
+/// all untrusted input (TOML, client JSON, tool output) but can NEVER
+/// exec anything (no `exec` promise), cannot touch network config (no
+/// `inet`/`route`), and only sees its own data directories via unveil.
 #[cfg(target_os = "openbsd")]
-pub fn harden() -> Result<(), String> {
+pub fn harden_child() -> Result<(), String> {
     use std::ffi::CString;
     unsafe {
         let paths: &[(&str, &str)] = &[
             ("/etc/omnid", "rwc"),
             ("/var/omnid", "rwc"),
-            // Read-only /etc for the audit path: /etc/pf.conf is a symlink
-            // to /var/omnid/artifacts/pf-boot.conf. NOTE: we must NOT
-            // unveil "/etc/pf.conf" directly — unveil resolves the symlink
-            // and would pin the artifact file to "r" (clobbering its rwc
-            // from the /var/omnid prefix), breaking atomic rename onto it.
-            ("/etc", "r"),
+            ("/dev/null", "rw"),
+            ("/dev/log", "rw"),
+        ];
+        for (p, perm) in paths {
+            let cp = CString::new(*p).unwrap();
+            let cp2 = CString::new(*perm).unwrap();
+            if libc::unveil(cp.as_ptr(), cp2.as_ptr()) != 0 {
+                return Err(format!("unveil {} failed", p));
+            }
+        }
+        libc::unveil(std::ptr::null(), std::ptr::null());
+        let promises = CString::new("stdio rpath wpath cpath unix flock fattr").unwrap();
+        if libc::pledge(promises.as_ptr(), std::ptr::null()) != 0 {
+            return Err("pledge failed".into());
+        }
+    }
+    Ok(())
+}
+
+/// Privsep: hardening for the privileged PARENT process. It execs the
+/// three network-control helpers (proc+exec) whose children need
+/// `inet` (ifconfig control sockets) and `route` (routing socket), and
+/// opens /dev/pf for writes — but its unveil set makes /dev/pf and
+/// /dev/null the ONLY writable paths. The artifacts it loads are
+/// read-only to it: a compromised parent cannot rewrite them.
+#[cfg(target_os = "openbsd")]
+pub fn harden_parent() -> Result<(), String> {
+    use std::ffi::CString;
+    unsafe {
+        let paths: &[(&str, &str)] = &[
             ("/sbin/pfctl", "rx"),
             ("/sbin/ifconfig", "rx"),
             ("/sbin/route", "rx"),
+            ("/var/omnid", "r"), // helpers read artifacts; parent never writes them
+            ("/dev/pf", "rw"),
             ("/dev/null", "rw"),
             ("/dev/log", "rw"),
-            ("/dev/pf", "rw"),
             ("/usr/lib", "r"),
             ("/usr/libexec", "rx"),
         ];
@@ -126,15 +152,9 @@ pub fn harden() -> Result<(), String> {
                 return Err(format!("unveil {} failed", p));
             }
         }
-        // Lock the unveil set.
         libc::unveil(std::ptr::null(), std::ptr::null());
-
-        // "proc" is required because Command::output() forks before exec;
-        // "flock" guards the transaction lock; "inet" is needed by
-        // ifconfig(8) children (AF_INET control sockets); "route" is
-        // needed by route(8) children (routing socket) — without it the
-        // helper dies silently (signal kill, empty stderr).
-        let promises = CString::new("stdio rpath wpath cpath unix exec fattr proc flock inet route").unwrap();
+        // "unix" is needed by the parent's own socketpair on respawn.
+        let promises = CString::new("stdio rpath wpath exec proc inet route unix").unwrap();
         if libc::pledge(promises.as_ptr(), std::ptr::null()) != 0 {
             return Err("pledge failed".into());
         }
@@ -143,7 +163,12 @@ pub fn harden() -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "openbsd"))]
-pub fn harden() -> Result<(), String> {
+pub fn harden_child() -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "openbsd"))]
+pub fn harden_parent() -> Result<(), String> {
     Ok(())
 }
 

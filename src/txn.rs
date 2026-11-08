@@ -559,7 +559,9 @@ pub fn audit(store: &Store, fix: bool) -> Value {
         let st = store.read_state().ok().flatten();
         let txn_id = st.as_ref().map(|s| s.txn_id.clone()).unwrap_or_else(new_txn_id);
         let expected_artifact = pf::generate(&cfg, &txn_id);
-        let current_artifact = fs::read_to_string(pf::BOOT_PF).unwrap_or_default();
+        // Read the boot artifact directly: the unprivileged child cannot
+        // read /etc (the artifact is what /etc/pf.conf symlinks to).
+        let current_artifact = fs::read_to_string(boot_artifact(store)).unwrap_or_default();
         let file_drift = current_artifact != expected_artifact;
 
         let live = store.read_state().ok().flatten().and_then(|s| {
@@ -658,7 +660,8 @@ pub fn repair_if_drift(store: &Store) -> Value {
             .map(|s| s.txn_id)
             .unwrap_or_else(new_txn_id);
         let expected = pf::generate(&cfg, &txn_id);
-        let actual = fs::read_to_string(pf::BOOT_PF).unwrap_or_default();
+        // Read the artifact directly (child cannot read /etc).
+        let actual = fs::read_to_string(boot_artifact(store)).unwrap_or_default();
         if actual == expected {
             return json!({"ok": true, "action": "none"});
         }

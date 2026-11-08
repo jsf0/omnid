@@ -1,0 +1,240 @@
+//! The datastore: canonical committed config, candidate, history,
+//! pending commit-confirm state, WAL, and the global flock that
+//! serializes all mutations.
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistEntry {
+    pub seq: u64,
+    pub ts: u64,
+    pub txn_id: String,
+    pub comment: String,
+    pub file: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Pending {
+    pub txn_id: String,
+    pub deadline: u64,
+    pub prev_state_hash: String,
+    pub prev_blob: String,
+    pub ts: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateFile {
+    pub txn_id: String,
+    pub state_hash: String,
+    pub blob_sha: String,
+    pub ts: u64,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    pub conf: PathBuf,
+    pub candidate: PathBuf,
+    pub hist_dir: PathBuf,
+    pub artifacts: PathBuf,
+    pub pending: PathBuf,
+    pub state: PathBuf,
+    pub wal: PathBuf,
+    pub tmp: PathBuf,
+    pub sock: PathBuf,
+    pub lock: PathBuf,
+}
+
+impl Store {
+    pub fn new() -> Store {
+        Store::at(PathBuf::from("/"))
+    }
+
+    pub fn at(root: PathBuf) -> Store {
+        let etc = root.join("etc/omnid");
+        let var = root.join("var/omnid");
+        Store {
+            conf: etc.join("omnid.conf"),
+            candidate: etc.join("omnid.conf.candidate"),
+            hist_dir: var.join("history"),
+            artifacts: var.join("artifacts"),
+            pending: var.join("pending.json"),
+            state: var.join("state.json"),
+            wal: var.join("wal"),
+            tmp: var.join("tmp"),
+            sock: var.join("sock"),
+            lock: var.join("lock"),
+        }
+    }
+
+    pub fn ensure(&self) {
+        let _ = fs::create_dir_all(self.conf.parent().unwrap());
+        let _ = fs::create_dir_all(&self.hist_dir);
+        let _ = fs::create_dir_all(&self.artifacts);
+        let _ = fs::create_dir_all(&self.tmp);
+        let _ = fs::create_dir_all(&self.wal);
+    }
+
+    pub fn read_candidate(&self) -> Result<String, String> {
+        fs::read_to_string(&self.candidate).map_err(|e| format!("read candidate: {}", e))
+    }
+
+    pub fn read_committed(&self) -> Result<String, String> {
+        fs::read_to_string(&self.conf).map_err(|e| format!("read committed: {}", e))
+    }
+
+    pub fn write_candidate(&self, text: &str) -> Result<(), String> {
+        crate::sys::atomic_write(&self.candidate, text, 0o600)
+    }
+
+    pub fn write_committed(&self, text: &str) -> Result<(), String> {
+        crate::sys::atomic_write(&self.conf, text, 0o600)
+    }
+
+    pub fn history(&self) -> Result<Vec<HistEntry>, String> {
+        let idx = self.hist_dir.join("index.json");
+        match fs::read_to_string(&idx) {
+            Ok(s) => serde_json::from_str(&s).map_err(|e| format!("history index corrupt: {}", e)),
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+
+    pub fn append_history(&self, entry: &HistEntry, blob: &str) -> Result<(), String> {
+        let mut entries = self.history().unwrap_or_default();
+        let blob_path = self.hist_dir.join(&entry.file);
+        crate::sys::atomic_write(&blob_path, blob, 0o600)?;
+        entries.push(entry.clone());
+        let idx = serde_json::to_string_pretty(&entries)
+            .map_err(|e| format!("serialize history: {}", e))?;
+        crate::sys::atomic_write(&self.hist_dir.join("index.json"), &idx, 0o600)
+    }
+
+    pub fn history_blob(&self, file: &str) -> Result<String, String> {
+        fs::read_to_string(self.hist_dir.join(file)).map_err(|e| format!("read history blob: {}", e))
+    }
+
+    pub fn next_seq(&self) -> u64 {
+        self.history()
+            .map(|h| h.last().map(|e| e.seq + 1).unwrap_or(1))
+            .unwrap_or(1)
+    }
+
+    pub fn read_pending(&self) -> Result<Option<Pending>, String> {
+        match fs::read_to_string(&self.pending) {
+            Ok(s) => serde_json::from_str(&s)
+                .map(Some)
+                .map_err(|e| format!("pending corrupt: {}", e)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub fn write_pending(&self, p: &Pending) -> Result<(), String> {
+        let s = serde_json::to_string_pretty(p).map_err(|e| format!("serialize pending: {}", e))?;
+        crate::sys::atomic_write(&self.pending, &s, 0o600)
+    }
+
+    pub fn clear_pending(&self) -> Result<(), String> {
+        let _ = fs::remove_file(&self.pending);
+        Ok(())
+    }
+
+    pub fn read_state(&self) -> Result<Option<StateFile>, String> {
+        match fs::read_to_string(&self.state) {
+            Ok(s) => serde_json::from_str(&s)
+                .map(Some)
+                .map_err(|e| format!("state file corrupt: {}", e)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub fn write_state(&self, s: &StateFile) -> Result<(), String> {
+        let t = serde_json::to_string_pretty(s).map_err(|e| format!("serialize state: {}", e))?;
+        crate::sys::atomic_write(&self.state, &t, 0o600)
+    }
+
+    /// Serialized mutation critical section. Blocking flock(2) on the lock
+    /// file; held for the whole commit/rollback so the daemon and any CLI
+    /// process can never interleave transactions.
+    pub fn with_lock<T>(&self, f: impl FnOnce() -> T) -> Result<T, String> {
+        let cpath = std::ffi::CString::new(self.lock.as_os_str().as_bytes())
+            .map_err(|_| "bad lock path".to_string())?;
+        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o600) };
+        if fd < 0 {
+            return Err(format!("open lock file {}: errno", self.lock.display()));
+        }
+        let mut backoff = Duration::from_millis(50);
+        loop {
+            let r = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+            if r == 0 {
+                break;
+            }
+            // EWOULDBLOCK: someone else holds it; wait and retry.
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::WouldBlock {
+                unsafe { libc::close(fd) };
+                return Err(format!("flock: {}", e));
+            }
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(2));
+        }
+        let out = f();
+        unsafe {
+            libc::flock(fd, libc::LOCK_UN);
+            libc::close(fd);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_store() -> Store {
+        let dir = std::env::temp_dir().join(format!("omnid-store-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()));
+        let s = Store::at(dir.clone());
+        s.ensure();
+        s
+    }
+
+    #[test]
+    fn history_roundtrip() {
+        let s = test_store();
+        assert_eq!(s.next_seq(), 1);
+        let e = HistEntry {
+            seq: 1,
+            ts: 1,
+            txn_id: "deadbeef".into(),
+            comment: "test".into(),
+            file: "1.conf".into(),
+            sha256: "x".into(),
+        };
+        s.append_history(&e, "blob1").unwrap();
+        assert_eq!(s.history().unwrap().len(), 1);
+        assert_eq!(s.history_blob("1.conf").unwrap(), "blob1");
+        assert_eq!(s.next_seq(), 2);
+        let _ = std::fs::remove_dir_all(s.hist_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn pending_roundtrip_and_clear() {
+        let s = test_store();
+        assert!(s.read_pending().unwrap().is_none());
+        let p = Pending {
+            txn_id: "t".into(),
+            deadline: 99,
+            prev_state_hash: "h".into(),
+            prev_blob: "b".into(),
+            ts: 1,
+        };
+        s.write_pending(&p).unwrap();
+        assert_eq!(s.read_pending().unwrap().unwrap().deadline, 99);
+        s.clear_pending().unwrap();
+        assert!(s.read_pending().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(s.hist_dir.parent().unwrap());
+    }
+}

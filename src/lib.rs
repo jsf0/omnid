@@ -1,0 +1,14 @@
+//! omnid — transactional unified control plane for OpenBSD.
+//!
+//! v0.1 spike scope: the transaction core + pf adapter.
+//! Everything else (interfaces, rdomains, static routes, bgpd, iked,
+//! privsep split, kqueue artifact watcher, gNMI northbound) is later work;
+//! see DESIGN.md.
+
+pub mod diff;
+pub mod model;
+pub mod pf;
+pub mod proto;
+pub mod store;
+pub mod sys;
+pub mod txn;

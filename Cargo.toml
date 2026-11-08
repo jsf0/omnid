@@ -1,0 +1,21 @@
+[package]
+name = "omnid"
+version = "0.1.0"
+edition = "2021"
+description = "omnid - transactional unified control plane for OpenBSD (mgd-style commit/verify/rollback)"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+libc = "0.2"
+sha2 = "0.10"
+
+[[bin]]
+name = "omnidd"
+path = "src/bin/omnidd.rs"
+
+[[bin]]
+name = "omnid"
+path = "src/bin/omnid.rs"

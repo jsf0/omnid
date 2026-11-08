@@ -1,0 +1,169 @@
+//! System primitives: process execution, hashing, atomic file writes,
+//! syslog, and best-effort OpenBSD hardening (unveil + pledge).
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const PFCTL: &str = "/sbin/pfctl";
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// Run a command, capture (exit_code, stdout, stderr).
+pub fn run(cmd: &str, args: &[&str]) -> Result<(i32, String, String), String> {
+    let out = Command::new(cmd)
+        .args(args)
+        .output()
+        .map_err(|e| format!("exec {}: {}", cmd, e))?;
+    let code = out.status.code().unwrap_or(-1);
+    Ok((
+        code,
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    ))
+}
+
+pub fn sha256_hex(data: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(data.as_bytes());
+    let d = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in d.iter() {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+/// Atomic durable write: temp file in the same directory, fsync, chmod,
+/// rename. A reader (or a daemon loading the file) can never observe a
+/// partial file.
+///
+/// NOTE: parent directories are NOT created here — all runtime parents
+/// are pre-created by Store::ensure() (before pledge/unveil are applied).
+/// Under a tight unveil set, mkdir of pre-existing system dirs is a
+/// spurious EPERM, and we never need it at runtime anyway.
+pub fn atomic_write(path: &Path, content: &str, mode: u32) -> Result<(), String> {
+    let tmp = path.with_extension("tmp.new");
+    let mut f = fs::File::create(&tmp).map_err(|e| format!("create {}: {}", tmp.display(), e))?;
+    f.write_all(content.as_bytes())
+        .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+    f.sync_all().map_err(|e| format!("fsync {}: {}", tmp.display(), e))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("chmod {}: {}", tmp.display(), e))?;
+    fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {}", path.display(), e))?;
+    Ok(())
+}
+
+#[cfg(target_os = "openbsd")]
+pub fn syslog(level: i32, msg: &str) {
+    use std::ffi::CString;
+    unsafe {
+        let ident = CString::new("omnid").unwrap();
+        libc::openlog(ident.as_ptr(), libc::LOG_PID, libc::LOG_DAEMON);
+        let m = CString::new(msg.replace('\0', " ")).unwrap();
+        libc::syslog(level, m.as_ptr());
+        libc::closelog();
+    }
+}
+
+#[cfg(not(target_os = "openbsd"))]
+pub fn syslog(level: i32, msg: &str) {
+    let tag = match level {
+        l if l <= 2 => "CRIT",
+        3 => "ERR",
+        4 => "WARN",
+        6 => "INFO",
+        _ => "NOTE",
+    };
+    eprintln!("omnid[{}]: {}", tag, msg);
+}
+
+/// Best-effort unveil(2) + pledge(2). The daemon logs and continues on
+/// failure rather than dying — v0.1 hardening; the privsep split in v0.2
+/// will make this fatal.
+#[cfg(target_os = "openbsd")]
+pub fn harden() -> Result<(), String> {
+    use std::ffi::CString;
+    unsafe {
+        let paths: &[(&str, &str)] = &[
+            ("/etc/omnid", "rwc"),
+            ("/var/omnid", "rwc"),
+            // Read-only /etc for the audit path: /etc/pf.conf is a symlink
+            // to /var/omnid/artifacts/pf-boot.conf. NOTE: we must NOT
+            // unveil "/etc/pf.conf" directly — unveil resolves the symlink
+            // and would pin the artifact file to "r" (clobbering its rwc
+            // from the /var/omnid prefix), breaking atomic rename onto it.
+            ("/etc", "r"),
+            ("/sbin/pfctl", "rx"),
+            ("/dev/null", "rw"),
+            ("/dev/log", "rw"),
+            ("/dev/pf", "rw"),
+            ("/usr/lib", "r"),
+            ("/usr/libexec", "rx"),
+        ];
+        for (p, perm) in paths {
+            let cp = CString::new(*p).unwrap();
+            let cp2 = CString::new(*perm).unwrap();
+            if libc::unveil(cp.as_ptr(), cp2.as_ptr()) != 0 {
+                return Err(format!("unveil {} failed", p));
+            }
+        }
+        // Lock the unveil set.
+        libc::unveil(std::ptr::null(), std::ptr::null());
+
+        // "proc" is required because Command::output() forks before exec;
+        // "flock" guards the transaction lock; /dev/pf is what pfctl(8)
+        // talks to for ruleset loads (unveiled above).
+        let promises = CString::new("stdio rpath wpath cpath unix exec fattr proc flock").unwrap();
+        if libc::pledge(promises.as_ptr(), std::ptr::null()) != 0 {
+            return Err("pledge failed".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "openbsd"))]
+pub fn harden() -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_replaces_content() {
+        let dir = std::env::temp_dir().join(format!("omnid-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("f.conf");
+        atomic_write(&p, "first", 0o600).unwrap();
+        atomic_write(&p, "second", 0o600).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "second");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_known_vector() {
+        // echo -n abc | cksum -a sha256
+        assert_eq!(
+            sha256_hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}

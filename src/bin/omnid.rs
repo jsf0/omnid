@@ -1,0 +1,189 @@
+//! omnid — CLI client. Thin: every operation goes to the daemon over the
+//! root-only Unix socket, so CLI and (future) API share one code path.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::process::exit;
+
+const SOCK: &str = "/var/omnid/sock";
+
+const USAGE: &str = "\
+omnid - transactional control plane client
+
+usage:
+  omnid status                          show committed/pending/live state
+  omnid check                           validate candidate without applying
+  omnid diff                            show candidate vs committed diff
+  omnid load <file>                     adopt a TOML file as the candidate
+  omnid commit [--confirm N] [--comment S]   apply the candidate
+  omnid confirm                         confirm a pending commit
+  omnid rollback [N]                    revert N commits back (or pending)
+  omnid history                         list config revisions
+  omnid audit [--fix]                   detect (and optionally revert) drift
+";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        eprint!("{}", USAGE);
+        exit(2);
+    }
+    let op = args[0].clone();
+    let mut req = json!({"op": op});
+
+    match op.as_str() {
+        "commit" => {
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--confirm" => {
+                        i += 1;
+                        let n: u64 = args
+                            .get(i)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(10);
+                        req["confirm_secs"] = json!(n);
+                    }
+                    "--comment" => {
+                        i += 1;
+                        req["comment"] = json!(args.get(i).cloned().unwrap_or_default());
+                    }
+                    s => {
+                        eprintln!("omnid: unknown flag {:?}", s);
+                        exit(2);
+                    }
+                }
+                i += 1;
+            }
+        }
+        "rollback" => {
+            if let Some(n) = args.get(1) {
+                match n.parse::<u64>() {
+                    Ok(v) => req["n"] = json!(v),
+                    Err(_) => {
+                        eprintln!("omnid: rollback N must be a number");
+                        exit(2);
+                    }
+                }
+            }
+        }
+        "load" => match args.get(1) {
+            Some(p) => {
+                let content = match std::fs::read_to_string(p) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("omnid: read {}: {}", p, e);
+                        exit(2);
+                    }
+                };
+                req["content"] = json!(content);
+            }
+            None => {
+                eprintln!("omnid: load <file> required");
+                exit(2);
+            }
+        },
+        "audit" => {
+            if args.iter().any(|a| a == "--fix") {
+                req["fix"] = json!(true);
+            }
+        }
+        "status" | "confirm" | "check" | "diff" | "history" => {}
+        s => {
+            eprintln!("omnid: unknown op {:?}", s);
+            eprint!("{}", USAGE);
+            exit(2);
+        }
+    }
+
+    let mut stream = match UnixStream::connect(SOCK) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("omnid: daemon not reachable at {} ({}) - is omnidd running?", SOCK, e);
+            exit(3);
+        }
+    };
+    stream
+        .write_all(format!("{}\n", req).as_bytes())
+        .unwrap_or_else(|e| {
+            eprintln!("omnid: write: {}", e);
+            exit(3);
+        });
+    let _ = stream.flush();
+
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream);
+    reader.read_line(&mut line).unwrap_or_else(|e| {
+        eprintln!("omnid: read: {}", e);
+        exit(3);
+    });
+    let resp: Value = serde_json::from_str(line.trim()).unwrap_or_else(|_| {
+        eprintln!("omnid: bad daemon response: {}", line.trim());
+        exit(3);
+    });
+
+    if resp.get("ok").and_then(|o| o.as_bool()).unwrap_or(false) {
+        print_ok(&op, &resp);
+        exit(0);
+    }
+
+    let stage = resp.get("stage").and_then(|s| s.as_str()).unwrap_or("?");
+    let detail = resp.get("detail").and_then(|s| s.as_str()).unwrap_or("");
+    eprintln!("FAILED at stage {}: {}", stage, detail);
+    if let Some(rv) = resp.get("revert") {
+        if rv.get("ok").and_then(|o| o.as_bool()).unwrap_or(false) {
+            let rung = rv.get("rung").and_then(|r| r.as_str()).unwrap_or("?");
+            eprintln!("  auto-revert: applied and VERIFIED (rung: {})", rung);
+        } else {
+            eprintln!("  auto-revert FAILED - MANUAL CONSOLE INTERVENTION MAY BE REQUIRED");
+            exit(4);
+        }
+    }
+    exit(1);
+}
+
+fn print_ok(op: &str, resp: &Value) {
+    match op {
+        "status" => {
+            println!("pf enabled      : {}", resp.get("pf_enabled").and_then(|v| v.as_bool()).unwrap_or(false));
+            println!("committed       : {} ({})", 
+                resp.get("committed_sha256").and_then(|v| v.as_str()).unwrap_or("none").chars().take(16).collect::<String>(),
+                resp.get("committed_comment").and_then(|v| v.as_str()).unwrap_or("no commits yet"));
+            println!("candidate differs: {}", resp.get("candidate_differs").and_then(|v| v.as_bool()).unwrap_or(false));
+            println!("live == committed: {}", resp.get("state_matches_live").and_then(|v| v.as_bool()).unwrap_or(false));
+            println!("history         : {} entries", resp.get("history_len").and_then(|v| v.as_u64()).unwrap_or(0));
+            if let Some(p) = resp.get("pending").and_then(|v| v.as_object()) {
+                println!("PENDING commit-confirm: {}s remaining (txn {})",
+                    p.get("seconds_remaining").and_then(|v| v.as_u64()).unwrap_or(0),
+                    p.get("txn_id").and_then(|v| v.as_str()).unwrap_or("?"));
+            }
+        }
+        "diff" => {
+            print!("{}", resp.get("detail").and_then(|v| v.as_str()).unwrap_or(""));
+        }
+        "history" => {
+            if let Some(entries) = resp.get("entries").and_then(|v| v.as_array()) {
+                for e in entries {
+                    println!("seq {:>4}  {:<10}  {}",
+                        e.get("seq").and_then(|v| v.as_u64()).unwrap_or(0),
+                        e.get("txn_id").and_then(|v| v.as_str()).unwrap_or(""),
+                        e.get("comment").and_then(|v| v.as_str()).unwrap_or(""));
+                }
+            }
+        }
+        "audit" => {
+            println!("file drift    : {}", resp.get("file_drift").and_then(|v| v.as_bool()).unwrap_or(false));
+            println!("running drift : {}", resp.get("running_drift").and_then(|v| v.as_bool()).unwrap_or(false));
+            if resp.get("fixed").and_then(|v| v.as_bool()).unwrap_or(false) {
+                println!("fixed         : yes (committed config regenerated and live ruleset reloaded)");
+            }
+        }
+        _ => {
+            // Generic: pretty JSON minus the ok flag noise.
+            let mut r = resp.clone();
+            r.as_object_mut().map(|m| m.remove("ok"));
+            println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+        }
+    }
+}

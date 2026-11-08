@@ -33,12 +33,24 @@ pub struct StateFile {
     pub state_hash: String,
     pub blob_sha: String,
     pub ts: u64,
+    /// The exact universe the state_hash covers (persisted so status
+    /// and audit can reproduce the hash comparison).
+    #[serde(default)]
+    pub universe_ifaces: Vec<String>,
+    #[serde(default)]
+    pub universe_prefixes: Vec<String>,
 }
 
 #[derive(Clone)]
 pub struct Store {
     pub conf: PathBuf,
     pub candidate: PathBuf,
+    /// The daemon-owned committed blob — the authoritative copy. The
+    /// user-facing `conf` mirror is published from this; the watcher
+    /// reverts hand edits of the mirror against it. (Keeping the
+    /// committed config only at `conf` made hand-edit detection
+    /// impossible: the comparison was the file against itself.)
+    pub committed: PathBuf,
     pub hist_dir: PathBuf,
     pub artifacts: PathBuf,
     pub pending: PathBuf,
@@ -60,6 +72,7 @@ impl Store {
         Store {
             conf: etc.join("omnid.conf"),
             candidate: etc.join("omnid.conf.candidate"),
+            committed: var.join("committed.conf"),
             hist_dir: var.join("history"),
             artifacts: var.join("artifacts"),
             pending: var.join("pending.json"),
@@ -77,6 +90,11 @@ impl Store {
         let _ = fs::create_dir_all(&self.artifacts);
         let _ = fs::create_dir_all(&self.tmp);
         let _ = fs::create_dir_all(&self.wal);
+        let _ = fs::create_dir_all(self.hist_dir.parent().unwrap().join("quarantine"));
+    }
+
+    pub fn quarantine_dir(&self) -> PathBuf {
+        self.hist_dir.parent().unwrap().join("quarantine")
     }
 
     pub fn read_candidate(&self) -> Result<String, String> {
@@ -84,15 +102,34 @@ impl Store {
     }
 
     pub fn read_committed(&self) -> Result<String, String> {
-        fs::read_to_string(&self.conf).map_err(|e| format!("read committed: {}", e))
+        fs::read_to_string(&self.committed).map_err(|e| format!("read committed: {}", e))
+    }
+
+    /// Write the authoritative committed blob (daemon-owned).
+    pub fn write_committed(&self, text: &str) -> Result<(), String> {
+        crate::sys::atomic_write(&self.committed, text, 0o600)
+    }
+
+    /// Publish the committed blob to the user-facing canonical mirror.
+    pub fn publish(&self, text: &str) -> Result<(), String> {
+        crate::sys::atomic_write(&self.conf, text, 0o600)
+    }
+
+    /// One-time migration from the v0.1 layout (committed config lived
+    /// at the user-facing path).
+    pub fn migrate(&self) -> bool {
+        if !self.committed.exists() && self.conf.exists() {
+            if let Ok(c) = fs::read_to_string(&self.conf) {
+                if crate::sys::atomic_write(&self.committed, &c, 0o600).is_ok() {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn write_candidate(&self, text: &str) -> Result<(), String> {
         crate::sys::atomic_write(&self.candidate, text, 0o600)
-    }
-
-    pub fn write_committed(&self, text: &str) -> Result<(), String> {
-        crate::sys::atomic_write(&self.conf, text, 0o600)
     }
 
     pub fn history(&self) -> Result<Vec<HistEntry>, String> {
@@ -194,8 +231,13 @@ impl Store {
 mod tests {
     use super::*;
 
-    fn test_store() -> Store {
-        let dir = std::env::temp_dir().join(format!("omnid-store-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()));
+    fn test_store(label: &str) -> Store {
+        let dir = std::env::temp_dir().join(format!(
+            "omnid-store-{}-{}-{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
         let s = Store::at(dir.clone());
         s.ensure();
         s
@@ -203,7 +245,7 @@ mod tests {
 
     #[test]
     fn history_roundtrip() {
-        let s = test_store();
+        let s = test_store("history");
         assert_eq!(s.next_seq(), 1);
         let e = HistEntry {
             seq: 1,
@@ -222,7 +264,7 @@ mod tests {
 
     #[test]
     fn pending_roundtrip_and_clear() {
-        let s = test_store();
+        let s = test_store("pending");
         assert!(s.read_pending().unwrap().is_none());
         let p = Pending {
             txn_id: "t".into(),

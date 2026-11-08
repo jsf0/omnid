@@ -111,6 +111,8 @@ pub fn harden() -> Result<(), String> {
             // from the /var/omnid prefix), breaking atomic rename onto it.
             ("/etc", "r"),
             ("/sbin/pfctl", "rx"),
+            ("/sbin/ifconfig", "rx"),
+            ("/sbin/route", "rx"),
             ("/dev/null", "rw"),
             ("/dev/log", "rw"),
             ("/dev/pf", "rw"),
@@ -128,9 +130,11 @@ pub fn harden() -> Result<(), String> {
         libc::unveil(std::ptr::null(), std::ptr::null());
 
         // "proc" is required because Command::output() forks before exec;
-        // "flock" guards the transaction lock; /dev/pf is what pfctl(8)
-        // talks to for ruleset loads (unveiled above).
-        let promises = CString::new("stdio rpath wpath cpath unix exec fattr proc flock").unwrap();
+        // "flock" guards the transaction lock; "inet" is needed by
+        // ifconfig(8) children (AF_INET control sockets); "route" is
+        // needed by route(8) children (routing socket) — without it the
+        // helper dies silently (signal kill, empty stderr).
+        let promises = CString::new("stdio rpath wpath cpath unix exec fattr proc flock inet route").unwrap();
         if libc::pledge(promises.as_ptr(), std::ptr::null()) != 0 {
             return Err("pledge failed".into());
         }

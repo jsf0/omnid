@@ -175,8 +175,22 @@ fn print_ok(op: &str, resp: &Value) {
         "audit" => {
             println!("file drift    : {}", resp.get("file_drift").and_then(|v| v.as_bool()).unwrap_or(false));
             println!("running drift : {}", resp.get("running_drift").and_then(|v| v.as_bool()).unwrap_or(false));
+            println!("iface drift   : {}", resp.get("iface_drift").and_then(|v| v.as_bool()).unwrap_or(false));
+            println!("route drift   : {}", resp.get("route_drift").and_then(|v| v.as_bool()).unwrap_or(false));
+            if let Some(a) = resp.get("adapters") {
+                if let Some(arr) = a.get("interfaces").and_then(|v| v.as_array()) {
+                    for e in arr {
+                        println!("  iface issue : {}", e);
+                    }
+                }
+                if let Some(arr) = a.get("routes").and_then(|v| v.as_array()) {
+                    for e in arr {
+                        println!("  route issue : {}", e);
+                    }
+                }
+            }
             if resp.get("fixed").and_then(|v| v.as_bool()).unwrap_or(false) {
-                println!("fixed         : yes (committed config regenerated and live ruleset reloaded)");
+                println!("fixed         : yes (committed config re-deployed and verified)");
             }
         }
         _ => {

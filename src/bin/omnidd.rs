@@ -32,9 +32,18 @@ fn main() {
         sys::syslog(4, &format!("harden skipped: {}", e));
     }
 
+    // Migrate from the v0.1 layout if needed (committed config used to
+    // live only at the user-facing path).
+    if store.migrate() {
+        sys::syslog(6, "migrated committed config to /var/omnid/committed.conf");
+    }
+
     // Crash recovery: leftover WAL = interrupted commit.
     let rec = txn::crash_recovery(&store);
     sys::syslog(6, &format!("omnidd up; recovery: {}", rec));
+
+    // Continuous drift enforcement (kqueue watcher).
+    omnid::watcher::spawn(store.clone());
 
     // Confirm-timer thread: pending.json is the source of truth.
     {

@@ -1,9 +1,10 @@
-# omnid — design (v0.1)
+# omnid — design (v0.2)
 
 A transactional, unified control plane for OpenBSD: one canonical config
 file, atomic works-or-reverts commits, health-verified applies, verified
-rollback with an escalation ladder, and drift audit. `mgd`-shaped, built
-on OpenBSD primitives.
+rollback with an escalation ladder, continuous drift enforcement
+(kqueue watcher + audit), and adapters for pf, interfaces, and static
+routes. `mgd`-shaped, built on OpenBSD primitives.
 
 ## The five requirements (from the product discussion, Nov 2026)
 
@@ -60,27 +61,113 @@ on OpenBSD primitives.
 ## Layout
 
 ```
-/etc/omnid/omnid.conf           canonical committed config (the one file)
+/etc/omnid/omnid.conf           user-facing canonical mirror (published
+                                by the daemon; hand edits are quarantined
+                                by the watcher and stashed)
 /etc/omnid/omnid.conf.candidate working candidate (never auto-applied)
-/etc/pf.conf                    SYMLINK -> /var/omnid/artifacts/pf-boot.conf
+/var/omnid/committed.conf       THE committed blob (daemon-owned,
+                                authoritative; the mirror is published
+                                from it — see v0.2 note below)
+/etc/pf.conf                     SYMLINK -> /var/omnid/artifacts/pf-boot.conf
                                 (created by install.sh; boot parity preserved)
 /var/omnid/history/             every committed blob + index.json
 /var/omnid/artifacts/           pf-boot.conf (live+boot artifact) + per-txn archives
+/var/omnid/quarantine/          stashes of hand-edited canonical files
 /var/omnid/wal/                 in-flight transaction journals
 /var/omnid/pending.json         commit-confirm deadline (survives restarts)
-/var/omnid/state.json           txn id + live ruleset hash at commit time
+/var/omnid/state.json           txn id + combined state hash + hashed universe
 /var/omnid/sock                 root-only Unix socket (0600)
 ```
+
+**v0.2 design fix — committed blob vs canonical mirror:** in v0.1 the
+committed config lived *only* at `/etc/omnid/omnid.conf`, which made
+hand-edit detection structurally impossible (the watcher compared the
+file to itself). The authoritative committed blob is now
+`/var/omnid/committed.conf`; the user-facing file is a published mirror
+the watcher reverts (with the hand copy stashed to quarantine, so a
+human edit is never lost — adopt it via `omnid load <stash>` +
+`commit`).
+
+## Adapters (v0.2)
+
+Every adapter is a **declarative diff-applier**: given the desired
+config section and the previously-reflected config, it computes the
+minimal action set against live state and executes it. Rollback is
+therefore just deploying the old config through the same machinery —
+no imperative inverse-op journals to maintain.
+
+Apply order (dependency order): **interfaces -> static routes -> pf**.
+
+- **pf**: generate artifact (banner + marker rule + injected management
+  protection + operator rules) -> `pfctl -n` (validate) -> atomic
+  artifact write + `pfctl -f` (in-kernel two-phase swap) -> verify the
+  txn-bound marker rule is live.
+- **interfaces** (`[interfaces.<name>]`): addresses (`alias`/`delete`),
+  MTU, description, link state. **Managed-subset semantics**: addresses
+  managed in the previous committed config but absent now are removed;
+  addresses omnid never managed are left alone (`strict = true` makes
+  `ips` authoritative). `create = true` creates missing interfaces
+  (loN/vlanN/gifN) and destroys them when they leave the config.
+- **static routes** (`[routing.static]`): gateway routes via
+  `route -n add/delete -net`. Verification form is
+  `route -n get -net <prefix>` (exit 1 + "not in table" when absent —
+  note it prints that on STDOUT). Managed-subset: routes previously in
+  the committed config but absent now are deleted; foreign routes are
+  never touched. Interface routes (`-iface`) and /32 host routes are
+  rejected at validate for now (unverified semantics do not ship).
+
+**Combined state hash**: the snapshot used for verified reverts hashes
+the pf ruleset dump (marker-filtered) plus the parsed state of every
+interface and route get in the **universe** (union of desired+old —
+symmetric, so a commit's pre-hash and its expiry-revert post-hash cover
+identical universes). The universe is persisted in the state file so
+status/audit comparisons reproduce it exactly.
+
+## The five requirements, as enforced in v0.2
+
+1. **No config drift.** The committed blob is authoritative; the
+   canonical mirror and the pf artifact are published artifacts. The
+   kqueue watcher content-checks both at least every 3 seconds and
+   auto-repairs artifact drift / quarantines canonical hand edits
+   (stash + restore). `omnid audit` reports four drift layers (pf
+   file, pf running, interfaces, routes); `--fix` re-deploys.
+2. **Instantly verified changes + auto rollback.** Unified pipeline:
+   parse -> validate (ALL adapters, e.g. pfctl -n + interface
+   existence) -> snapshot -> WAL -> apply (iface -> route -> pf) ->
+   verify (per adapter) -> record. `commit --confirm N` arms an
+   on-box timer whose deadline lives in `pending.json` — it survives
+   SSH loss *and* daemon restarts.
+3. **Single, simple config file, one language.** TOML. `rollback N`,
+   `history`, and backup are all the same operation because every
+   committed blob is archived.
+4. **Protection against hand modifications.** Artifacts are
+   disposable and watched; canonical hand edits are quarantined
+   (never lost, never silently applied — adopt via `omnid load` +
+   `commit`).
+5. **Works-or-reverts, with a verified revert.** Failure at apply or
+   verify triggers the revert ladder: **previous/LKG rung** (deployed
+   through the same pipeline, with the expected-hash comparison when
+   known), then **rescue rung** (default-deny + management pass, zero
+   managed interfaces — the bottom rung that cannot fail to exist).
+   Every revert re-runs the full verify pipeline; a revert only counts
+   if the combined state hash matches the pre-transaction snapshot.
+   Note: if only the rescue rung succeeds, rescue becomes the
+   committed config (the system converged to a verified known-good);
+   the operator's intended config remains in history for reload.
 
 ## As-built hardening notes (pledge + unveil lessons, OpenBSD 8.0)
 
 The daemon runs pledged to `stdio rpath wpath cpath unix exec fattr
-proc flock` with a locked unveil set. Hard-won details, recorded so
-v0.2 does not rediscover them:
+proc flock inet route` with a locked unveil set. Hard-won details,
+recorded so later versions do not rediscover them:
 
 - `flock` is a *pledge promise of its own* — the transaction lock was
   the first SIGABRT. `proc` is required because `Command::output()`
-  forks before exec.
+  forks before exec. `inet` is required by ifconfig(8) children
+  (AF_INET control sockets). `route` is required by route(8) children
+  (routing socket) — without it the child dies to a signal with EMPTY
+  stderr, which looks like an exec failure, not a security kill
+  (detect: `status.code()` is None -> mapped to -1).
 - The atomic tmp+rename write pattern needs write permission on the
   *containing directory* (the temp file is a sibling). That forced the
   design move: `/etc/pf.conf` is a symlink to the managed artifact in
@@ -99,19 +186,20 @@ v0.2 does not rediscover them:
 - `atomic_write` must not `mkdir` parent directories at runtime — all
   parents are pre-created by `Store::ensure()` before pledge applies;
   `mkdir /etc` under unveil is a spurious EPERM.
+- route(8) prints `get net X: not in table` on **stdout** with exit 1
+  (stderr empty) — parse for it on both streams. Host-form
+  `route get <addr>` legitimately falls through to the default route;
+  always use `route -n get -net <prefix>` for verification.
+- kqueue/kevent need no pledge promise, but a watch loop that closes
+  its vnode fds before acting has a blind window — an event arriving
+  during the action is lost forever. Poll with a short kevent timeout
+  and content-check every cycle; content comparison (not events) is
+  the real drift detector, and the daemon's own writes compare equal.
 
-## Deliberately NOT in v0.1
+## Deliberately NOT in v0.2
 
 - privsep split (front/back daemon processes; today: one root process
-  with unveil+pledge active from boot)
-- kqueue artifact watcher (audit is manual/scheduled for now)
-- interface/rdomain/route/bgp/iked adapters
+  with pledge+unveil active from boot)
+- interface routes (`-iface`), /32 host routes, rdomain management
+- bgpd/iked adapters (imsg/`*ctl` live push for minimal-action applies)
 - YANG/OpenConfig, gNMI northbound, HA config sync
-
-## Roadmap
-
-v0.2: privsep split (pledge fatal), kqueue watcher, interface + static
-route adapters. v0.3: bgpd + iked adapters (imsg/`*ctl` live push for
-minimal-action applies). v0.4: gNMI/REST northbound, YANG behind the
-same frontends. Fleet layer (the fwctl-style controller) drives the
-socket; Ansible is unnecessary against a transactional northbound.

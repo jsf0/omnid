@@ -1,14 +1,20 @@
 //! The transaction state machine — the component every other network
 //! OS fakes or omits.
 //!
-//! Commit pipeline (all stages on-box, serialized by flock):
-//!   parse -> validate -> snapshot -> WAL -> apply -> verify -> record
+//! v0.2: the pipeline is a unified multi-adapter deploy. Commit and
+//! revert are THE SAME operation with different desired configs:
 //!
-//! Failure at any stage after `snapshot` triggers the revert ladder:
-//!   target rung -> (LKG rung) -> rescue rung (default-deny + mgmt pass)
-//! and every revert is itself verified (live ruleset hash must match the
-//! pre-transaction snapshot). "It works or it reverts" is enforced here.
+//!   parse -> validate (all adapters) -> snapshot -> WAL -> apply
+//!            (iface -> route -> pf) -> verify (all adapters)
+//!            -> record -> [arm commit-confirm]
+//!
+//! Adapters are declarative diff-appliers: they compute the minimal
+//! action set against live state, so rollback needs no imperative
+//! inverse journal — it re-deploys the old config through the same
+//! machinery. Failure at any stage after snapshot triggers the revert
+//! ladder (target -> rescue), and every revert is itself verified.
 
+use crate::adapters::{self, StorePaths};
 use crate::diff;
 use crate::model::{Config, Firewall, Management};
 use crate::pf;
@@ -25,23 +31,22 @@ pub fn new_txn_id() -> String {
     format!("t{:012x}", sys::now_ms())
 }
 
-fn parse_cfg(text: &str) -> Result<Config, String> {
+pub fn parse_cfg(text: &str) -> Result<Config, String> {
     let c = Config::parse(text)?;
     c.check()?;
     Ok(c)
 }
 
-/// The config of last resort: management protection + default deny.
-/// The ladder's bottom rung must be a config that keeps SSH alive and
-/// blocks everything else, by construction.
+/// The config of last resort: management protection + default deny,
+/// no managed interfaces or routes. The ladder's bottom rung must keep
+/// SSH alive and block everything else, by construction.
 fn rescue_blob() -> String {
-    let cfg = Config {
-        management: Management::default(),
-        firewall: Firewall {
-            rules: vec!["block log all".to_string()],
-            tables: Default::default(),
-        },
+    let mut cfg = Config::empty();
+    cfg.firewall = Firewall {
+        rules: vec!["block log all".to_string()],
+        tables: Default::default(),
     };
+    cfg.management = Management::default();
     toml::to_string_pretty(&cfg).unwrap_or_default()
 }
 
@@ -51,20 +56,25 @@ pub fn boot_artifact(store: &Store) -> std::path::PathBuf {
     store.artifacts.join("pf-boot.conf")
 }
 
-/// validate + apply + verify; returns the post-apply live state hash.
-/// Tagged errors carry the failed stage name.
-fn deploy_cfg(store: &Store, cfg: &Config, txn_id: &str) -> Result<String, (String, String)> {
-    let text = pf::generate(cfg, txn_id);
-    pf::validate(&text, &store.tmp).map_err(|e| ("validate".to_string(), e))?;
-    pf::apply(&text, txn_id, &store.artifacts, &boot_artifact(store))
-        .map_err(|e| ("apply".to_string(), e))?;
-    pf::verify(txn_id).map_err(|e| ("verify".to_string(), e))?;
-    pf::state_hash().map_err(|e| ("verify".to_string(), e))
+fn store_paths(store: &Store) -> StorePaths {
+    StorePaths {
+        artifacts: store.artifacts.clone(),
+        boot_artifact: boot_artifact(store),
+    }
 }
 
-/// Post-apply store side: history entry, canonical committed config,
-/// candidate sync, state file, WAL cleanup. Returns the history seq.
-fn record(store: &Store, blob: &str, txn_id: &str, comment: &str, post_hash: &str) -> Result<u64, (String, String)> {
+/// Post-deploy store side: history entry, canonical committed config,
+/// candidate sync, state file (with the hashed universe, so later
+/// comparisons reproduce it), WAL cleanup. Returns the history seq.
+fn record(
+    store: &Store,
+    blob: &str,
+    txn_id: &str,
+    comment: &str,
+    post_hash: &str,
+    universe_ifaces: &[String],
+    universe_prefixes: &[String],
+) -> Result<u64, (String, String)> {
     let seq = store.next_seq();
     let entry = HistEntry {
         seq,
@@ -80,6 +90,11 @@ fn record(store: &Store, blob: &str, txn_id: &str, comment: &str, post_hash: &st
     store
         .write_committed(blob)
         .map_err(|e| ("store".to_string(), e))?;
+    // Publish the human-facing canonical mirror (the watcher keeps it
+    // equal to the committed blob; hand edits are quarantined).
+    store
+        .publish(blob)
+        .map_err(|e| ("store".to_string(), e))?;
     store
         .write_candidate(blob)
         .map_err(|e| ("store".to_string(), e))?;
@@ -89,46 +104,121 @@ fn record(store: &Store, blob: &str, txn_id: &str, comment: &str, post_hash: &st
             state_hash: post_hash.to_string(),
             blob_sha: entry.sha256.clone(),
             ts: entry.ts,
+            universe_ifaces: universe_ifaces.to_vec(),
+            universe_prefixes: universe_prefixes.to_vec(),
         })
         .map_err(|e| ("store".to_string(), e))?;
     let _ = fs::remove_file(store.wal.join(format!("{}.json", txn_id)));
     Ok(seq)
 }
 
-/// Parse a stored blob and run the full deploy + verify pipeline for it.
-/// `expect_hash` makes this a *verified* revert: the live ruleset after
-/// the revert must hash-match the pre-transaction snapshot.
-fn apply_blob(
+pub struct DeployOut {
+    pub seq: u64,
+    pub txn_id: String,
+    pub pre_hash: String,
+    pub post_hash: String,
+}
+
+/// The unified pipeline used by BOTH commits and reverts.
+///
+/// `old_blob` is the config the system most recently reflected. It
+/// drives managed-subset removals: things the OLD config managed that
+/// the DESIRED config does not are removed. For a commit that is the
+/// committed config; for reverting a failed commit it is the candidate
+/// (so candidate-added state is removed); for expiry it is the current
+/// committed config.
+fn run_deploy(
     store: &Store,
-    blob: &str,
+    desired_blob: &str,
+    old_blob: &str,
     comment: &str,
     expect_hash: Option<&str>,
-) -> Result<Value, (String, String)> {
-    let cfg = parse_cfg(blob).map_err(|e| ("parse".to_string(), e))?;
+) -> Result<DeployOut, (String, String)> {
+    let cfg = parse_cfg(desired_blob).map_err(|e| ("parse".to_string(), e))?;
+    let old = Config::parse(old_blob).unwrap_or_else(|_| Config::empty());
+
+    // Stage: validate — every adapter accepts BEFORE anything is applied.
+    adapters::validate(&cfg, &store.tmp).map_err(|e| ("validate".to_string(), e))?;
+
+    // Stage: snapshot. The universe (managed set hashed) is the union
+    // of desired+old — symmetric, so a commit's pre-hash and its
+    // expiry-revert post-hash cover identical universes.
+    let (universe_ifaces, universe_prefixes) = adapters::universe(&cfg, &old);
+    let pre_hash = adapters::combined_hash_universe(&universe_ifaces, &universe_prefixes)
+        .map_err(|e| ("snapshot".to_string(), e))?;
+
+    // Stage: WAL — evidence of an in-flight apply for crash recovery.
     let txn_id = new_txn_id();
-    let post = deploy_cfg(store, &cfg, &txn_id)?;
+    let wal_path = store.wal.join(format!("{}.json", txn_id));
+    let wal = json!({
+        "txn_id": txn_id, "ts": sys::now(), "stage": "apply",
+        "pre_state_hash": pre_hash,
+        "old_blob_sha": sys::sha256_hex(old_blob),
+    });
+    let _ = sys::atomic_write(&wal_path, &serde_json::to_string_pretty(&wal).unwrap(), 0o600);
+
+    // Stage: apply — dependency order: interfaces -> routes -> pf.
+    adapters::apply(&cfg, &old, &txn_id, &store_paths(store)).map_err(|e| {
+        let _ = fs::remove_file(&wal_path);
+        ("apply".to_string(), e)
+    })?;
+
+    // Stage: verify — live state must match desired, per adapter.
+    adapters::verify(&cfg, &txn_id).map_err(|e| {
+        let _ = fs::remove_file(&wal_path);
+        ("verify".to_string(), e)
+    })?;
+    let post_hash = adapters::combined_hash_universe(&universe_ifaces, &universe_prefixes)
+        .map_err(|e| ("verify".to_string(), e))?;
+
+    // A revert only counts if the post-deploy state hash matches the
+    // pre-transaction snapshot of the transaction being undone.
     if let Some(h) = expect_hash {
-        if post != h {
+        if post_hash != h {
             return Err((
                 "verify".to_string(),
-                format!("post-revert live hash {} != pre-transaction hash {}", post, h),
+                format!("post-deploy state hash {} != pre-transaction hash {}", post_hash, h),
             ));
         }
     }
-    let seq = record(store, blob, &txn_id, comment, &post)?;
-    Ok(json!({"ok": true, "seq": seq, "txn_id": txn_id, "state_hash": post, "revert_verified": expect_hash.is_some()}))
+
+    // Stage: record.
+    let seq = record(
+        store,
+        desired_blob,
+        &txn_id,
+        comment,
+        &post_hash,
+        &universe_ifaces,
+        &universe_prefixes,
+    )?;
+    Ok(DeployOut {
+        seq,
+        txn_id,
+        pre_hash,
+        post_hash,
+    })
 }
 
-/// The escalation ladder. Each rung is a (blob, expect_hash, label).
-/// Rescue is appended automatically as the final rung.
-fn revert_ladder(store: &Store, rungs: Vec<(String, Option<String>, String)>, reason: &str) -> Value {
-    let mut all: Vec<(String, Option<String>, String)> = rungs;
-    all.push((rescue_blob(), None, "rescue".to_string()));
-    for (blob, expect, label) in &all {
-        match apply_blob(store, blob, &format!("auto-revert [{}] {}", label, reason), expect.as_deref()) {
-            Ok(v) => {
-                sys::syslog(5, &format!("revert ladder: rung '{}' succeeded and verified", label));
-                return json!({"ok": true, "rung": label, "result": v});
+/// The escalation ladder. Each rung is (desired_blob, old_blob,
+/// expect_hash, label). Rescue is appended automatically as the final
+/// rung — old_blob for rescue is the current committed config so all
+/// managed state is unmanaged.
+fn revert_ladder(store: &Store, rungs: Vec<(String, String, Option<String>, String)>, reason: &str) -> Value {
+    let mut all = rungs;
+    let committed = store.read_committed().unwrap_or_default();
+    all.push((rescue_blob(), committed, None, "rescue".to_string()));
+    for (desired, old, expect, label) in &all {
+        match run_deploy(
+            store,
+            desired,
+            old,
+            &format!("auto-revert [{}] {}", label, reason),
+            expect.as_deref(),
+        ) {
+            Ok(out) => {
+                sys::syslog(5, &format!("revert ladder: rung '{}' deployed and verified", label));
+                return json!({"ok": true, "rung": label, "seq": out.seq, "txn_id": out.txn_id, "state_hash": out.post_hash});
             }
             Err((stage, detail)) => {
                 sys::syslog(4, &format!("revert ladder: rung '{}' failed at {}: {}", label, stage, detail));
@@ -148,98 +238,44 @@ pub fn commit(store: &Store, confirm_secs: Option<u64>, comment: &str) -> Value 
             Ok(c) => c,
             Err(e) => return errv("candidate", &e),
         };
-        let cfg = match parse_cfg(&cand) {
-            Ok(c) => c,
-            Err(e) => return errv("parse", &e),
-        };
-        let txn_id = new_txn_id();
+        let old = store.read_committed().unwrap_or_default();
 
-        // Stage: validate — pf would reject nothing after this point.
-        let text = pf::generate(&cfg, &txn_id);
-        if let Err(e) = pf::validate(&text, &store.tmp) {
-            return errv("validate", &e);
-        }
-
-        // Stage: snapshot.
-        let prev_blob = store.read_committed().ok();
-        let pre_hash = match pf::state_hash() {
-            Ok(h) => h,
-            Err(e) => return errv("snapshot", &e),
-        };
-
-        // Stage: WAL — evidence of an in-flight apply for crash recovery.
-        let wal_path = store.wal.join(format!("{}.json", txn_id));
-        let wal = json!({
-            "txn_id": txn_id, "ts": sys::now(), "stage": "apply",
-            "prev_state_hash": pre_hash,
-            "prev_blob_sha": prev_blob.as_deref().map(sys::sha256_hex),
-        });
-        let _ = sys::atomic_write(&wal_path, &serde_json::to_string_pretty(&wal).unwrap(), 0o600);
-
-        // Stage: apply.
-        if let Err(e) = pf::apply(&text, &txn_id, &store.artifacts, &boot_artifact(store)) {
-            sys::syslog(3, &format!("commit {} failed at apply: {}", txn_id, e));
-            let rungs: Vec<(String, Option<String>, String)> = match &prev_blob {
-                Some(b) => vec![(b.clone(), Some(pre_hash.clone()), "previous".to_string())],
-                None => vec![],
-            };
-            let rb = revert_ladder(store, rungs, "commit apply failure");
-            let _ = fs::remove_file(&wal_path);
-            return json!({"ok": false, "stage": "apply", "detail": e, "txn_id": txn_id, "revert": rb});
-        }
-
-        // Stage: verify — proof this exact ruleset is live.
-        if let Err(e) = pf::verify(&txn_id) {
-            sys::syslog(3, &format!("commit {} failed at verify: {}", txn_id, e));
-            let rungs: Vec<(String, Option<String>, String)> = match &prev_blob {
-                Some(b) => vec![(b.clone(), Some(pre_hash.clone()), "previous".to_string())],
-                None => vec![],
-            };
-            let rb = revert_ladder(store, rungs, "commit verification failure");
-            let _ = fs::remove_file(&wal_path);
-            return json!({"ok": false, "stage": "verify", "detail": e, "txn_id": txn_id, "revert": rb});
-        }
-        let post_hash = match pf::state_hash() {
-            Ok(h) => h,
-            Err(e) => return errv("verify", &format!("state hash: {}", e)),
-        };
-
-        // Stage: record (store side of the commit).
-        let seq = match record(store, &cand, &txn_id, comment, &post_hash) {
-            Ok(s) => s,
+        match run_deploy(store, &cand, &old, comment, None) {
             Err((stage, detail)) => {
-                // Kernel applied but store failed: revert for consistency.
-                let rungs: Vec<(String, Option<String>, String)> = match &prev_blob {
-                    Some(b) => vec![(b.clone(), Some(pre_hash.clone()), "previous".to_string())],
-                    None => vec![],
+                sys::syslog(3, &format!("commit failed at {}: {}", stage, detail));
+                // Revert through the same pipeline. old_blob for the
+                // revert is the CANDIDATE: anything it half-applied is
+                // candidate-managed and must be removed.
+                let rungs = if old.is_empty() {
+                    vec![]
+                } else {
+                    vec![(old.clone(), cand.clone(), None, "previous".to_string())]
                 };
-                let rb = revert_ladder(store, rungs, "store failure after apply");
-                return json!({"ok": false, "stage": stage, "detail": detail, "txn_id": txn_id, "revert": rb});
+                let rb = revert_ladder(store, rungs, "commit failure");
+                json!({"ok": false, "stage": stage, "detail": detail, "revert": rb})
             }
-        };
-
-        // Stage: pending / confirm.
-        match confirm_secs {
-            Some(n) => {
-                let p = Pending {
-                    txn_id: txn_id.clone(),
-                    deadline: sys::now() + n,
-                    prev_state_hash: pre_hash,
-                    prev_blob: prev_blob.unwrap_or_default(),
-                    ts: sys::now(),
-                };
-                if let Err(e) = store.write_pending(&p) {
-                    return errv("store", &e);
+            Ok(out) => match confirm_secs {
+                Some(n) => {
+                    let p = Pending {
+                        txn_id: out.txn_id.clone(),
+                        deadline: sys::now() + n,
+                        prev_state_hash: out.pre_hash.clone(),
+                        prev_blob: old,
+                        ts: sys::now(),
+                    };
+                    if let Err(e) = store.write_pending(&p) {
+                        return errv("store", &e);
+                    }
+                    sys::syslog(6, &format!("commit seq {} txn {} armed commit-confirm ({}s)", out.seq, out.txn_id, n));
+                    json!({"ok": true, "seq": out.seq, "txn_id": out.txn_id, "state_hash": out.post_hash, "confirm_deadline": p.deadline, "confirm_secs": n})
                 }
-                sys::syslog(6, &format!("commit seq {} txn {} armed commit-confirm ({}s)", seq, txn_id, n));
-                json!({"ok": true, "seq": seq, "txn_id": txn_id, "state_hash": post_hash, "confirm_deadline": p.deadline, "confirm_secs": n})
-            }
-            None => {
-                if let Err(e) = store.clear_pending() {
-                    return errv("store", &e);
+                None => {
+                    if let Err(e) = store.clear_pending() {
+                        return errv("store", &e);
+                    }
+                    json!({"ok": true, "seq": out.seq, "txn_id": out.txn_id, "state_hash": out.post_hash})
                 }
-                json!({"ok": true, "seq": seq, "txn_id": txn_id, "state_hash": post_hash})
-            }
+            },
         }
     });
     match inner {
@@ -269,7 +305,6 @@ pub fn confirm(store: &Store) -> Value {
 
 /// `rollback N` — revert to the config N commits back (Junos semantics).
 /// With no N: revert the pending commit-confirm immediately.
-/// Every revert goes through apply_blob => it is verified.
 pub fn rollback(store: &Store, n: Option<u64>) -> Value {
     let inner = store.with_lock(|| {
         if n.is_none() {
@@ -278,15 +313,16 @@ pub fn rollback(store: &Store, n: Option<u64>) -> Value {
                 Ok(None) => json!({"ok": false, "stage": "rollback", "detail": "no pending commit and no N given"}),
                 Ok(Some(p)) => {
                     sys::syslog(6, "rollback: reverting pending commit-confirm");
-                    match apply_blob(store, &p.prev_blob, "manual rollback of pending commit", Some(&p.prev_state_hash)) {
-                        Ok(v) => {
+                    let cur_committed = store.read_committed().unwrap_or_default();
+                    match run_deploy(store, &p.prev_blob, &cur_committed, "manual rollback of pending commit", Some(&p.prev_state_hash)) {
+                        Ok(out) => {
                             let _ = store.clear_pending();
-                            json!({"ok": true, "revert_verified": true, "result": v})
+                            json!({"ok": true, "revert_verified": true, "seq": out.seq, "txn_id": out.txn_id, "state_hash": out.post_hash})
                         }
                         Err((stage, detail)) => {
                             let rb = revert_ladder(
                                 store,
-                                vec![(p.prev_blob.clone(), Some(p.prev_state_hash.clone()), "pending-previous".to_string())],
+                                vec![(p.prev_blob.clone(), cur_committed, Some(p.prev_state_hash.clone()), "pending-previous".to_string())],
                                 "rollback of pending commit failed",
                             );
                             json!({"ok": false, "stage": stage, "detail": detail, "revert": rb})
@@ -312,19 +348,19 @@ pub fn rollback(store: &Store, n: Option<u64>) -> Value {
             Ok(b) => b,
             Err(e) => return errv("store", &e),
         };
+        let cur_committed = store.read_committed().unwrap_or_default();
         let comment = format!("rollback {} to seq {}", n, entry.seq);
-        match apply_blob(store, &blob, &comment, None) {
-            Ok(v) => {
+        match run_deploy(store, &blob, &cur_committed, &comment, None) {
+            Ok(out) => {
                 let _ = store.clear_pending();
-                json!({"ok": true, "rolled_back_to_seq": entry.seq, "revert_verified": true, "result": v})
+                json!({"ok": true, "rolled_back_to_seq": entry.seq, "revert_verified": true, "seq": out.seq, "txn_id": out.txn_id, "state_hash": out.post_hash})
             }
             Err((stage, detail)) => {
-                let committed = store.read_committed().ok();
-                let rungs: Vec<(String, Option<String>, String)> = match committed {
-                    Some(c) => vec![(c, None, "LKG".to_string())],
-                    None => vec![],
-                };
-                let rb = revert_ladder(store, rungs, "rollback failed");
+                let rb = revert_ladder(
+                    store,
+                    vec![(cur_committed.clone(), cur_committed, None, "LKG".to_string())],
+                    "rollback failed",
+                );
                 json!({"ok": false, "stage": stage, "detail": detail, "revert": rb})
             }
         }
@@ -347,16 +383,19 @@ pub fn expiry_revert(store: &Store) -> Value {
                 return json!({"ok": false, "stage": "expiry", "detail": "not yet due"});
             }
             sys::syslog(6, &format!("commit-confirm {} expired; reverting", p.txn_id));
-            match apply_blob(store, &p.prev_blob, "commit-confirm expiry", Some(&p.prev_state_hash)) {
-                Ok(v) => {
+            // old_blob = current committed (what the unconfirmed commit
+            // made true): everything it manages and prev doesn't is removed.
+            let cur_committed = store.read_committed().unwrap_or_default();
+            match run_deploy(store, &p.prev_blob, &cur_committed, "commit-confirm expiry", Some(&p.prev_state_hash)) {
+                Ok(out) => {
                     let _ = store.clear_pending();
                     sys::syslog(5, "commit-confirm expiry revert applied and VERIFIED");
-                    json!({"ok": true, "revert_verified": true, "result": v})
+                    json!({"ok": true, "revert_verified": true, "seq": out.seq, "txn_id": out.txn_id, "state_hash": out.post_hash})
                 }
                 Err((stage, detail)) => {
                     let rb = revert_ladder(
                         store,
-                        vec![(p.prev_blob.clone(), Some(p.prev_state_hash.clone()), "pending-previous".to_string())],
+                        vec![(p.prev_blob.clone(), cur_committed, Some(p.prev_state_hash.clone()), "pending-previous".to_string())],
                         "expiry revert failure",
                     );
                     json!({"ok": false, "stage": stage, "detail": detail, "revert": rb})
@@ -371,7 +410,7 @@ pub fn expiry_revert(store: &Store) -> Value {
 }
 
 /// Startup recovery: a leftover WAL file means a commit died mid-apply
-/// and the kernel may hold an unrecorded ruleset. Revert to committed.
+/// and the kernel may hold unrecorded state. Re-deploy committed.
 pub fn crash_recovery(store: &Store) -> Value {
     let mut leftovers: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(rd) = fs::read_dir(&store.wal) {
@@ -388,35 +427,33 @@ pub fn crash_recovery(store: &Store) -> Value {
     for p in &leftovers {
         let _ = fs::remove_file(p);
     }
-    sys::syslog(4, &format!("crash recovery: {} leftover WAL entries; reverting to committed", leftovers.len()));
-    let rungs: Vec<(String, Option<String>, String)> = match store.read_committed() {
-        Ok(c) => vec![(c, None, "LKG".to_string())],
-        Err(_) => vec![],
-    };
-    let v = revert_ladder(store, rungs, "crash recovery");
+    sys::syslog(4, &format!("crash recovery: {} leftover WAL entries; re-deploying committed", leftovers.len()));
+    let committed = store.read_committed().unwrap_or_default();
+    let v = revert_ladder(
+        store,
+        vec![(committed.clone(), committed, None, "LKG".to_string())],
+        "crash recovery",
+    );
     json!({"ok": true, "recovered": true, "revert": v})
 }
 
-/// Parse + validate the candidate WITHOUT applying anything.
+/// Parse + validate the candidate against all adapters WITHOUT applying.
 pub fn check(store: &Store) -> Value {
     match store.read_candidate() {
         Err(e) => errv("candidate", &e),
         Ok(cand) => match parse_cfg(&cand) {
             Err(e) => json!({"ok": false, "stage": "parse", "detail": e}),
-            Ok(cfg) => {
-                let text = pf::generate(&cfg, "check0000");
-                match pf::validate(&text, &store.tmp) {
-                    Err(e) => json!({"ok": false, "stage": "validate", "detail": e}),
-                    Ok(()) => {
-                        let committed = store.read_committed().ok();
-                        let changed = match committed {
-                            Some(c) => parse_cfg(&c).map(|cc| cc.normalized() != cfg.normalized()).unwrap_or(true),
-                            None => true,
-                        };
-                        json!({"ok": true, "candidate_valid": true, "differs_from_committed": changed})
-                    }
+            Ok(cfg) => match adapters::validate(&cfg, &store.tmp) {
+                Err(e) => json!({"ok": false, "stage": "validate", "detail": e}),
+                Ok(()) => {
+                    let committed = store.read_committed().ok();
+                    let changed = match committed {
+                        Some(c) => parse_cfg(&c).map(|cc| cc.normalized() != cfg.normalized()).unwrap_or(true),
+                        None => true,
+                    };
+                    json!({"ok": true, "candidate_valid": true, "differs_from_committed": changed})
                 }
-            }
+            },
         },
     }
 }
@@ -449,11 +486,23 @@ pub fn status(store: &Store) -> Value {
     let hist = store.history().ok().unwrap_or_default();
     let st = store.read_state().ok().flatten();
     let pending = store.read_pending().ok().flatten();
-    let live = pf::state_hash().ok();
-    let matches = match (&st, &live) {
-        (Some(s), Some(l)) => s.state_hash == *l,
-        _ => false,
+    // Compare against the recorded universe so the hash matches exactly.
+    let matches = match &st {
+        Some(s) => adapters::combined_hash_universe(&s.universe_ifaces, &s.universe_prefixes)
+            .map(|h| h == s.state_hash)
+            .unwrap_or(false),
+        None => false,
     };
+    let drift = committed
+        .as_deref()
+        .and_then(|c| parse_cfg(c).ok())
+        .map(|cfg| {
+            let old = parse_cfg(&committed.clone().unwrap_or_default()).unwrap_or_else(|_| Config::empty());
+            let d = adapters::drift_report(&cfg, &old);
+            let ifd = d.get("interfaces").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
+            let rtd = d.get("routes").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
+            (ifd, rtd)
+        });
     json!({
         "ok": true,
         "pf_enabled": pf::is_enabled().ok(),
@@ -466,6 +515,8 @@ pub fn status(store: &Store) -> Value {
             _ => true,
         },
         "state_matches_live": matches,
+        "iface_drift": drift.as_ref().map(|(i, _)| *i).unwrap_or(false),
+        "route_drift": drift.as_ref().map(|(_, r)| *r).unwrap_or(false),
         "pending": pending.map(|p| json!({
             "txn_id": p.txn_id,
             "deadline": p.deadline,
@@ -487,13 +538,13 @@ pub fn history(store: &Store) -> Value {
     }
 }
 
-/// Drift audit, both layers:
-///  - file drift: does /etc/pf.conf still equal the artifact the
-///    committed config generates? (hand edits)
-///  - running drift: does the live kernel ruleset hash still equal the
-///    state recorded at commit time? (hand pfctl loads)
-/// `--fix` regenerates + reloads the committed config with its original
-/// transaction marker.
+/// Drift audit, every layer:
+///  - pf file drift (artifact vs regeneration) and running drift
+///    (live ruleset hash vs commit-time hash)
+///  - interface drift (desired vs parsed live state)
+///  - route drift (desired gateways vs route gets)
+/// `--fix` re-deploys the committed config (diff-apply = no-op where
+/// state is already correct).
 pub fn audit(store: &Store, fix: bool) -> Value {
     let inner = store.with_lock(|| {
         let committed = match store.read_committed() {
@@ -504,32 +555,157 @@ pub fn audit(store: &Store, fix: bool) -> Value {
             Ok(c) => c,
             Err(e) => return errv("store", &format!("committed config corrupt: {}", e)),
         };
+        let old = parse_cfg(&committed).unwrap_or_else(|_| Config::empty());
         let st = store.read_state().ok().flatten();
         let txn_id = st.as_ref().map(|s| s.txn_id.clone()).unwrap_or_else(new_txn_id);
         let expected_artifact = pf::generate(&cfg, &txn_id);
         let current_artifact = fs::read_to_string(pf::BOOT_PF).unwrap_or_default();
         let file_drift = current_artifact != expected_artifact;
 
-        let live = pf::state_hash().ok();
-        let running_drift = match (&st, &live) {
-            (Some(s), Some(l)) => s.state_hash != *l,
-            _ => false,
+        let live = store.read_state().ok().flatten().and_then(|s| {
+            adapters::combined_hash_universe(&s.universe_ifaces, &s.universe_prefixes).ok().map(|h| (s.state_hash, h))
+        });
+        let running_drift = match live {
+            Some((recorded, current)) => recorded != current,
+            None => false,
         };
+        let adapter_drift = adapters::drift_report(&cfg, &old);
+        let iface_drift = adapter_drift
+            .get("interfaces")
+            .and_then(|v| v.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        let route_drift = adapter_drift
+            .get("routes")
+            .and_then(|v| v.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
 
-        if fix && (file_drift || running_drift) {
-            sys::syslog(5, "audit --fix: regenerating committed config and reloading live ruleset");
-            return match deploy_cfg(store, &cfg, &txn_id) {
-                Ok(post) => {
-                    let again_ok = match (&st, &live) {
-                        (Some(s), _) => s.state_hash == post,
-                        _ => true,
-                    };
-                    json!({"ok": true, "file_drift": file_drift, "running_drift": running_drift, "fixed": true, "live_hash_after_fix": post, "live_matches_recorded": again_ok})
-                }
-                Err((stage, detail)) => errv(&stage, &detail),
+        let any_drift = file_drift || running_drift || iface_drift || route_drift;
+        if fix && any_drift {
+            sys::syslog(5, "audit --fix: re-deploying committed config");
+            return match repair_locked(store) {
+                Ok(v) => json!({"ok": true, "file_drift": file_drift, "running_drift": running_drift,
+                                "iface_drift": iface_drift, "route_drift": route_drift,
+                                "adapters": adapter_drift, "fixed": v}),
+                Err(e) => errv("repair", &e),
             };
         }
-        json!({"ok": true, "file_drift": file_drift, "running_drift": running_drift, "fixed": false})
+        json!({"ok": true, "file_drift": file_drift, "running_drift": running_drift,
+               "iface_drift": iface_drift, "route_drift": route_drift,
+               "adapters": adapter_drift, "fixed": false})
+    });
+    match inner {
+        Ok(v) => v,
+        Err(e) => errv("lock", &e),
+    }
+}
+
+/// Re-deploy the committed config through the adapter pipeline (lock is
+/// already held by the caller). Diff-apply means no-op where state is
+/// already correct; the pf reload preserves the recorded txn marker.
+fn repair_locked(store: &Store) -> Result<Value, String> {
+    let committed = store.read_committed()?;
+    let cfg = parse_cfg(&committed)?;
+    let old = Config::parse(&committed).unwrap_or_else(|_| Config::empty());
+    let txn_id = store
+        .read_state()
+        .ok()
+        .flatten()
+        .map(|s| s.txn_id)
+        .unwrap_or_else(new_txn_id);
+    // Reuse the recorded universe when present so the repaired state
+    // hash stays comparable; fall back to the config's own universe.
+    let (ui, up) = match store.read_state().ok().flatten() {
+        Some(s) if !s.universe_ifaces.is_empty() || !s.universe_prefixes.is_empty() => {
+            (s.universe_ifaces, s.universe_prefixes)
+        }
+        _ => {
+            let (i, p) = adapters::universe(&cfg, &old);
+            (i, p)
+        }
+    };
+    adapters::apply(&cfg, &old, &txn_id, &store_paths(store))?;
+    adapters::verify(&cfg, &txn_id)?;
+    let post = adapters::combined_hash_universe(&ui, &up)?;
+    store.write_state(&StateFile {
+        txn_id,
+        state_hash: post.clone(),
+        blob_sha: sys::sha256_hex(&committed),
+        ts: sys::now(),
+        universe_ifaces: ui,
+        universe_prefixes: up,
+    })?;
+    sys::syslog(5, "repair: committed config re-deployed and verified");
+    Ok(json!({"fixed": true, "live_hash_after_fix": post}))
+}
+
+/// Watcher entry point: repair only if the pf artifact drifted.
+pub fn repair_if_drift(store: &Store) -> Value {
+    let inner = store.with_lock(|| {
+        let committed = match store.read_committed() {
+            Ok(c) => c,
+            Err(e) => return errv("store", &e),
+        };
+        let cfg = match parse_cfg(&committed) {
+            Ok(c) => c,
+            Err(e) => return errv("store", &format!("committed config corrupt: {}", e)),
+        };
+        let txn_id = store
+            .read_state()
+            .ok()
+            .flatten()
+            .map(|s| s.txn_id)
+            .unwrap_or_else(new_txn_id);
+        let expected = pf::generate(&cfg, &txn_id);
+        let actual = fs::read_to_string(pf::BOOT_PF).unwrap_or_default();
+        if actual == expected {
+            return json!({"ok": true, "action": "none"});
+        }
+        sys::syslog(4, "watcher: /etc/pf.conf drifted from committed config; auto-repairing");
+        match repair_locked(store) {
+            Ok(v) => json!({"ok": true, "action": "repair", "result": v}),
+            Err(e) => {
+                sys::syslog(3, &format!("watcher auto-repair failed: {}", e));
+                json!({"ok": false, "action": "repair", "detail": e})
+            }
+        }
+    });
+    match inner {
+        Ok(v) => v,
+        Err(e) => errv("lock", &e),
+    }
+}
+
+/// Watcher entry point: if the canonical config file was hand-modified,
+/// stash the hand-edited copy and restore the committed blob. Nothing
+/// reaches the running system without a verified commit.
+pub fn quarantine_canonical(store: &Store) -> Value {
+    let inner = store.with_lock(|| {
+        let canonical = match fs::read_to_string(&store.conf) {
+            Ok(c) => c,
+            Err(_) => return json!({"ok": true, "action": "none"}),
+        };
+        let committed = match store.read_committed() {
+            Ok(c) => c,
+            Err(_) => return json!({"ok": true, "action": "none"}),
+        };
+        if canonical == committed {
+            return json!({"ok": true, "action": "none"});
+        }
+        let qpath = store.quarantine_dir().join(format!("{}.conf", sys::now()));
+        if let Err(e) = sys::atomic_write(&qpath, &canonical, 0o600) {
+            sys::syslog(3, &format!("quarantine: stash failed: {}", e));
+            return json!({"ok": false, "detail": e});
+        }
+        if let Err(e) = sys::atomic_write(&store.conf, &committed, 0o600) {
+            return json!({"ok": false, "detail": e});
+        }
+        sys::syslog(
+            4,
+            &format!("canonical config hand-modified; reverted (hand copy stashed at {})", qpath.display()),
+        );
+        json!({"ok": true, "action": "quarantine", "stashed": qpath.display().to_string()})
     });
     match inner {
         Ok(v) => v,
@@ -562,6 +738,8 @@ mod tests {
         let cfg = Config::parse(&rescue_blob()).unwrap();
         assert!(cfg.management.protect);
         assert!(cfg.firewall.rules.contains(&"block log all".to_string()));
+        assert!(cfg.interfaces.is_empty());
+        assert!(cfg.routing.static_routes.is_empty());
     }
 
     #[test]

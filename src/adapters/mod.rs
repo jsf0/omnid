@@ -1,0 +1,102 @@
+//! Adapter registry: ordering, cross-adapter validation, snapshot
+//! hashing, and drift reporting.
+//!
+//! Every adapter is a declarative diff-applier: given the desired config
+//! section (and, for managed-subset semantics, the previously reflected
+//! config), it computes the minimal action set against live state and
+//! executes it. Rollback is therefore just deploying the old config
+//! through the same machinery — no imperative inverse-op journals.
+
+use crate::model::Config;
+use serde_json::{json, Value};
+
+pub mod iface;
+pub mod route;
+
+// pf stays in src/pf.rs (v0.1 layout) and is treated as the third adapter.
+
+pub const IFCONFIG: &str = "/sbin/ifconfig";
+pub const ROUTE: &str = "/sbin/route";
+
+/// Dependency-ordered apply: interfaces -> routes -> pf.
+/// `old` is the config the system most recently reflected (committed
+/// config for a commit; the failed candidate when reverting a failure).
+pub fn apply(cfg: &Config, old: &Config, txn_id: &str, store_paths: &StorePaths) -> Result<(), String> {
+    iface::apply(cfg, old)?;
+    route::apply(cfg, old)?;
+    crate::pf::apply_cfg(cfg, txn_id, &store_paths.artifacts, &store_paths.boot_artifact)?;
+    Ok(())
+}
+
+/// All-or-nothing validation BEFORE anything touches the kernel.
+pub fn validate(cfg: &Config, tmp_dir: &std::path::Path) -> Result<(), String> {
+    iface::validate(cfg)?;
+    route::validate(cfg)?;
+    let text = crate::pf::generate(cfg, "validate00");
+    crate::pf::validate(&text, tmp_dir)?;
+    Ok(())
+}
+
+/// Verify live state matches desired for every adapter.
+pub fn verify(cfg: &Config, txn_id: &str) -> Result<(), String> {
+    iface::verify(cfg)?;
+    route::verify(cfg)?;
+    crate::pf::verify(txn_id)?;
+    Ok(())
+}
+
+/// Combined snapshot of the parts of the OS the config manages. The
+/// universe (which ifaces/prefixes are hashed) is the union of desired
+/// and old; since the union is symmetric, a commit's pre-hash and its
+/// expiry-revert post-hash cover the same universe. The universe is
+/// persisted in the state file so later status/audit comparisons
+/// reproduce it exactly.
+pub fn universe(cfg: &Config, old: &Config) -> (Vec<String>, Vec<String>) {
+    let mut ifaces: Vec<String> = cfg.interfaces.keys().cloned().collect();
+    for n in old.interfaces.keys() {
+        if !ifaces.contains(n) {
+            ifaces.push(n.clone());
+        }
+    }
+    ifaces.sort();
+    let mut prefixes: Vec<String> = cfg.routing.static_routes.keys().cloned().collect();
+    for p in old.routing.static_routes.keys() {
+        if !prefixes.contains(p) {
+            prefixes.push(p.clone());
+        }
+    }
+    prefixes.sort();
+    (ifaces, prefixes)
+}
+
+/// Hash over an explicit universe.
+pub fn combined_hash_universe(ifaces: &[String], prefixes: &[String]) -> Result<String, String> {
+    let mut s = String::new();
+    s.push_str(&format!("pf={}\n", crate::pf::state_hash()?));
+    for name in ifaces {
+        s.push_str(&format!("if:{}={}\n", name, iface::state_line(name)?));
+    }
+    for prefix in prefixes {
+        s.push_str(&format!("rt:{}={}\n", prefix, route::get_line(prefix)?));
+    }
+    Ok(crate::sys::sha256_hex(&s))
+}
+
+pub fn combined_hash(cfg: &Config, old: &Config) -> Result<String, String> {
+    let (ifaces, prefixes) = universe(cfg, old);
+    combined_hash_universe(&ifaces, &prefixes)
+}
+
+/// Human/JSON drift report for status and audit.
+pub fn drift_report(cfg: &Config, old: &Config) -> Value {
+    json!({
+        "interfaces": iface::drift(cfg, old),
+        "routes": route::drift(cfg, old),
+    })
+}
+
+/// Minimal struct of the paths adapters need (borrowed from Store).
+pub struct StorePaths {
+    pub artifacts: std::path::PathBuf,
+    pub boot_artifact: std::path::PathBuf,
+}

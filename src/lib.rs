@@ -5,6 +5,7 @@
 //! privsep split, kqueue artifact watcher, gNMI northbound) is later work;
 //! see DESIGN.md.
 
+pub mod adapters;
 pub mod diff;
 pub mod model;
 pub mod pf;
@@ -12,3 +13,5 @@ pub mod proto;
 pub mod store;
 pub mod sys;
 pub mod txn;
+pub mod watcher;
+

@@ -108,6 +108,14 @@ pub fn is_enabled() -> Result<bool, String> {
     Ok(out.contains("Status: Enabled"))
 }
 
+/// Load a config: archive per-transaction, atomically install as the
+/// boot artifact, then `pfctl -f` (atomic in-kernel two-phase swap — pf
+/// never runs a partial ruleset).
+pub fn apply_cfg(cfg: &Config, txn_id: &str, artifacts_dir: &Path, boot_artifact: &Path) -> Result<(), String> {
+    let text = generate(cfg, txn_id);
+    apply(&text, txn_id, artifacts_dir, boot_artifact)
+}
+
 /// Load the artifact: archive it per-transaction, atomically install it
 /// as the boot artifact (`/var/omnid/artifacts/pf-boot.conf`, which
 /// `/etc/pf.conf` symlinks to — the daemon never writes into /etc),

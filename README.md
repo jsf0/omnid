@@ -20,18 +20,30 @@ rules = [
   "block all",
   "pass out keep state",
 ]
+
+[interfaces.lo1]
+ips = ["127.0.1.1/32"]
+description = "services loopback"
+create = true
+up = true
+
+[routing.static]
+"10.99.0.0/24" = { gateway = "127.0.1.1" }
 EOF
 omnid load /root/edge.toml    # becomes the candidate
 omnid diff                    # see what would change
-omnid check                   # validate (pfctl -n), no changes
-omnid commit --comment "initial edge ruleset"
+omnid check                   # validate (pfctl -n, ifaces exist), no changes
+omnid commit --comment "edge baseline"
 omnid commit --confirm 5 --comment "risky change"   # auto-revert in 5s unless confirmed
 omnid confirm                 # keep it
-omnid status                  # committed / pending / live-vs-committed
+omnid status                  # committed / pending / live-vs-committed / drift
 omnid rollback 1              # revert one commit (verified)
-omnid audit                   # drift report (hand edits to /etc/pf.conf or live pf)
-omnid audit --fix             # regenerate + reload committed config
+omnid audit                   # 4-layer drift report (pf file/running, ifaces, routes)
+omnid audit --fix             # re-deploy the committed config
 omnid history
+# hand edits of /etc/pf.conf or /etc/omnid/omnid.conf are auto-reverted
+# by the watcher within seconds; canonical hand edits are stashed to
+# /var/omnid/quarantine/ and can be adopted via `omnid load <stash>`
 ```
 
 ## The guarantee

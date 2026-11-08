@@ -6,9 +6,10 @@ health-verified, and auto-reverted (and the revert itself is verified)
 if anything fails. See `DESIGN.md` for the architecture.
 
 Adapters: **pf** (firewall), **interfaces** (addresses/MTU/link
-state/creation), **static routes**, **WireGuard** (v0.4: keys, listen
-port, peer set, aips, endpoints, PSKs, keepalives), and **DHCP server**
-(v0.4: dhcpd subnets/ranges/options with service control).
+state/creation), **static routes** (gateway routes, /32 host routes,
+interface routes), **WireGuard** (keys, listen port, peer set, aips,
+endpoints, PSKs, keepalives), and **DHCP server** (dhcpd
+subnets/ranges/options, host reservations, with service control).
 
 ## Quick start (on the OpenBSD target, as root)
 
@@ -35,6 +36,8 @@ up = true
 
 [routing.static]
 "10.99.0.0/24" = { gateway = "127.0.1.1" }
+"10.99.1.0/24" = { interface = "wg0" }   # route directly out wg0
+"10.98.0.5/32" = { gateway = "127.0.1.1" }  # /32 host route
 
 [interfaces.wg0]
 ips = ["10.99.9.1/24"]
@@ -69,6 +72,10 @@ max_lease_time = 172800
 [dhcpd.subnets."10.10.0.0/24"]
 router = "10.10.0.1"
 range = ["10.10.0.100", "10.10.0.200"]
+
+[dhcpd.hosts."printer"]
+mac = "AA:BB:CC:DD:EE:FF"
+address = "10.10.0.50"
 EOF
 omnid load /root/edge.toml    # becomes the candidate
 omnid diff                    # see what would change
@@ -131,6 +138,7 @@ or the daemon dies.
 - `cargo test` — unit tests (crypto RFC 7748 vectors, model, store,
   adapters, privsep validators)
 - `tests/integration.sh` — root integration suite on a live pf system
-  (88 assertions); independently verifies via `pfctl`, `ifconfig`,
+  (111 assertions); independently verifies via `pfctl`, `ifconfig`,
   `route` and `pgrep` that every claim holds — including end-to-end
-  WireGuard key agreement against the wg(4) driver
+  WireGuard key agreement against the wg(4) driver, interface-route
+  renumber convergence, and dhcpd works-or-reverts

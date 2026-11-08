@@ -45,7 +45,7 @@ pub enum PrivReq {
     IfMtu { iface: String, mtu: u32 },
     IfDesc { iface: String, desc: String },
     RouteGet { prefix: String },
-    RouteAdd { prefix: String, gw: String },
+    RouteAdd { prefix: String, gw: String, iface: bool },
     RouteDelete { prefix: String },
     // ---- v0.4: WireGuard (all via ifconfig(8) wg verbs) ----
     IfWgKey { iface: String, key: String },
@@ -111,8 +111,8 @@ pub fn valid_addr(s: &str) -> Result<(), String> {
 
 pub fn valid_prefix(s: &str) -> Result<(), String> {
     match parse_addr_prefix(s) {
-        Some(ap) if ap.prefix < 32 => Ok(()),
-        _ => Err(format!("bad prefix {:?}", s)),
+        Some(_) => Ok(()),
+        None => Err(format!("bad prefix {:?}", s)),
     }
 }
 
@@ -179,7 +179,7 @@ pub fn validate(req: &PrivReq) -> Result<(), String> {
             valid_desc(desc)
         }
         RouteGet { prefix } | RouteDelete { prefix } => valid_prefix(prefix),
-        RouteAdd { prefix, gw } => {
+        RouteAdd { prefix, gw, .. } => {
             valid_prefix(prefix)?;
             valid_addr(gw)
         }
@@ -290,11 +290,9 @@ pub fn dispatch(req: PrivReq, uid: u32, gid: u32) -> PrivRsp {
         IfDelAddr { iface, addr } => run(IFCONFIG, vec![iface, "inet".into(), addr, "delete".into()]),
         IfMtu { iface, mtu } => run(IFCONFIG, vec![iface, "mtu".into(), mtu.to_string()]),
         IfDesc { iface, desc } => run(IFCONFIG, vec![iface, "description".into(), desc]),
-        RouteGet { prefix } => run(ROUTE, vec!["-n".into(), "get".into(), "-net".into(), prefix]),
-        RouteAdd { prefix, gw } => {
-            run(ROUTE, vec!["-n".into(), "add".into(), "-net".into(), prefix, gw])
-        }
-        RouteDelete { prefix } => run(ROUTE, vec!["-n".into(), "delete".into(), "-net".into(), prefix]),
+        RouteGet { prefix } => run(ROUTE, route_argv("get", &prefix, None, false)),
+        RouteAdd { prefix, gw, iface } => run(ROUTE, route_argv("add", &prefix, Some(&gw), iface)),
+        RouteDelete { prefix } => run(ROUTE, route_argv("delete", &prefix, None, false)),
         IfWgKey { iface, key } => run(IFCONFIG, vec![iface, "wgkey".into(), key]),
         IfWgPort { iface, port } => run(IFCONFIG, vec![iface, "wgport".into(), port.to_string()]),
         IfWgPeer { iface, peer, psk, endpoint, aips, pka, descr } => {
@@ -338,6 +336,34 @@ pub fn dispatch(req: PrivReq, uid: u32, gid: u32) -> PrivRsp {
             run(DHCPD, argv)
         }
     }
+}
+
+/// Build route(8) argv for the net/host and iface forms.
+///
+/// route(8) facts (verified on OpenBSD 8.0): `-net X/32` fails with
+/// "netmask missing" — /32 destinations MUST use the `-host` form
+/// (e.g. `route -n add -host 10.0.0.5 127.0.1.1`). `-iface` is a FLAG
+/// ("destination directly reachable", clears RTF_GATEWAY), not a
+/// keyword: the gateway token is still an address, and it must be an
+/// address ON the interface — `route add -net X/24 -iface wg0` dies
+/// with "bad address" (the interface name is parsed as a hostname).
+pub fn route_argv(cmd: &str, prefix: &str, gw: Option<&str>, iface: bool) -> Vec<String> {
+    // prefix is validated to be "a.b.c.d/N" before this runs.
+    let (form, dest) = if prefix.ends_with("/32") {
+        ("-host", prefix.trim_end_matches("/32").to_string())
+    } else {
+        ("-net", prefix.to_string())
+    };
+    let mut argv = vec!["-n".to_string(), cmd.to_string()];
+    if iface {
+        argv.push("-iface".to_string());
+    }
+    argv.push(form.to_string());
+    argv.push(dest);
+    if let Some(g) = gw {
+        argv.push(g.to_string());
+    }
+    argv
 }
 
 /// dhcpd_stop: SIGTERM all dhcpd processes, then wait (bounded) for
@@ -416,10 +442,52 @@ mod tests {
     #[test]
     fn routes_and_addrs() {
         assert!(valid_prefix("10.99.0.0/24").is_ok());
-        assert!(valid_prefix("10.99.0.1/32").is_err()); // host routes rejected
+        assert!(valid_prefix("10.99.0.1/32").is_ok()); // /32 host routes allowed (v0.4.1)
         assert!(valid_addr("127.0.1.1").is_ok());
         assert!(valid_addr("127.0.1.1;reboot").is_err());
         assert!(valid_prefix("banana/24").is_err());
+    }
+
+    #[test]
+    fn route_argv_forms() {
+        // net form
+        assert_eq!(
+            route_argv("add", "10.99.0.0/24", Some("127.0.1.1"), false),
+            vec!["-n", "add", "-net", "10.99.0.0/24", "127.0.1.1"]
+        );
+        // /32 -> host form (route(8) rejects "-net X/32")
+        assert_eq!(
+            route_argv("add", "10.99.0.5/32", Some("127.0.1.1"), false),
+            vec!["-n", "add", "-host", "10.99.0.5", "127.0.1.1"]
+        );
+        assert_eq!(
+            route_argv("get", "10.99.0.5/32", None, false),
+            vec!["-n", "get", "-host", "10.99.0.5"]
+        );
+        // interface route: -iface flag + address gateway
+        assert_eq!(
+            route_argv("add", "10.99.1.0/24", Some("10.99.9.1"), true),
+            vec!["-n", "add", "-iface", "-net", "10.99.1.0/24", "10.99.9.1"]
+        );
+        // host iface route
+        assert_eq!(
+            route_argv("add", "10.99.3.7/32", Some("10.99.9.1"), true),
+            vec!["-n", "add", "-iface", "-host", "10.99.3.7", "10.99.9.1"]
+        );
+        assert_eq!(
+            route_argv("delete", "10.99.0.5/32", None, false),
+            vec!["-n", "delete", "-host", "10.99.0.5"]
+        );
+    }
+
+    #[test]
+    fn route_request_validation() {
+        assert!(validate(&PrivReq::RouteAdd { prefix: "10.99.0.0/24".into(), gw: "127.0.1.1".into(), iface: false }).is_ok());
+        assert!(validate(&PrivReq::RouteAdd { prefix: "10.99.0.5/32".into(), gw: "127.0.1.1".into(), iface: false }).is_ok());
+        assert!(validate(&PrivReq::RouteAdd { prefix: "10.99.0.5/32".into(), gw: "bogus".into(), iface: false }).is_err());
+        assert!(validate(&PrivReq::RouteGet { prefix: "10.99.0.5/32".into() }).is_ok());
+        assert!(validate(&PrivReq::RouteGet { prefix: "10.99.0.0/33".into() }).is_err());
+        assert!(validate(&PrivReq::RouteDelete { prefix: "10.99.0.5/32".into() }).is_ok());
     }
 
     #[test]

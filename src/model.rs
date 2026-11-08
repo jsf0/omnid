@@ -109,18 +109,23 @@ pub struct Routing {
     /// Static routes, keyed by prefix ("10.99.0.0/24"). Managed-subset:
     /// routes previously in the committed config but absent from the
     /// candidate are deleted; kernel routes never mentioned by omnid
-    /// are left alone.
+    /// are left alone. v0.4.1: /32 host routes and interface routes
+    /// are supported (semantics verified against route(8)).
     #[serde(default, rename = "static")]
     pub static_routes: BTreeMap<String, StaticRoute>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct StaticRoute {
-    /// Next-hop gateway address (v0.2: gateway routes only).
+    /// Next-hop gateway address (RTF_GATEWAY routes: `route add
+    /// -net|-host <prefix> <gw>`). Exactly one of gateway/interface.
     #[serde(default)]
     pub gateway: Option<String>,
-    /// Interface routes are planned; rejected for now so no unverified
-    /// semantics ship.
+    /// Interface route ("destination directly reachable", no gateway):
+    /// `route add -iface -net|-host <prefix> <addr-on-if>`, where the
+    /// address is the interface's primary IPv4 address, resolved by
+    /// omnid at validate/apply time (route(8) needs an address, not
+    /// the name — "-iface wg0" is the classic bad-address trap).
     #[serde(default)]
     pub interface: Option<String>,
 }
@@ -198,6 +203,10 @@ pub struct DhcpdCfg {
     /// Subnets, keyed by prefix ("10.10.0.0/24").
     #[serde(default)]
     pub subnets: BTreeMap<String, DhcpdSubnet>,
+    /// Host reservations (fixed-address), keyed by host name
+    /// ("printer"). v0.4.1.
+    #[serde(default)]
+    pub hosts: BTreeMap<String, DhcpdHost>,
 }
 
 /// One DHCP subnet (`[dhcpd.subnets."<prefix>"]`).
@@ -210,6 +219,30 @@ pub struct DhcpdSubnet {
     /// Dynamic pool bounds; omit for a reservations-only subnet.
     #[serde(default)]
     pub range: Vec<String>,
+}
+
+/// One host reservation (`[dhcpd.hosts."<name>"]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DhcpdHost {
+    /// Hardware (MAC) address, "aa:bb:cc:dd:ee:ff" (normalized to
+    /// lowercase on validation).
+    pub mac: String,
+    /// Reserved IPv4 address; must fall inside a configured subnet.
+    pub address: String,
+}
+
+/// Validate and normalize a MAC address ("aa:bb:cc:dd:ee:ff").
+pub fn valid_mac(s: &str) -> Option<String> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    for p in &parts {
+        if p.len() != 2 || !p.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+    }
+    Some(parts.join(":").to_ascii_lowercase())
 }
 
 pub fn parse_addr_prefix(s: &str) -> Option<AddrPrefix> {
@@ -301,22 +334,28 @@ impl Config {
         for (prefix, route) in &self.routing.static_routes {
             let ap = parse_addr_prefix(prefix)
                 .ok_or_else(|| format!("routing.static: bad prefix {:?}", prefix))?;
-            if ap.prefix == 32 {
-                return Err(format!("routing.static: host routes (/32) not yet supported: {}", prefix));
-            }
             match (&route.gateway, &route.interface) {
                 (Some(g), None) => {
                     if parse_ipv4(g).is_none() {
                         return Err(format!("routing.static {}: bad gateway {:?}", prefix, g));
                     }
                 }
+                (None, Some(ifn)) => {
+                    if ifn.is_empty()
+                        || ifn.len() > 15
+                        || !ifn.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                    {
+                        return Err(format!("routing.static {}: bad interface name {:?}", prefix, ifn));
+                    }
+                }
                 _ => {
                     return Err(format!(
-                        "routing.static {}: gateway required (interface routes not yet supported in v0.2)",
+                        "routing.static {}: exactly one of gateway or interface required",
                         prefix
                     ));
                 }
             }
+            let _ = ap.prefix; // /32 allowed (host routes, -host form)
         }
         for (name, w) in &self.wireguard {
             if !valid_wg_iface_name(name) {
@@ -438,6 +477,52 @@ impl Config {
                     }
                 }
             }
+            let mut seen_macs: Vec<String> = Vec::new();
+            let mut seen_addrs: Vec<&str> = Vec::new();
+            for (name, host) in &d.hosts {
+                if name.is_empty()
+                    || name.len() > 64
+                    || !name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                {
+                    return Err(format!("dhcpd.hosts: bad host name {:?}", name));
+                }
+                let mac = valid_mac(&host.mac)
+                    .ok_or_else(|| format!("dhcpd.hosts {}: bad MAC {:?}", name, host.mac))?;
+                // dhcpd accepts mixed-case hex; `mac` (normalized) is
+                // used for the duplicate check only.
+                if seen_macs.contains(&mac) {
+                    return Err(format!("dhcpd.hosts {}: duplicate MAC {}", name, mac));
+                }
+                seen_macs.push(mac);
+                if seen_addrs.contains(&host.address.as_str()) {
+                    return Err(format!("dhcpd.hosts {}: duplicate address {}", name, host.address));
+                }
+                seen_addrs.push(&host.address);
+                match parse_ipv4(&host.address) {
+                    Some(ip) => {
+                        let inside = d
+                            .subnets
+                            .keys()
+                            .any(|p| match parse_addr_prefix(p) {
+                                Some(ap) => {
+                                    ip_in_prefix(ip, parse_ipv4(&ap.addr).unwrap_or(0), ap.prefix)
+                                }
+                                None => false,
+                            });
+                        if !inside {
+                            return Err(format!(
+                                "dhcpd.hosts {}: address {} is outside every configured subnet",
+                                name, host.address
+                            ));
+                        }
+                    }
+                    None => {
+                        return Err(format!("dhcpd.hosts {}: bad address {:?}", name, host.address));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -492,13 +577,58 @@ mod tests {
     }
 
     #[test]
-    fn reject_iface_route_and_host_route() {
-        let c1 = Config::parse("[routing.static]\n\"10.0.0.0/24\" = { interface = \"lo1\" }\n").unwrap();
-        assert!(c1.check().is_err());
-        let c2 = Config::parse("[routing.static]\n\"10.0.0.1/32\" = { gateway = \"1.2.3.4\" }\n").unwrap();
-        assert!(c2.check().is_err());
-        let c3 = Config::parse("[routing.static]\n\"10.0.0.0/24\" = {}\n").unwrap();
-        assert!(c3.check().is_err());
+    fn route_form_validation() {
+        // both gateway and interface -> rejected
+        let c = Config::parse("[routing.static]\n\"10.0.0.0/24\" = { gateway = \"1.2.3.4\", interface = \"wg0\" }\n").unwrap();
+        assert!(c.check().is_err());
+        // neither -> rejected
+        let c = Config::parse("[routing.static]\n\"10.0.0.0/24\" = { }\n").unwrap();
+        assert!(c.check().is_err());
+        // bad interface name -> rejected
+        let c = Config::parse("[routing.static]\n\"10.0.0.0/24\" = { interface = \"wg0;rm\" }\n").unwrap();
+        assert!(c.check().is_err());
+        // /32 host routes are ALLOWED (v0.4.1)
+        let c = Config::parse("[routing.static]\n\"10.0.0.5/32\" = { gateway = \"1.2.3.4\" }\n").unwrap();
+        c.check().unwrap();
+        // /32 interface routes are ALLOWED
+        let c = Config::parse("[routing.static]\n\"10.0.0.5/32\" = { interface = \"wg0\" }\n").unwrap();
+        c.check().unwrap();
+    }
+
+    // ---- v0.4.1 ----
+
+    #[test]
+    fn dhcpd_host_validation() {
+        let base = "[dhcpd]\nenabled = true\nlisten = [\"vether0\"]\n[dhcpd.subnets.\"10.10.0.0/24\"]\n";
+        // good reservation
+        let t = format!("{}[dhcpd.hosts.\"printer\"]\nmac = \"aa:bb:cc:dd:ee:ff\"\naddress = \"10.10.0.50\"\n", base);
+        Config::parse(&t).unwrap().check().unwrap();
+        // address outside every subnet
+        let t = format!("{}[dhcpd.hosts.\"x\"]\nmac = \"aa:bb:cc:dd:ee:ff\"\naddress = \"192.168.1.50\"\n", base);
+        assert!(Config::parse(&t).unwrap().check().is_err());
+        // bad MAC
+        let t = format!("{}[dhcpd.hosts.\"x\"]\nmac = \"aa:bb:cc\"\naddress = \"10.10.0.50\"\n", base);
+        assert!(Config::parse(&t).unwrap().check().is_err());
+        // duplicate MAC (case-insensitive)
+        let t = format!("{}[dhcpd.hosts.\"a\"]\nmac = \"AA:BB:CC:DD:EE:FF\"\naddress = \"10.10.0.50\"\n[dhcpd.hosts.\"b\"]\nmac = \"aa:bb:cc:dd:ee:ff\"\naddress = \"10.10.0.51\"\n", base);
+        assert!(Config::parse(&t).unwrap().check().is_err());
+        // duplicate address
+        let t = format!("{}[dhcpd.hosts.\"a\"]\nmac = \"aa:bb:cc:dd:ee:01\"\naddress = \"10.10.0.50\"\n[dhcpd.hosts.\"b\"]\nmac = \"aa:bb:cc:dd:ee:02\"\naddress = \"10.10.0.50\"\n", base);
+        assert!(Config::parse(&t).unwrap().check().is_err());
+        // injection-y host name
+        let t = format!("{}[dhcpd.hosts.\"x {{ bogus\"]\nmac = \"aa:bb:cc:dd:ee:ff\"\naddress = \"10.10.0.50\"\n", base);
+        assert!(Config::parse(&t).unwrap().check().is_err());
+    }
+
+    #[test]
+    fn mac_parsing() {
+        assert_eq!(valid_mac("AA:BB:CC:DD:EE:FF").unwrap(), "aa:bb:cc:dd:ee:ff");
+        assert_eq!(valid_mac("01:02:03:04:05:06").unwrap(), "01:02:03:04:05:06");
+        assert!(valid_mac("aa:bb:cc:dd:ee").is_none()); // 5 parts
+        assert!(valid_mac("aa:bb:cc:dd:ee:f").is_none()); // short part
+        assert!(valid_mac("aa:bb:cc:dd:ee:gg").is_none()); // non-hex
+        assert!(valid_mac("aabbccddeeff").is_none()); // no colons
+        assert!(valid_mac("aa-bb-cc-dd-ee-ff").is_none()); // dashes
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# omnid — design (v0.4)
+# omnid — design (v0.4.1)
 
 A transactional, unified control plane for OpenBSD: one canonical config
 file, atomic works-or-reverts commits, health-verified applies, verified
@@ -172,13 +172,27 @@ routes -> pf -> dhcpd** (v0.4).
   addresses omnid never managed are left alone (`strict = true` makes
   `ips` authoritative). `create = true` creates missing interfaces
   (loN/vlanN/gifN) and destroys them when they leave the config.
-- **static routes** (`[routing.static]`): gateway routes via
-  `route -n add/delete -net`. Verification form is
-  `route -n get -net <prefix>` (exit 1 + "not in table" when absent —
-  note it prints that on STDOUT). Managed-subset: routes previously in
-  the committed config but absent now are deleted; foreign routes are
-  never touched. Interface routes (`-iface`) and /32 host routes are
-  rejected at validate for now (unverified semantics do not ship).
+- **static routes** (`[routing.static]`): three forms, all semantics
+  verified against route(8) (v0.4.1):
+  - gateway routes (`gateway = "a.b.c.d"`): `route -n add -net
+    <prefix> <gw>`; verification compares the `gateway:` line.
+  - /32 host routes: route(8) rejects `-net X/32` ("netmask
+    missing"), so /32s use the `-host` form throughout. `route get
+    -host X` NEVER reports "not in table" — an absent host route
+    falls through to the default (or a covering net) route with exit
+    0 — so absence is detected by requiring the `destination:` line
+    (which names the matched route, not the query) to equal the
+    queried address.
+  - interface routes (`interface = "wg0"`): "destination directly
+    reachable" — `route add -iface -net <prefix> <addr-on-if>`.
+    `-iface` is a FLAG (clears RTF_GATEWAY); the gateway token must
+    be an address ON the interface (`-iface wg0` alone dies with
+    "bad address"), so omnid resolves the interface's primary IPv4
+    address. Verification compares (no gateway line) + interface +
+    `if address:` — the ifa comparison is what makes an interface
+    renumber converge. Managed-subset: routes previously in the
+    committed config but absent now are deleted; foreign routes are
+    never touched.
 - **WireGuard** (`[wireguard.<name>]`, v0.4): the wg-specific state of
   an interface — private key, listen port, peer set — via ifconfig(8)
   wg verbs (`wgkey`, `wgport`, `wgpeer` + per-peer params, `-wgpeer`).
@@ -193,6 +207,9 @@ routes -> pf -> dhcpd** (v0.4).
   no reload, so a change is stop + start through the parent, with the
   service bounced only when the artifact or listen set changed or the
   service state is wrong (audit/repair re-deploys are not restarts).
+  Host reservations (`[dhcpd.hosts."<name>"]` with `mac` + `address`,
+  validated case-insensitively against the configured subnets, emitted
+  as `host <name> { hardware ethernet ...; fixed-address ...; }`).
   Absent section = never touched; `enabled = false` = managed but
   stopped; section removed after being managed = stopped.
 
@@ -299,12 +316,12 @@ recorded so later versions do not rediscover them:
   and content-check every cycle; content comparison (not events) is
   the real drift detector, and the daemon's own writes compare equal.
 
-## Deliberately NOT in v0.4
+## Deliberately NOT in v0.4.1
 
-- interface routes (`-iface`), /32 host routes, rdomain management
+- rdomain management
 - wg endpoint hostnames (IPv4 literal endpoints only for now —
   resolution in the parent would need a resolver story)
-- dhcpd host reservations (fixed-address) and shared networks
+- dhcpd shared networks / dynamic-DNS reservations
 - bgpd/iked adapters (imsg/`*ctl` live push for minimal-action applies)
 - YANG/OpenConfig, gNMI northbound, HA config sync
 - supervisor is unpledged (documented compromise: it only forks, reaps,
@@ -335,3 +352,23 @@ they are never rediscovered)
 - The rc script carries `# BEFORE: dhcpd` so rcorder(8) converges the
   committed config (including a dhcpd restart) before the base dhcpd
   starts at boot.
+
+## route(8) traps (all ktrace/VM-verified, v0.4.1)
+
+- `-net X/32` is rejected ("netmask missing") — /32 destinations must
+  use the `-host` form in add, get AND delete.
+- `route get -host X` never says "not in table": an absent host route
+  falls through to the default route (or any covering net route) with
+  exit 0. The `destination:` line names the MATCHED route, not the
+  query — an exact destination comparison is the only reliable
+  absence test. (Test scripts must do the same; exit codes lie.)
+- `-iface` is a flag ("destination directly reachable", clears
+  RTF_GATEWAY), not an interface selector: the gateway token is still
+  an address, and it must be an address ON the interface — `-iface
+  wg0` is parsed as a hostname and dies with "bad address" even when
+  the interface exists and holds an address.
+- An `-iface` route's `route get` output has NO `gateway:` line and an
+  ` if address:` line (note the single leading space); comparing the
+  ifa is what makes interface renumbering converge (the kernel may or
+  may not flush dependent routes on address deletion — the stale-ifa
+  comparison forces a re-add either way).

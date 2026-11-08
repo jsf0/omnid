@@ -33,7 +33,7 @@ pub trait PrivOps: Send + Sync {
     fn if_mtu(&self, iface: &str, mtu: u32) -> Result<(i32, String, String), String>;
     fn if_desc(&self, iface: &str, desc: &str) -> Result<(i32, String, String), String>;
     fn route_get(&self, prefix: &str) -> Result<(i32, String, String), String>;
-    fn route_add(&self, prefix: &str, gw: &str) -> Result<(i32, String, String), String>;
+    fn route_add(&self, prefix: &str, gw: &str, iface: bool) -> Result<(i32, String, String), String>;
     fn route_delete(&self, prefix: &str) -> Result<(i32, String, String), String>;
     // ---- v0.4: WireGuard ----
     fn wg_key(&self, iface: &str, key: &str) -> Result<(i32, String, String), String>;
@@ -126,13 +126,16 @@ impl PrivOps for DirectOps {
         sys::run(IFCONFIG, &[iface, "description", desc])
     }
     fn route_get(&self, prefix: &str) -> Result<(i32, String, String), String> {
-        sys::run(ROUTE, &["-n", "get", "-net", prefix])
+        let argv = crate::privsep::route_argv("get", prefix, None, false);
+        sys::run(ROUTE, &argv.iter().map(|s| s.as_str()).collect::<Vec<_>>())
     }
-    fn route_add(&self, prefix: &str, gw: &str) -> Result<(i32, String, String), String> {
-        sys::run(ROUTE, &["-n", "add", "-net", prefix, gw])
+    fn route_add(&self, prefix: &str, gw: &str, iface: bool) -> Result<(i32, String, String), String> {
+        let argv = crate::privsep::route_argv("add", prefix, Some(gw), iface);
+        sys::run(ROUTE, &argv.iter().map(|s| s.as_str()).collect::<Vec<_>>())
     }
     fn route_delete(&self, prefix: &str) -> Result<(i32, String, String), String> {
-        sys::run(ROUTE, &["-n", "delete", "-net", prefix])
+        let argv = crate::privsep::route_argv("delete", prefix, None, false);
+        sys::run(ROUTE, &argv.iter().map(|s| s.as_str()).collect::<Vec<_>>())
     }
     fn wg_key(&self, iface: &str, key: &str) -> Result<(i32, String, String), String> {
         sys::run(IFCONFIG, &[iface, "wgkey", key])
@@ -308,10 +311,11 @@ impl PrivOps for RpcOps {
     fn route_get(&self, prefix: &str) -> Result<(i32, String, String), String> {
         self.exec_rsp(PrivReq::RouteGet { prefix: prefix.to_string() })
     }
-    fn route_add(&self, prefix: &str, gw: &str) -> Result<(i32, String, String), String> {
+    fn route_add(&self, prefix: &str, gw: &str, iface: bool) -> Result<(i32, String, String), String> {
         self.exec_rsp(PrivReq::RouteAdd {
             prefix: prefix.to_string(),
             gw: gw.to_string(),
+            iface,
         })
     }
     fn route_delete(&self, prefix: &str) -> Result<(i32, String, String), String> {

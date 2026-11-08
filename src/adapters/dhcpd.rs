@@ -99,6 +99,14 @@ pub fn generate(cfg: &Config) -> Result<String, String> {
         }
         s.push_str("}\n");
     }
+    // Host reservations (v0.4.1): fixed-address blocks. dhcpd accepts
+    // mixed-case hex; keys are validated at model check.
+    for (name, host) in &d.hosts {
+        s.push_str(&format!("\nhost {} {{\n", name));
+        s.push_str(&format!("\thardware ethernet {};\n", host.mac));
+        s.push_str(&format!("\tfixed-address {};\n", host.address));
+        s.push_str("}\n");
+    }
     Ok(s)
 }
 
@@ -328,5 +336,26 @@ range = [\"10.10.0.100\", \"10.10.0.200\"]
         assert!(text.contains("subnet 192.168.50.0 netmask 255.255.255.0 {"));
         assert!(!text.contains("option routers"));
         assert!(!text.contains("range"));
+    }
+
+    #[test]
+    fn generate_host_reservations() {
+        let cfg = Config::parse(
+            "[dhcpd]\nenabled = true\nlisten = [\"vether0\"]\n\
+             [dhcpd.subnets.\"10.10.0.0/24\"]\nrouter = \"10.10.0.1\"\n\
+             [dhcpd.hosts.\"printer\"]\nmac = \"AA:BB:CC:DD:EE:FF\"\naddress = \"10.10.0.50\"\n\
+             [dhcpd.hosts.\"nas-1\"]\nmac = \"aa:bb:cc:dd:ee:01\"\naddress = \"10.10.0.51\"\n",
+        )
+        .unwrap();
+        cfg.check().unwrap();
+        let text = generate(&cfg).unwrap();
+        assert!(text.contains("\nhost printer {\n"));
+        assert!(text.contains("\thardware ethernet AA:BB:CC:DD:EE:FF;\n"));
+        assert!(text.contains("\tfixed-address 10.10.0.50;\n"));
+        assert!(text.contains("\nhost nas-1 {\n"));
+        assert!(text.contains("\tfixed-address 10.10.0.51;\n"));
+        // deterministic order (BTreeMap)
+        let again = generate(&cfg).unwrap();
+        assert_eq!(text, again);
     }
 }

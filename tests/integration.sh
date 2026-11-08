@@ -392,6 +392,116 @@ if pgrep -x dhcpd >/dev/null; then bad "dhcpd running after section removal"; el
 if ifconfig vether0 >/dev/null 2>&1; then bad "vether0 not destroyed"; else ok "vether0 destroyed"; fi
 
 echo
+echo "== T18: /32 host routes + interface routes (v0.4.1) =="
+ifconfig lo5 destroy 2>/dev/null
+cat > $TDIR/crt1.toml <<'EOF'
+[firewall]
+rules = ["block all", "pass out keep state"]
+
+[interfaces.lo5]
+ips = ["127.0.5.1/32"]
+create = true
+up = true
+
+[interfaces.wg0]
+ips = ["10.99.9.1/24"]
+create = true
+up = true
+
+[routing.static]
+"10.98.0.5/32" = { gateway = "127.0.5.1" }
+"10.99.1.0/24" = { interface = "wg0" }
+"10.99.2.7/32" = { interface = "wg0" }
+EOF
+$OMNID load $TDIR/crt1.toml >/dev/null && $OMNID commit --comment "T18 host+iface routes" >/dev/null \
+    && ok "commit with host+iface routes ok" || bad "commit with host+iface routes failed"
+route -n get -host 10.98.0.5 2>/dev/null | grep -q "gateway: 127.0.5.1" \
+    && ok "/32 host route via -host form present" || bad "/32 host route missing"
+route -n get -net 10.99.1.0/24 2>/dev/null | grep -q "interface: wg0" \
+    && ok "interface route (net) present" || bad "interface route (net) missing"
+route -n get -net 10.99.1.0/24 2>/dev/null | grep -v gateway | grep -q "if address: 10.99.9.1" \
+    && ok "interface route resolved via wg0 primary address" || bad "if address wrong"
+route -n get -net 10.99.1.0/24 2>/dev/null | grep -q "^    gateway:" \
+    && bad "iface route has a gateway line (should be RTF_GATEWAY-clear)" || ok "iface route has no gateway line"
+route -n get -host 10.99.2.7 2>/dev/null | grep -q "interface: wg0" \
+    && ok "/32 interface route (host form) present" || bad "/32 iface route missing"
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "route drift   : false" && ok "audit clean for route forms" || bad "route drift dirty ($AUD)"
+
+echo
+echo "== T18b: interface route survives address renumber (converges) =="
+# Change wg0's address: the kernel flushes the dependent iface route;
+# omnid must re-add it via the NEW primary address.
+sed 's|ips = \["10.99.9.1/24"\]|ips = ["10.99.9.2/24"]|' $TDIR/crt1.toml > $TDIR/crt2.toml
+$OMNID load $TDIR/crt2.toml >/dev/null && $OMNID commit --comment "T18b renumber wg0" >/dev/null \
+    && ok "commit renumbering wg0 ok" || bad "commit renumbering wg0 failed"
+route -n get -net 10.99.1.0/24 2>/dev/null | grep -q "interface: wg0" \
+    && ok "iface route re-converged after renumber" || bad "iface route lost after renumber"
+route -n get -net 10.99.1.0/24 2>/dev/null | grep -v gateway | grep -q "if address: 10.99.9.2" \
+    && ok "renumbered iface route uses the new primary address" || bad "iface route ifa stale after renumber"
+
+echo
+echo "== T18c: interface route to missing interface rejected at validate ==="
+sed 's|interface = "wg0" }|interface = "wg9" }|' $TDIR/crt2.toml > $TDIR/crt3.toml
+$OMNID load $TDIR/crt3.toml >/dev/null
+if $OMNID commit --comment "T18c must fail" >/dev/null 2>&1; then
+    bad "commit with nonexistent route interface should fail"
+else
+    ok "commit rejected (route interface does not exist)"
+fi
+
+echo
+echo "== T18d: route removal (managed-subset) =="
+$OMNID load $TDIR/c7.toml >/dev/null && $OMNID commit --comment "T18d remove routes" >/dev/null \
+    && ok "route teardown commit ok" || bad "route teardown commit failed"
+# NOTE: `route get -host X` falls through to the default route when the
+# host route is absent (exit 0, destination: 0.0.0.0), so presence is
+# asserted via the destination line, not the exit code.
+if route -n get -host 10.98.0.5 2>/dev/null | grep -q "^destination: 10.98.0.5"; then bad "host route still present"; else ok "/32 host route removed"; fi
+if route -n get -net 10.99.1.0/24 >/dev/null 2>&1; then bad "iface route still present"; else ok "interface route removed"; fi
+
+echo
+echo "== T19: dhcpd host reservations (v0.4.1) =="
+ifconfig vether0 destroy 2>/dev/null
+cat > $TDIR/crs1.toml <<'EOF'
+[firewall]
+rules = ["block all", "pass out keep state"]
+
+[interfaces.vether0]
+ips = ["10.10.0.1/24"]
+up = true
+create = true
+
+[dhcpd]
+enabled = true
+listen = ["vether0"]
+
+[dhcpd.subnets."10.10.0.0/24"]
+router = "10.10.0.1"
+
+[dhcpd.hosts."printer"]
+mac = "AA:BB:CC:DD:EE:FF"
+address = "10.10.0.50"
+
+[dhcpd.hosts."nas-1"]
+mac = "aa:bb:cc:dd:ee:01"
+address = "10.10.0.51"
+EOF
+$OMNID load $TDIR/crs1.toml >/dev/null && $OMNID commit --comment "T19 reservations" >/dev/null \
+    && ok "commit with host reservations ok" || bad "commit with reservations failed"
+pgrep -x dhcpd >/dev/null && ok "dhcpd running with reservations" || bad "dhcpd not running"
+grep -q "host printer {" /etc/dhcpd.conf && ok "printer reservation block present" || bad "printer block missing"
+grep -q "hardware ethernet AA:BB:CC:DD:EE:FF;" /etc/dhcpd.conf && ok "printer MAC present" || bad "printer MAC missing"
+grep -q "fixed-address 10.10.0.50;" /etc/dhcpd.conf && ok "printer fixed-address present" || bad "printer fixed-address missing"
+grep -q "host nas-1 {" /etc/dhcpd.conf && ok "second reservation present" || bad "second reservation missing"
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "dhcpd drift   : false" && ok "audit clean for reservations" || bad "dhcpd drift dirty ($AUD)"
+# teardown
+$OMNID load $TDIR/c7.toml >/dev/null && $OMNID commit --comment "T19 teardown" >/dev/null \
+    && ok "reservation teardown commit ok" || bad "reservation teardown failed"
+if pgrep -x dhcpd >/dev/null; then bad "dhcpd still running after teardown"; else ok "dhcpd stopped after teardown"; fi
+
+echo
 echo "== summary =="
 echo "PASS: $PASS  FAIL: $FAIL"
 echo

@@ -6,8 +6,10 @@
 //!
 //!   supervisor (root, unpledged)         — forks/respawns, waitpid
 //!   └─ server-parent (root, pledged      — typed imsg dispatch,
-//!        "exec proc inet route unix",     execs pfctl/ifconfig/route,
-//!        unveil: /dev/pf only writable)  forked from clean supervisor
+//!        "stdio rpath wpath cpath        execs pfctl/ifconfig/route/
+//!        exec proc inet route unix       dhcpd/pgrep/pkill,
+//!        ps sendfd id getpw",            unveil: /dev/pf, /var/db,
+//!        unveil: those + /var/empty      /var/empty only writable)
 //!      └─ child (_omnid user, pledged    — UDS listener + client
 //!           "stdio rpath wpath cpath      protocol, TOML + tool-output
 //!           unix flock fattr" — NO exec,  parsing, store, watcher,
@@ -75,7 +77,7 @@ fn main() {
         }
     };
     unsafe {
-        libc::signal(libc::SIGTERM, on_sigterm as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_sigterm as *const () as libc::sighandler_t);
     }
 
     let mut crashes: VecDeque<u64> = VecDeque::new();

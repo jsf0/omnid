@@ -126,7 +126,7 @@ pub fn drift(cfg: &Config, old: &Config) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // (parsing happens inline in get(); the test below covers the strip logic)
 
     #[test]
     fn parse_get_output() {

@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use crate::crypto::valid_wg_key;
 
 /// Top-level canonical configuration (`/etc/omnid/omnid.conf`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -17,6 +18,18 @@ pub struct Config {
     pub interfaces: BTreeMap<String, InterfaceCfg>,
     #[serde(default)]
     pub routing: Routing,
+    /// WireGuard interfaces (v0.4). Each entry owns the wg-specific
+    /// state of the interface (private key, listen port, peers). The
+    /// interface itself — existence, addresses, mtu, link state — is
+    /// managed by the `[interfaces]` adapter; a `[wireguard.X]`
+    /// section therefore requires an `[interfaces.X]` section.
+    #[serde(default)]
+    pub wireguard: BTreeMap<String, WgCfg>,
+    /// The LAN DHCP server (dhcpd(8), v0.4). Absent = omnid does not
+    /// touch the service at all; present with `enabled = false` =
+    /// manage it but keep it stopped.
+    #[serde(default)]
+    pub dhcpd: Option<DhcpdCfg>,
 }
 
 /// Management-plane protection. When `protect` is true the pf adapter
@@ -119,6 +132,86 @@ pub struct AddrPrefix {
     pub prefix: u8,
 }
 
+/// One WireGuard interface (the `[wireguard.<name>]` section).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WgCfg {
+    /// Interface private key, base64 (32 bytes). Write-only against
+    /// the kernel: verification derives the public key (X25519) and
+    /// compares it to the kernel-reported `wgpubkey`.
+    pub private_key: String,
+    /// UDP listen port (`wgport`).
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    /// When true, the peer list is authoritative: live peers that are
+    /// not in the config are removed even if omnid never managed them.
+    #[serde(default)]
+    pub strict: bool,
+    #[serde(default)]
+    pub peers: Vec<WgPeer>,
+}
+
+/// One WireGuard peer (`[[wireguard.<name>.peers]]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WgPeer {
+    /// Peer public key, base64 (32 bytes). The peer's identity.
+    pub public_key: String,
+    /// Cryptokey-routing prefixes routed to this peer. At least one
+    /// required; /32 host prefixes are allowed here (unlike static
+    /// routes, these are wg aips, not kernel routes).
+    #[serde(default)]
+    pub allowed_ips: Vec<String>,
+    /// Optional endpoint "a.b.c.d:port". Peers without an endpoint
+    /// are road-warriors (they initiate; we never can).
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Optional preshared key, base64 (32 bytes). Write-only: the
+    /// kernel only reports its presence ("wgpsk (present)").
+    #[serde(default)]
+    pub preshared_key: Option<String>,
+    #[serde(default)]
+    pub persistent_keepalive: Option<u32>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// The LAN DHCP server section (`[dhcpd]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DhcpdCfg {
+    /// Start (and keep running) dhcpd when true; manage the config
+    /// artifact but keep the daemon stopped when false.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Interfaces dhcpd listens on (argv to dhcpd(8)); validated as
+    /// interface names. Required when enabled.
+    #[serde(default)]
+    pub listen: Vec<String>,
+    /// `option domain-name`.
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// Global `option domain-name-servers`.
+    #[serde(default)]
+    pub dns: Vec<String>,
+    #[serde(default)]
+    pub default_lease_time: Option<u64>,
+    #[serde(default)]
+    pub max_lease_time: Option<u64>,
+    /// Subnets, keyed by prefix ("10.10.0.0/24").
+    #[serde(default)]
+    pub subnets: BTreeMap<String, DhcpdSubnet>,
+}
+
+/// One DHCP subnet (`[dhcpd.subnets."<prefix>"]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct DhcpdSubnet {
+    #[serde(default)]
+    pub router: Option<String>,
+    #[serde(default)]
+    pub dns: Vec<String>,
+    /// Dynamic pool bounds; omit for a reservations-only subnet.
+    #[serde(default)]
+    pub range: Vec<String>,
+}
+
 pub fn parse_addr_prefix(s: &str) -> Option<AddrPrefix> {
     let (addr, plen) = s.split_once('/')?;
     parse_ipv4(addr)?;
@@ -146,6 +239,35 @@ pub fn parse_ipv4(s: &str) -> Option<u32> {
         v = (v << 8) | n;
     }
     Some(v)
+}
+
+/// "a.b.c.d:port" (WireGuard peer endpoint form).
+pub fn parse_endpoint(s: &str) -> Option<(String, u16)> {
+    let (addr, port) = s.rsplit_once(':')?;
+    parse_ipv4(addr)?;
+    let p: u32 = port.parse().ok()?;
+    if p == 0 || p > 65535 {
+        return None;
+    }
+    Some((addr.to_string(), p as u16))
+}
+
+/// Does `addr` fall inside `net/plen`?
+pub fn ip_in_prefix(addr: u32, net: u32, plen: u8) -> bool {
+    if plen == 0 {
+        return true;
+    }
+    let mask: u32 = if plen >= 32 { u32::MAX } else { u32::MAX << (32 - plen) };
+    addr & mask == net & mask
+}
+
+/// WireGuard clone naming: "wg" + digits (wg0, wg1, ...).
+pub fn valid_wg_iface_name(s: &str) -> bool {
+    let digits = match s.strip_prefix("wg") {
+        Some(d) => d,
+        None => return false,
+    };
+    !digits.is_empty() && digits.len() <= 13 && digits.chars().all(|c| c.is_ascii_digit())
 }
 
 impl Config {
@@ -196,6 +318,127 @@ impl Config {
                 }
             }
         }
+        for (name, w) in &self.wireguard {
+            if !valid_wg_iface_name(name) {
+                return Err(format!("wireguard: bad interface name {:?} (expected wgN)", name));
+            }
+            if !self.interfaces.contains_key(name) {
+                return Err(format!(
+                    "wireguard.{}: no matching [interfaces.{}] section (existence and addresses are managed there; add it with create = true)",
+                    name, name
+                ));
+            }
+            if !valid_wg_key(&w.private_key) {
+                return Err(format!("wireguard.{}: bad private key (want 44-char base64, 32 bytes)", name));
+            }
+            if let Some(p) = w.listen_port {
+                if p == 0 {
+                    return Err(format!("wireguard.{}: listen_port must be 1-65535", name));
+                }
+            }
+            let mut seen: Vec<&str> = Vec::new();
+            for (i, peer) in w.peers.iter().enumerate() {
+                if !valid_wg_key(&peer.public_key) {
+                    return Err(format!("wireguard.{}.peers[{}]: bad public key", name, i));
+                }
+                if seen.contains(&peer.public_key.as_str()) {
+                    return Err(format!("wireguard.{}.peers[{}]: duplicate public key", name, i));
+                }
+                seen.push(&peer.public_key);
+                if peer.allowed_ips.is_empty() {
+                    return Err(format!("wireguard.{}.peers[{}]: at least one allowed_ips entry required", name, i));
+                }
+                for aip in &peer.allowed_ips {
+                    match parse_addr_prefix(aip) {
+                        Some(ap) if ap.prefix <= 32 => {}
+                        _ => return Err(format!("wireguard.{}.peers[{}]: bad allowed_ip {:?}", name, i, aip)),
+                    }
+                }
+                if let Some(ep) = &peer.endpoint {
+                    if parse_endpoint(ep).is_none() {
+                        return Err(format!("wireguard.{}.peers[{}]: bad endpoint {:?} (want \"a.b.c.d:port\")", name, i, ep));
+                    }
+                }
+                if let Some(psk) = &peer.preshared_key {
+                    if !valid_wg_key(psk) {
+                        return Err(format!("wireguard.{}.peers[{}]: bad preshared_key", name, i));
+                    }
+                }
+                if let Some(pka) = peer.persistent_keepalive {
+                    if pka == 0 || pka > 3600 {
+                        return Err(format!("wireguard.{}.peers[{}]: persistent_keepalive must be 1-3600", name, i));
+                    }
+                }
+                if let Some(d) = &peer.description {
+                    if d.is_empty() || d.len() > 128 || d.starts_with('-')
+                        || !d.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+                    {
+                        return Err(format!("wireguard.{}.peers[{}]: bad description", name, i));
+                    }
+                }
+            }
+        }
+        if let Some(d) = &self.dhcpd {
+            if d.enabled {
+                if d.listen.is_empty() {
+                    return Err("dhcpd: enabled but no listen interfaces configured".into());
+                }
+                if d.subnets.is_empty() {
+                    return Err("dhcpd: enabled but no subnets configured".into());
+                }
+            }
+            for ifn in &d.listen {
+                if ifn.is_empty() || ifn.len() > 15 || !ifn.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
+                    return Err(format!("dhcpd: bad listen interface {:?}", ifn));
+                }
+            }
+            if let Some(dom) = &d.domain {
+                if dom.is_empty() || dom.len() > 128
+                    || !dom.chars().all(|c| c.is_ascii_graphic() && c != '"' && c != '\\' && c != '\'' && !c.is_ascii_whitespace())
+                {
+                    return Err(format!("dhcpd: bad domain {:?}", dom));
+                }
+            }
+            for ns in &d.dns {
+                if parse_ipv4(ns).is_none() {
+                    return Err(format!("dhcpd: bad dns server {:?}", ns));
+                }
+            }
+            if let (Some(a), Some(b)) = (d.default_lease_time, d.max_lease_time) {
+                if a < 10 || b < 10 || a > b {
+                    return Err("dhcpd: lease times must be >= 10 and default <= max".into());
+                }
+            }
+            for (prefix, sub) in &d.subnets {
+                let ap = parse_addr_prefix(prefix)
+                    .ok_or_else(|| format!("dhcpd.subnets: bad prefix {:?}", prefix))?;
+                let net = parse_ipv4(&ap.addr).unwrap_or(0);
+                if let Some(r) = &sub.router {
+                    match parse_ipv4(r) {
+                        Some(ip) if ip_in_prefix(ip, net, ap.prefix) => {}
+                        _ => return Err(format!("dhcpd.subnets {}: router {} not inside the subnet", prefix, r)),
+                    }
+                }
+                for ns in &sub.dns {
+                    if parse_ipv4(ns).is_none() {
+                        return Err(format!("dhcpd.subnets {}: bad dns server {:?}", prefix, ns));
+                    }
+                }
+                if !sub.range.is_empty() {
+                    if sub.range.len() != 2 {
+                        return Err(format!("dhcpd.subnets {}: range needs exactly two addresses", prefix));
+                    }
+                    let (lo, hi) = (parse_ipv4(&sub.range[0]), parse_ipv4(&sub.range[1]));
+                    match (lo, hi) {
+                        (Some(a), Some(b)) if a <= b && ip_in_prefix(a, net, ap.prefix) && ip_in_prefix(b, net, ap.prefix) => {}
+                        (Some(_), Some(_)) => {
+                            return Err(format!("dhcpd.subnets {}: range endpoints not inside the subnet", prefix))
+                        }
+                        _ => return Err(format!("dhcpd.subnets {}: bad range addresses", prefix)),
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -211,6 +454,8 @@ impl Config {
             firewall: Firewall::default(),
             interfaces: BTreeMap::new(),
             routing: Routing::default(),
+            wireguard: BTreeMap::new(),
+            dhcpd: None,
         }
     }
 }
@@ -269,5 +514,130 @@ mod tests {
         let a = Config::parse("[firewall]\nrules = [\"block all\"]\n").unwrap();
         let b = Config::parse("[firewall]\n\nrules = [\"block all\"]  # comment\n").unwrap();
         assert_eq!(a.normalized(), b.normalized());
+    }
+
+    // ---- v0.4: wireguard + dhcpd model tests ----
+
+    /// RFC 7748 §6.1 Alice's private key (base64) — a real, valid
+    /// WireGuard-format key so parse tests exercise real values.
+    const PRIV_A: &str = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=";
+
+    fn wg_toml() -> String {
+        format!(
+            "[interfaces.wg0]\ncreate = true\n\n\
+             [wireguard.wg0]\nprivate_key = \"{}\"\nlisten_port = 51820\n\n\
+             [[wireguard.wg0.peers]]\npublic_key = \"{}\"\nallowed_ips = [\"10.99.1.0/24\", \"10.99.2.7/32\"]\nendpoint = \"203.0.113.10:51820\"\npersistent_keepalive = 25\n",
+            PRIV_A,
+            "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXd7ulHbksJ="
+        )
+    }
+
+    #[test]
+    fn parse_wireguard() {
+        let c = Config::parse(&wg_toml()).unwrap();
+        let w = &c.wireguard["wg0"];
+        assert_eq!(w.private_key, PRIV_A);
+        assert_eq!(w.listen_port, Some(51820));
+        assert_eq!(w.peers.len(), 1);
+        assert_eq!(w.peers[0].allowed_ips, vec!["10.99.1.0/24", "10.99.2.7/32"]);
+        assert_eq!(w.peers[0].endpoint.as_deref(), Some("203.0.113.10:51820"));
+        c.check().unwrap();
+    }
+
+    #[test]
+    fn wireguard_requires_matching_interface_section() {
+        let t = wg_toml().replace("[interfaces.wg0]\ncreate = true\n\n", "");
+        let c = Config::parse(&t).unwrap();
+        assert!(c.check().is_err());
+    }
+
+    #[test]
+    fn wireguard_rejects_bad_names_keys_endpoints() {
+        // non-wgN name
+        let t = wg_toml().replace("wireguard.wg0", "wireguard.wlan0").replace("interfaces.wg0", "interfaces.wlan0");
+        assert!(Config::parse(&t).unwrap().check().is_err());
+        // bad private key
+        let t = wg_toml().replace(PRIV_A, "not-a-key!!");
+        assert!(Config::parse(&t).unwrap().check().is_err());
+        // bad endpoint (hostname not allowed in v0.4)
+        let t = wg_toml().replace("203.0.113.10:51820", "vpn.example.com:51820");
+        assert!(Config::parse(&t).unwrap().check().is_err());
+        // empty allowed_ips
+        let t = wg_toml().replace("allowed_ips = [\"10.99.1.0/24\", \"10.99.2.7/32\"]", "allowed_ips = []");
+        assert!(Config::parse(&t).unwrap().check().is_err());
+        // duplicate peers
+        let t = format!("{}\n[[wireguard.wg0.peers]]\npublic_key = \"dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXd7ulHbksJ=\"\nallowed_ips = [\"10.1.0.0/16\"]\n", wg_toml());
+        assert!(Config::parse(&t).unwrap().check().is_err());
+        // keepalive out of range
+        let t = wg_toml().replace("persistent_keepalive = 25", "persistent_keepalive = 9999");
+        assert!(Config::parse(&t).unwrap().check().is_err());
+    }
+
+    #[test]
+    fn parse_dhcpd() {
+        let t = "\
+[dhcpd]
+enabled = true
+listen = [\"vether0\"]
+domain = \"edge.test\"
+dns = [\"10.10.0.1\"]
+default_lease_time = 86400
+max_lease_time = 172800
+
+[dhcpd.subnets.\"10.10.0.0/24\"]
+router = \"10.10.0.1\"
+range = [\"10.10.0.100\", \"10.10.0.200\"]
+";
+        let c = Config::parse(t).unwrap();
+        let d = c.dhcpd.as_ref().unwrap();
+        assert!(d.enabled);
+        assert_eq!(d.listen, vec!["vether0"]);
+        assert_eq!(d.subnets["10.10.0.0/24"].router.as_deref(), Some("10.10.0.1"));
+        c.check().unwrap();
+    }
+
+    #[test]
+    fn dhcpd_validation_rejections() {
+        // enabled but no subnets
+        let c = Config::parse("[dhcpd]\nenabled = true\nlisten = [\"vether0\"]\n").unwrap();
+        assert!(c.check().is_err());
+        // router outside subnet
+        let t = "[dhcpd]\nenabled = true\nlisten = [\"vether0\"]\n[dhcpd.subnets.\"10.10.0.0/24\"]\nrouter = \"192.168.1.1\"\n";
+        assert!(Config::parse(t).unwrap().check().is_err());
+        // range outside subnet
+        let t = "[dhcpd]\nenabled = true\nlisten = [\"vether0\"]\n[dhcpd.subnets.\"10.10.0.0/24\"]\nrange = [\"10.10.0.100\", \"10.20.0.200\"]\n";
+        assert!(Config::parse(t).unwrap().check().is_err());
+        // bad dns
+        let t = "[dhcpd]\nenabled = true\nlisten = [\"vether0\"]\ndns = [\"not-an-ip\"]\n[dhcpd.subnets.\"10.10.0.0/24\"]\n";
+        assert!(Config::parse(t).unwrap().check().is_err());
+        // domain with quote (injection)
+        let t = "[dhcpd]\nenabled = false\ndomain = \"x\\\"; include \\\"/etc/passwd\\\"\"\n";
+        assert!(Config::parse(t).unwrap().check().is_err());
+        // lease times inverted
+        let t = "[dhcpd]\nenabled = false\ndefault_lease_time = 3600\nmax_lease_time = 600\n";
+        assert!(Config::parse(t).unwrap().check().is_err());
+        // disabled + empty is fine
+        let c = Config::parse("[dhcpd]\nenabled = false\n").unwrap();
+        c.check().unwrap();
+    }
+
+    #[test]
+    fn endpoint_parsing() {
+        assert_eq!(parse_endpoint("203.0.113.7:51820").unwrap(), ("203.0.113.7".into(), 51820));
+        assert!(parse_endpoint("host:51820").is_none());
+        assert!(parse_endpoint("1.2.3.4:0").is_none());
+        assert!(parse_endpoint("1.2.3.4:99999").is_none());
+        assert!(parse_endpoint("1.2.3.4").is_none());
+        assert!(parse_endpoint("1.2.3.4:51820:6").is_none());
+    }
+
+    #[test]
+    fn wg_iface_names() {
+        assert!(valid_wg_iface_name("wg0"));
+        assert!(valid_wg_iface_name("wg99"));
+        assert!(!valid_wg_iface_name("wg"));
+        assert!(!valid_wg_iface_name("wlan0"));
+        assert!(!valid_wg_iface_name("wg1x"));
+        assert!(!valid_wg_iface_name("WG0"));
     }
 }

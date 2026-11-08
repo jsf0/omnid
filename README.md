@@ -5,13 +5,19 @@ entire box configuration; every apply is validate-then-atomic-apply,
 health-verified, and auto-reverted (and the revert itself is verified)
 if anything fails. See `DESIGN.md` for the architecture.
 
+Adapters: **pf** (firewall), **interfaces** (addresses/MTU/link
+state/creation), **static routes**, **WireGuard** (v0.4: keys, listen
+port, peer set, aips, endpoints, PSKs, keepalives), and **DHCP server**
+(v0.4: dhcpd subnets/ranges/options with service control).
+
 ## Quick start (on the OpenBSD target, as root)
 
 ```sh
 pkg_add rust
 ./install.sh            # builds release, installs /usr/local/sbin/omnidd
                          # + /usr/local/bin/omnid, writes /etc/rc.d/omnid,
-                         # rcctl enable + start
+                         # rcctl enable + start; /etc/pf.conf AND
+                         # /etc/dhcpd.conf become managed symlinks
 
 # daily workflow
 cat > /root/edge.toml <<'EOF'
@@ -29,41 +35,102 @@ up = true
 
 [routing.static]
 "10.99.0.0/24" = { gateway = "127.0.1.1" }
+
+[interfaces.wg0]
+ips = ["10.99.9.1/24"]
+create = true
+up = true
+
+[wireguard.wg0]
+private_key = "<44-char base64>"
+listen_port = 51820
+
+[[wireguard.wg0.peers]]
+public_key = "<peer 44-char base64>"
+allowed_ips = ["10.99.1.0/24", "10.99.2.7/32"]
+endpoint = "203.0.113.10:51820"
+preshared_key = "<optional 44-char base64>"
+persistent_keepalive = 25
+description = "dc1 uplink"
+
+[interfaces.vether0]
+ips = ["10.10.0.1/24"]
+create = true
+up = true
+
+[dhcpd]
+enabled = true
+listen = ["vether0"]
+domain = "edge.lan"
+dns = ["10.10.0.1"]
+default_lease_time = 86400
+max_lease_time = 172800
+
+[dhcpd.subnets."10.10.0.0/24"]
+router = "10.10.0.1"
+range = ["10.10.0.100", "10.10.0.200"]
 EOF
 omnid load /root/edge.toml    # becomes the candidate
 omnid diff                    # see what would change
-omnid check                   # validate (pfctl -n, ifaces exist), no changes
+omnid check                   # validate (pfctl -n, dhcpd -n, ifaces exist)
 omnid commit --comment "edge baseline"
 omnid commit --confirm 5 --comment "risky change"   # auto-revert in 5s unless confirmed
 omnid confirm                 # keep it
 omnid status                  # committed / pending / live-vs-committed / drift
 omnid rollback 1              # revert one commit (verified)
-omnid audit                   # 4-layer drift report (pf file/running, ifaces, routes)
+omnid audit                   # drift report (pf file/running, ifaces, wg, routes, dhcpd)
 omnid audit --fix             # re-deploy the committed config
 omnid history
-# hand edits of /etc/pf.conf or /etc/omnid/omnid.conf are auto-reverted
-# by the watcher within seconds; canonical hand edits are stashed to
-# /var/omnid/quarantine/ and can be adopted via `omnid load <stash>`
+# hand edits of /etc/pf.conf, /etc/dhcpd.conf or /etc/omnid/omnid.conf
+# are detected (and reverted) by the watcher within seconds; canonical
+# hand edits are stashed to /var/omnid/quarantine/ and can be adopted
+# via `omnid load <stash>`
 ```
 
 ## The guarantee
 
-A commit either lands verified (marker table live, pf enabled) or the
-system converges back to a *verified* known-good config — previous
-config first, rescue default-deny+management as the bottom rung. The
-commit-confirm deadline lives on-disk, so the revert fires even if your
-SSH session or the daemon dies.
+A commit either lands verified (marker table live, pf enabled, wg
+state re-read from the kernel, dhcpd in the requested state with the
+exact artifact installed) or the system converges back to a
+*verified* known-good config — previous config first, rescue
+default-deny+management as the bottom rung. The commit-confirm
+deadline lives on-disk, so the revert fires even if your SSH session
+or the daemon dies.
+
+## Notes on the v0.4 adapters
+
+- **WireGuard keys are verified against the kernel**: the private key
+  is write-only, but ifconfig reports the derived public key
+  (`wgpubkey`), so omnid derives it itself (RFC 7748 X25519,
+  dependency-free) and a commit only succeeds if it matches what
+  wg(4) reports. A PSK is verified by presence only (the kernel never
+  discloses it); its value shows up as failed handshakes at runtime.
+- **dhcpd has no reload**: a config change means a stop+start through
+  the privileged parent (bounded wait, SIGKILL fallback). An unchanged
+  config re-deploy (audit --fix, watcher, boot) never bounces the
+  service; a *listen-set* change does (the listen set is argv, not
+  artifact content, and is not observable in the running process).
+- `[wireguard.X]` requires `[interfaces.X]` (the interfaces adapter
+  owns existence/addresses); `create = true` there gives full
+  create/destroy lifecycle for the tunnel.
+- `[dhcpd]` absent = the service is never touched. Present with
+  `enabled = false` = artifact managed, daemon kept stopped.
 
 ## Layout
 
 - `/etc/omnid/omnid.conf` — the one canonical config (back this up)
-- `/etc/pf.conf` — symlink to the managed artifact (created by
-  install.sh); boot parity is unchanged, and the daemon never writes
-  into `/etc`
+- `/etc/pf.conf`, `/etc/dhcpd.conf` — symlinks to managed artifacts
+  (created by install.sh); boot parity is unchanged, and the daemon
+  never writes into `/etc`
 - `/var/omnid/` — history, WAL, pending, state, socket, artifacts
+- `/var/db/dhcpd.leases` — dhcpd's lease database (touched at
+  install; dhcpd owns it afterwards)
 
 ## Tests
 
-- `cargo test` — unit tests (model, store, diff, sys)
-- `tests/integration.sh` — root integration suite on a live pf system;
-  independently verifies via `pfctl` that every claim holds
+- `cargo test` — unit tests (crypto RFC 7748 vectors, model, store,
+  adapters, privsep validators)
+- `tests/integration.sh` — root integration suite on a live pf system
+  (88 assertions); independently verifies via `pfctl`, `ifconfig`,
+  `route` and `pgrep` that every claim holds — including end-to-end
+  WireGuard key agreement against the wg(4) driver

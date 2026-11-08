@@ -246,6 +246,152 @@ sleep 2
 $OMNID status >/dev/null 2>&1 && ok "daemon restarted cleanly" || bad "daemon did not restart"
 
 echo
+echo "== T16: WireGuard adapter (wg0, real keys, verified against the kernel) =="
+ifconfig wg0 destroy 2>/dev/null
+PRIV=$(openssl rand -base64 32)
+PEER1=$(openssl rand -base64 32)
+PEER2=$(openssl rand -base64 32)
+PSK=$(openssl rand -base64 32)
+cat > $TDIR/cwg1.toml <<EOF
+[firewall]
+rules = ["block all", "pass out keep state"]
+
+[interfaces.wg0]
+ips = ["10.99.9.1/24"]
+up = true
+create = true
+
+[wireguard.wg0]
+private_key = "$PRIV"
+listen_port = 51820
+
+[[wireguard.wg0.peers]]
+public_key = "$PEER1"
+allowed_ips = ["10.99.1.0/24", "10.99.2.7/32"]
+endpoint = "203.0.113.10:51820"
+preshared_key = "$PSK"
+persistent_keepalive = 25
+description = "dc1 uplink"
+EOF
+$OMNID load $TDIR/cwg1.toml >/dev/null && $OMNID commit --comment "T16 wg0" >/dev/null \
+    && ok "commit with wg0 ok" || bad "commit with wg0 failed"
+# NOTE: commit verify() compares the X25519-derived public key against
+# the kernel driver's wgpubkey, so this PASS is end-to-end crypto proof.
+IFW=$(ifconfig wg0 2>&1)
+echo "$IFW" | grep -q "wgport 51820" && ok "wg0 listen port set" || bad "wg0 port missing"
+echo "$IFW" | grep -q "wgpubkey" && ok "wg0 public key present (kernel-derived)" || bad "wg0 pubkey missing"
+echo "$IFW" | grep -q "wgpeer $PEER1" && ok "wg0 peer added" || bad "wg0 peer missing"
+echo "$IFW" | grep -q "wgpsk (present)" && ok "peer psk present" || bad "peer psk missing"
+echo "$IFW" | grep -q "wgpka 25 (sec)" && ok "persistent keepalive set" || bad "pka missing"
+echo "$IFW" | grep -q "wgendpoint 203.0.113.10 51820" && ok "peer endpoint set" || bad "endpoint missing"
+echo "$IFW" | grep -q "wgaip 10.99.1.0/24" && echo "$IFW" | grep -q "wgaip 10.99.2.7/32" \
+    && ok "allowed_ips incl. /32 installed" || bad "aips missing"
+echo "$IFW" | grep -q "wgdescr: dc1 uplink" && ok "peer description set" || bad "descr missing"
+ifconfig wg0 | grep -q "10.99.9.1" && ok "wg0 address via [interfaces] adapter" || bad "wg0 address missing"
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "wg drift      : false" && ok "audit clean for wg0" || bad "wg drift dirty ($AUD)"
+
+echo
+echo "== T16b: hand-removed peer detected and fixed =="
+ifconfig wg0 -wgpeer $PEER1
+ifconfig wg0 | grep -q "wgpeer $PEER1" && bad "peer remove failed" || ok "peer hand-removed (drift seeded)"
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "wg drift      : true" && ok "wg drift detected" || bad "wg drift not detected ($AUD)"
+$OMNID audit --fix >/dev/null && ok "audit --fix ok" || bad "audit --fix failed"
+ifconfig wg0 | grep -q "wgpeer $PEER1" && ok "peer restored by --fix" || bad "peer not restored"
+
+echo
+echo "== T16c: peer update + managed-subset removal =="
+sed "s|public_key = \"$PEER1\"|public_key = \"$PEER2\"|; s|203.0.113.10:51820|198.51.100.20:51821|; s|dc1 uplink|dc2 uplink|" $TDIR/cwg1.toml > $TDIR/cwg2.toml
+$OMNID load $TDIR/cwg2.toml >/dev/null && $OMNID commit --comment "T16c peer swap" >/dev/null \
+    && ok "commit peer swap ok" || bad "commit peer swap failed"
+IFW=$(ifconfig wg0 2>&1)
+echo "$IFW" | grep -q "wgpeer $PEER2" && ok "new peer installed" || bad "new peer missing"
+echo "$IFW" | grep -q "wgendpoint 198.51.100.20 51821" && ok "new endpoint installed" || bad "new endpoint missing"
+echo "$IFW" | grep -q "wgpeer $PEER1" && bad "old peer still present (was managed, should be removed)" || ok "old peer removed (managed-subset)"
+
+echo
+echo "== T16d: wireguard section removed =="
+cat > $TDIR/cwg3.toml <<'EOF'
+[firewall]
+rules = ["block all", "pass out keep state"]
+
+[interfaces.wg0]
+ips = ["10.99.9.1/24"]
+up = true
+create = true
+EOF
+$OMNID load $TDIR/cwg3.toml >/dev/null && $OMNID commit --comment "T16d unmanage wg" >/dev/null \
+    && ok "commit removing [wireguard] ok" || bad "commit removing wireguard failed"
+# wg0 keeps existing (still in [interfaces]), peers must be gone.
+ifconfig wg0 | grep -q "wgpeer" && bad "peers remain after unmanage" || ok "managed peers removed"
+# Full teardown: drop [interfaces.wg0] too (create=true => destroyed).
+$OMNID load $TDIR/c7.toml >/dev/null && $OMNID commit --comment "T16d teardown wg0" >/dev/null \
+    && ok "teardown commit ok" || bad "teardown commit failed"
+if ifconfig wg0 >/dev/null 2>&1; then bad "wg0 not destroyed"; else ok "wg0 destroyed by [interfaces] teardown"; fi
+
+echo
+echo "== T17: dhcpd adapter (vether0 + real dhcpd) =="
+ifconfig vether0 destroy 2>/dev/null
+cat > $TDIR/cdh1.toml <<'EOF'
+[firewall]
+rules = ["block all", "pass out keep state"]
+
+[interfaces.vether0]
+ips = ["10.10.0.1/24"]
+up = true
+create = true
+
+[dhcpd]
+enabled = true
+listen = ["vether0"]
+domain = "edge.test"
+dns = ["10.10.0.1"]
+default_lease_time = 86400
+max_lease_time = 172800
+
+[dhcpd.subnets."10.10.0.0/24"]
+router = "10.10.0.1"
+range = ["10.10.0.100", "10.10.0.200"]
+EOF
+$OMNID load $TDIR/cdh1.toml >/dev/null && $OMNID commit --comment "T17 dhcpd" >/dev/null \
+    && ok "commit with dhcpd ok" || bad "commit with dhcpd failed"
+pgrep -x dhcpd >/dev/null && ok "dhcpd running" || bad "dhcpd not running"
+grep -q "GENERATED BY omnid" /etc/dhcpd.conf && ok "/etc/dhcpd.conf is a generated artifact" || bad "dhcpd artifact missing banner"
+grep -q "option routers 10.10.0.1;" /etc/dhcpd.conf && ok "routers option present" || bad "routers option missing"
+grep -q "range 10.10.0.100 10.10.0.200;" /etc/dhcpd.conf && ok "range present" || bad "range missing"
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "dhcpd drift   : false" && ok "audit clean for dhcpd" || bad "dhcpd drift dirty ($AUD)"
+# Re-deploying an unchanged config must NOT bounce dhcpd.
+PID1=$(pgrep -x dhcpd)
+$OMNID audit --fix >/dev/null 2>&1
+PID2=$(pgrep -x dhcpd)
+[ -n "$PID1" ] && [ "$PID1" = "$PID2" ] && ok "unchanged re-deploy did not restart dhcpd" || bad "dhcpd restarted unnecessarily ($PID1 -> $PID2)"
+
+echo
+echo "== T17b: dhcpd start failure reverts (works-or-reverts) =="
+sed 's|listen = \["vether0"\]|listen = ["vether9"]|' $TDIR/cdh1.toml > $TDIR/cdh2.toml
+$OMNID load $TDIR/cdh2.toml >/dev/null
+if $OMNID commit --comment "T17b must fail" >/dev/null 2>&1; then
+    bad "commit with unlistenable iface should fail"
+else
+    ok "commit rejected (dhcpd cannot listen on nonexistent iface)"
+fi
+pgrep -x dhcpd >/dev/null && ok "dhcpd still running after failed commit (reverted)" || bad "dhcpd gone after failed commit"
+grep -q "option routers 10.10.0.1;" /etc/dhcpd.conf && ok "dhcpd artifact restored on revert" || bad "dhcpd artifact wrong after revert"
+
+echo
+echo "== T17c: dhcpd disable + teardown =="
+sed 's|enabled = true|enabled = false|' $TDIR/cdh1.toml > $TDIR/cdh3.toml
+$OMNID load $TDIR/cdh3.toml >/dev/null && $OMNID commit --comment "T17c disable dhcpd" >/dev/null \
+    && ok "commit disabling dhcpd ok" || bad "commit disabling dhcpd failed"
+if pgrep -x dhcpd >/dev/null; then bad "dhcpd still running after disable"; else ok "dhcpd stopped"; fi
+$OMNID load $TDIR/c7.toml >/dev/null && $OMNID commit --comment "T17c remove dhcpd section" >/dev/null \
+    && ok "commit removing [dhcpd] ok" || bad "commit removing dhcpd failed"
+if pgrep -x dhcpd >/dev/null; then bad "dhcpd running after section removal"; else ok "dhcpd stopped after section removal"; fi
+if ifconfig vether0 >/dev/null 2>&1; then bad "vether0 not destroyed"; else ok "vether0 destroyed"; fi
+
+echo
 echo "== summary =="
 echo "PASS: $PASS  FAIL: $FAIL"
 echo

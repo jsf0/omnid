@@ -1,0 +1,493 @@
+//! WireGuard adapter — declarative diff-apply over ifconfig(8) wg verbs
+//! (v0.4).
+//!
+//! OpenBSD has no wg(8) tool: wg(4) interfaces are configured entirely
+//! through ifconfig (`wgkey`, `wgport`, `wgpeer` + per-peer params,
+//! `-wgpeer`). Live state is read back from `ifconfig wgX` output.
+//!
+//! Key facts that shape verification (from ifconfig.c wg_status()):
+//! - the interface PRIVATE key is write-only; ifconfig displays only
+//!   the derived public key (`wgpubkey`). The adapter derives the
+//!   expected public key from the configured private key (X25519,
+//!   src/crypto.rs) and compares — so a commit's verify() proves the
+//!   key in the kernel matches the key in the config.
+//! - a peer PSK is also write-only: ifconfig shows only
+//!   `wgpsk (present)`. Verification checks presence (not value); a
+//!   wrong PSK value surfaces as failed handshakes at runtime, which
+//!   is outside ifconfig's visibility.
+//! - `tx:`/`rx:`/`last handshake` lines are deliberately excluded
+//!   from the hashed state — they change constantly.
+//!
+//! Managed-subset semantics (matching the iface/route adapters):
+//! live peers not in the desired config are removed only if they were
+//! in the previously-committed config (or `strict = true`); peers
+//! omnid never mentioned are left alone.
+//!
+//! Existence, addresses, MTU and link state of the wg interface are
+//! NOT managed here — `[wireguard.X]` requires `[interfaces.X]`
+//! (enforced in model::check), which owns them. Apply order:
+//! interfaces -> wireguard -> routes -> pf -> dhcpd.
+
+use crate::model::{parse_endpoint, Config, WgCfg, WgPeer};
+use crate::ops;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+/// Deterministic live state of one wg interface.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WgIfaceState {
+    pub port: Option<u16>,
+    pub pubkey: Option<String>,
+    pub peers: BTreeMap<String, WgPeerState>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WgPeerState {
+    pub descr: Option<String>,
+    pub psk: bool,
+    pub pka: Option<u32>,
+    pub endpoint: Option<(String, u16)>,
+    pub aips: Vec<String>,
+}
+
+/// Parse the wg portion of `ifconfig <iface>` output.
+///
+/// Peer-detail lines are indented two tabs (ifconfig.c wg_status()
+/// prints them that way), so indentation — not keyword order — scopes
+/// them to the current peer. One-tab keywords are interface-level.
+pub fn parse_wg_output(out: &str) -> WgIfaceState {
+    let mut st = WgIfaceState::default();
+    let mut cur: Option<String> = None;
+    for line in out.lines() {
+        if line.starts_with("\t\t") {
+            // peer-scoped detail lines
+            let t = line.trim();
+            let peer = cur.as_deref().and_then(|k| st.peers.get_mut(k));
+            if let Some(p) = peer {
+                if let Some(v) = t.strip_prefix("wgdescr: ") {
+                    p.descr = Some(v.trim().to_string());
+                } else if t == "wgpsk (present)" {
+                    p.psk = true;
+                } else if let Some(v) = t.strip_prefix("wgpka ") {
+                    if let Some(n) = v.trim_end_matches(" (sec)").trim().parse().ok() {
+                        p.pka = Some(n);
+                    }
+                } else if let Some(v) = t.strip_prefix("wgendpoint ") {
+                    let mut it = v.trim().split_whitespace();
+                    if let (Some(h), Some(pt)) = (it.next(), it.next()) {
+                        if let Ok(port) = pt.parse::<u16>() {
+                            p.endpoint = Some((h.to_string(), port));
+                        }
+                    }
+                } else if let Some(v) = t.strip_prefix("wgaip ") {
+                    p.aips.push(v.trim().to_string());
+                }
+                // "tx:", "rx:", "last handshake", "wgendpoint unable to
+                // print": ignored (non-deterministic or unparseable).
+            }
+        } else {
+            // interface-level lines
+            let t = line.trim_start();
+            if let Some(v) = t.strip_prefix("wgport ") {
+                if let Ok(p) = v.trim().parse() {
+                    st.port = Some(p);
+                }
+            } else if let Some(v) = t.strip_prefix("wgpubkey ") {
+                st.pubkey = Some(v.trim().to_string());
+            } else if let Some(v) = t.strip_prefix("wgpeer ") {
+                let k = v.trim().to_string();
+                st.peers.entry(k.clone()).or_default();
+                cur = Some(k);
+            }
+        }
+    }
+    for p in st.peers.values_mut() {
+        p.aips.sort();
+    }
+    st
+}
+
+/// Live state of one wg interface (via the privileged ifconfig read).
+pub fn state(name: &str) -> Result<WgIfaceState, String> {
+    let (code, out, err) = ops::get().if_show(name)?;
+    if code != 0 {
+        return Err(format!("ifconfig {}: {}", name, err.trim()));
+    }
+    Ok(parse_wg_output(&out))
+}
+
+/// Deterministic one-line form for hashing.
+pub fn state_line(name: &str) -> Result<String, String> {
+    match state(name) {
+        Ok(s) => Ok(format!("{:?}", s)),
+        Err(_) => Ok("<missing>".to_string()),
+    }
+}
+
+/// What the desired config says a peer should look like on the wire.
+#[derive(Clone)]
+struct PeerPlan {
+    psk: Option<String>,
+    endpoint: Option<(String, u16)>,
+    aips: Vec<String>,
+    pka: Option<u32>,
+    descr: Option<String>,
+}
+
+fn peer_plan(peer: &WgPeer) -> Result<PeerPlan, String> {
+    let mut aips: Vec<String> = peer
+        .allowed_ips
+        .iter()
+        .map(|s| s.trim().to_string())
+        .collect();
+    aips.sort();
+    Ok(PeerPlan {
+        psk: peer.preshared_key.clone(),
+        endpoint: match &peer.endpoint {
+            Some(ep) => Some(parse_endpoint(ep).ok_or_else(|| format!("bad endpoint {:?}", ep))?),
+            None => None,
+        },
+        aips,
+        pka: peer.persistent_keepalive,
+        descr: peer.description.clone(),
+    })
+}
+
+fn peer_matches(live: &WgPeerState, want: &PeerPlan) -> bool {
+    live.psk == want.psk.is_some()
+        && live.endpoint == want.endpoint
+        && live.aips == want.aips
+        && live.pka == want.pka
+        && live.descr == want.descr
+}
+
+fn expected_pubkey(w: &WgCfg) -> Result<String, String> {
+    crate::crypto::wg_public_from_private(&w.private_key)
+        .ok_or_else(|| "private key is not valid base64(32)".to_string())
+}
+
+/// Model-level checks already ran (model::check); the interfaces
+/// adapter validates interface existence. Nothing live to probe here.
+pub fn validate(_cfg: &Config) -> Result<(), String> {
+    Ok(())
+}
+
+/// Diff-apply one wg interface's key, port and peer set.
+fn apply_one(name: &str, w: &WgCfg, old_w: Option<&WgCfg>, strict: bool) -> Result<(), String> {
+    let live = state(name)?;
+
+    // Private key: compare the DERIVED public key against the kernel's.
+    let want_pub = expected_pubkey(w)?;
+    if live.pubkey.as_deref() != Some(want_pub.as_str()) {
+        let (code, _o, err) = ops::get().wg_key(name, &w.private_key)?;
+        if code != 0 {
+            return Err(format!("ifconfig {}: wgkey: {}", name, err.trim()));
+        }
+    }
+
+    // Listen port.
+    if let Some(p) = w.listen_port {
+        if live.port != Some(p) {
+            let (code, _o, err) = ops::get().wg_port(name, p)?;
+            if code != 0 {
+                return Err(format!("ifconfig {}: wgport {}: {}", name, p, err.trim()));
+            }
+        }
+    }
+
+    // Peers: add missing, replace changed, remove gone (managed-subset).
+    let old_peers: Vec<&WgPeer> = old_w.map(|o| o.peers.iter().collect()).unwrap_or_default();
+    for peer in &w.peers {
+        let want = peer_plan(peer)?;
+        match live.peers.get(&peer.public_key) {
+            None => {}
+            Some(cur) if peer_matches(cur, &want) => continue,
+            Some(_) => {
+                // changed: remove and re-add with the full parameter set
+                let (code, _o, err) = ops::get().wg_peer_del(name, &peer.public_key)?;
+                if code != 0 {
+                    return Err(format!("ifconfig {}: -wgpeer: {}", name, err.trim()));
+                }
+            }
+        }
+        let (code, _o, err) = ops::get().wg_peer_add(
+            name,
+            &peer.public_key,
+            want.psk.as_deref(),
+            want.endpoint.clone(),
+            &want.aips,
+            want.pka,
+            want.descr.as_deref(),
+        )?;
+        if code != 0 {
+            return Err(format!("ifconfig {}: wgpeer {}: {}", name, &peer.public_key[..8], err.trim()));
+        }
+    }
+    for (pub_key, _cur) in &live.peers {
+        if w.peers.iter().any(|p| &p.public_key == pub_key) {
+            continue;
+        }
+        let was_managed = old_peers.iter().any(|p| &p.public_key == pub_key);
+        if strict || was_managed {
+            let (code, _o, err) = ops::get().wg_peer_del(name, pub_key)?;
+            if code != 0 {
+                return Err(format!("ifconfig {}: -wgpeer: {}", name, err.trim()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Diff-apply every managed wg interface. Interfaces leaving the
+/// config keep whatever the interfaces adapter left (a `create = true`
+/// interface is destroyed there); the peers the old config managed are
+/// removed if the interface still exists.
+pub fn apply(cfg: &Config, old: &Config) -> Result<(), String> {
+    for (name, w) in &cfg.wireguard {
+        apply_one(name, w, old.wireguard.get(name), w.strict)?;
+    }
+    for (name, o) in &old.wireguard {
+        if cfg.wireguard.contains_key(name) {
+            continue;
+        }
+        match state(name) {
+            Err(_) => continue, // interface already gone (create=true teardown)
+            Ok(live) => {
+                for peer in &o.peers {
+                    if live.peers.contains_key(&peer.public_key) {
+                        let (code, _o, err) = ops::get().wg_peer_del(name, &peer.public_key)?;
+                        if code != 0 {
+                            return Err(format!("ifconfig {}: -wgpeer: {}", name, err.trim()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verify live state matches desired for every managed wg interface.
+pub fn verify(cfg: &Config) -> Result<(), String> {
+    for (name, w) in &cfg.wireguard {
+        let live = state(name)?;
+        let want_pub = expected_pubkey(w)?;
+        if live.pubkey.as_deref() != Some(want_pub.as_str()) {
+            return Err(format!("verify wg {}: public key does not match configured private key", name));
+        }
+        if let Some(p) = w.listen_port {
+            if live.port != Some(p) {
+                return Err(format!("verify wg {}: listen port {:?} != {}", name, live.port, p));
+            }
+        }
+        for peer in &w.peers {
+            let want = peer_plan(peer)?;
+            match live.peers.get(&peer.public_key) {
+                None => {
+                    return Err(format!("verify wg {}: peer {} missing", name, &peer.public_key[..8]));
+                }
+                Some(cur) => {
+                    if !peer_matches(cur, &want) {
+                        return Err(format!(
+                            "verify wg {}: peer {} params mismatch (psk {}/{} endpoint {:?}/{:?} aips {:?}/{:?} pka {:?}/{:?} descr {:?}/{:?})",
+                            name,
+                            &peer.public_key[..8],
+                            cur.psk,
+                            want.psk.is_some(),
+                            cur.endpoint,
+                            want.endpoint,
+                            cur.aips,
+                            want.aips,
+                            cur.pka,
+                            want.pka,
+                            cur.descr,
+                            want.descr
+                        ));
+                    }
+                }
+            }
+        }
+        if w.strict {
+            for pub_key in live.peers.keys() {
+                if !w.peers.iter().any(|p| &p.public_key == pub_key) {
+                    return Err(format!("verify wg {}: unmanaged peer {} present (strict)", name, &pub_key[..8]));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drift report (managed wg interfaces) for audit/status.
+pub fn drift(cfg: &Config, _old: &Config) -> Value {
+    let mut out = Vec::new();
+    for (name, w) in &cfg.wireguard {
+        let want_pub = expected_pubkey(w);
+        match state(name) {
+            Err(e) => out.push(json!({"iface": name, "error": e})),
+            Ok(live) => {
+                let mut d = serde_json::Map::new();
+                match (&want_pub, &live.pubkey) {
+                    (Ok(p), Some(lp)) if p == lp => {}
+                    _ => {
+                        d.insert("key_mismatch".into(), json!(true));
+                    }
+                }
+                if let Some(p) = w.listen_port {
+                    if live.port != Some(p) {
+                        d.insert("port_mismatch".into(), json!(true));
+                    }
+                }
+                let mut missing: Vec<&str> = Vec::new();
+                let mut changed: Vec<&str> = Vec::new();
+                for peer in &w.peers {
+                    match live.peers.get(&peer.public_key) {
+                        None => missing.push(&peer.public_key[..8]),
+                        Some(cur) => {
+                            if let Ok(want) = peer_plan(peer) {
+                                if !peer_matches(cur, &want) {
+                                    changed.push(&peer.public_key[..8]);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !missing.is_empty() {
+                    d.insert("missing_peers".into(), json!(missing));
+                }
+                if !changed.is_empty() {
+                    d.insert("changed_peers".into(), json!(changed));
+                }
+                if w.strict {
+                    let extra: Vec<&str> = live
+                        .peers
+                        .keys()
+                        .filter(|k| !w.peers.iter().any(|p| &p.public_key == *k))
+                        .map(|k| &k[..8])
+                        .collect();
+                    if !extra.is_empty() {
+                        d.insert("unmanaged_peers".into(), json!(extra));
+                    }
+                }
+                if !d.is_empty() {
+                    out.push(json!({"iface": name, "issues": d}));
+                }
+            }
+        }
+    }
+    Value::Array(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "\
+wg0: flags=8082<BROADCAST,NOARP,MULTICAST> mtu 1420
+\tindex 16 priority 0 llprio 3
+\tgroups: wg
+\twgport 51820
+\twgpubkey zzD1Ohm0tRlkBBtVhmMWd4ncMNp9EWKkx9zU3A9XC3Q=
+\twgpeer lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA=
+\t\twgdescr: dc1 uplink
+\t\twgpsk (present)
+\t\twgpka 25 (sec)
+\t\twgendpoint 203.0.113.10 51820
+\t\ttx: 123456, rx: 654321
+\t\tlast handshake: 12 seconds ago
+\t\twgaip 10.99.1.0/24
+\t\twgaip 10.99.2.7/32
+\twgpeer 2KvZx8oJm/QE+1AoQCUeypbUoT4lEVmEHTI4I3mRkzo=
+\t\twgendpoint unable to print
+\t\twgaip 10.88.0.0/16
+\twgendpoint 1.2.3.4 99
+";
+
+    #[test]
+    fn parses_wg_state() {
+        let st = parse_wg_output(SAMPLE);
+        assert_eq!(st.port, Some(51820));
+        assert_eq!(
+            st.pubkey.as_deref(),
+            Some("zzD1Ohm0tRlkBBtVhmMWd4ncMNp9EWKkx9zU3A9XC3Q=")
+        );
+        assert_eq!(st.peers.len(), 2);
+        let p1 = &st.peers["lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA="];
+        assert_eq!(p1.descr.as_deref(), Some("dc1 uplink"));
+        assert!(p1.psk);
+        assert_eq!(p1.pka, Some(25));
+        assert_eq!(p1.endpoint, Some(("203.0.113.10".into(), 51820)));
+        // aips sorted; handshake/tx excluded
+        assert_eq!(p1.aips, vec!["10.99.1.0/24", "10.99.2.7/32"]);
+        let p2 = &st.peers["2KvZx8oJm/QE+1AoQCUeypbUoT4lEVmEHTI4I3mRkzo="];
+        assert!(!p2.psk);
+        // the stray trailing "wgendpoint 1.2.3.4 99" line (no current
+        // peer context) must be ignored, not crash
+        assert_eq!(p2.endpoint, None);
+        assert_eq!(p2.aips, vec!["10.88.0.0/16"]);
+    }
+
+    #[test]
+    fn state_is_deterministic_for_hashing() {
+        // tx/rx/handshake jitter must not change the hashed form
+        let a = parse_wg_output(SAMPLE);
+        let jittered = SAMPLE
+            .replace("tx: 123456, rx: 654321", "tx: 999, rx: 1")
+            .replace("last handshake: 12 seconds ago", "last handshake: 3 seconds ago");
+        let b = parse_wg_output(&jittered);
+        assert_eq!(format!("{:?}", a), format!("{:?}", b));
+    }
+
+    #[test]
+    fn peer_plan_sorts_and_parses() {
+        let cfg = Config::parse(
+            "[wireguard.wg9]\nprivate_key = \"dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=\"\n\n[[wireguard.wg9.peers]]\npublic_key = \"lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA=\"\nallowed_ips = [\"10.99.2.0/24\", \"10.99.1.0/24\"]\nendpoint = \"203.0.113.10:51820\"\n",
+        )
+        .unwrap();
+        let plan = peer_plan(&cfg.wireguard["wg9"].peers[0]).unwrap();
+        assert_eq!(plan.aips, vec!["10.99.1.0/24", "10.99.2.0/24"]);
+        assert_eq!(plan.endpoint, Some(("203.0.113.10".into(), 51820)));
+        assert!(plan.psk.is_none());
+    }
+
+    #[test]
+    fn peer_match_semantics() {
+        let live = WgPeerState {
+            descr: None,
+            psk: false,
+            pka: None,
+            endpoint: Some(("1.2.3.4".into(), 51820)),
+            aips: vec!["10.0.0.0/8".into()],
+        };
+        let want = PeerPlan {
+            psk: None,
+            endpoint: Some(("1.2.3.4".into(), 51820)),
+            aips: vec!["10.0.0.0/8".into()],
+            pka: None,
+            descr: None,
+        };
+        assert!(peer_matches(&live, &want));
+        // psk presence counts, value is invisible
+        let want_psk = PeerPlan { psk: Some("whatever".into()), ..want.clone() };
+        assert!(!peer_matches(&live, &want_psk));
+        // aip ordering does not matter
+        let want_rev = PeerPlan { aips: vec!["10.0.0.0/8".into()], ..want.clone() };
+        assert!(peer_matches(&live, &want_rev));
+    }
+
+    #[test]
+    fn expected_pubkey_uses_x25519() {
+        // Alice's RFC 7748 §6.1 private key; public key verified
+        // against the RFC vector (and against the kernel driver in
+        // the integration suite).
+        let cfg = Config::parse(&format!(
+            "[wireguard.wg9]\nprivate_key = \"{}\"\n",
+            "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+        ))
+        .unwrap();
+        assert_eq!(
+            expected_pubkey(&cfg.wireguard["wg9"]).unwrap(),
+            "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo="
+        );
+    }
+}

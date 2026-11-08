@@ -6,6 +6,7 @@
 //! see DESIGN.md.
 
 pub mod adapters;
+pub mod crypto;
 pub mod diff;
 pub mod model;
 pub mod ops;

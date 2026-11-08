@@ -1,11 +1,11 @@
-# omnid — design (v0.3)
+# omnid — design (v0.4)
 
 A transactional, unified control plane for OpenBSD: one canonical config
 file, atomic works-or-reverts commits, health-verified applies, verified
 rollback with an escalation ladder, continuous drift enforcement
-(kqueue watcher + audit), adapters for pf, interfaces, and static
-routes, and OpenSSH-style privilege separation. `mgd`-shaped, built on
-OpenBSD primitives.
+(kqueue watcher + audit), adapters for pf, interfaces, static
+routes, WireGuard and the DHCP server, and OpenSSH-style privilege
+separation. `mgd`-shaped, built on OpenBSD primitives.
 
 ## The five requirements (from the product discussion, Nov 2026)
 
@@ -97,8 +97,10 @@ and unveil are inherited across `fork()` and can only be tightened**:
 ```
 supervisor (root, unpledged; only fork/waitpid/reap)
 └─ server-parent (root; forked from clean supervisor, THEN pledged)
-    pledged: stdio rpath wpath exec proc inet route unix
-    unveil:  /dev/pf and /dev/null are the ONLY writable paths
+    pledged: stdio rpath wpath cpath exec proc inet route unix
+             ps sendfd id getpw
+    unveil:  /dev/pf, /dev/null, /var/db, /var/empty are the only
+             writable/create paths; artifacts are read-only
 └─ child (_omnid user; forked from clean server-parent, THEN hardened)
     pledged: stdio rpath wpath cpath unix flock fattr
              — NO exec, NO inet, NO route
@@ -122,13 +124,20 @@ child. Crash-rate limiting lives in the supervisor.
   crash the child but cannot run code.
 - The parent accepts only typed, field-validated messages — never raw
   argv. `PrivReq` validation enforces: interface names
-  `[a-z0-9]{1,15}`, paths strictly under `/var/omnid/` with no `..`,
-  addresses parsed as IPv4, descriptions printable-ASCII and never
-  flag-leading, MTU bounds. Everything else is rejected and logged.
-- The parent's unveil makes `/dev/pf` and `/dev/null` its only
+  `[a-z0-9]{1,15}`, wg interface names `wg[0-9]+`, WireGuard keys
+  44-char base64 decoding to 32 bytes, paths strictly under
+  `/var/omnid/` with no `..`, addresses parsed as IPv4, endpoints as
+  `v4:port`, descriptions printable-ASCII and never flag-leading,
+  MTU and keepalive bounds. Everything else is rejected and logged.
+- The parent's unveil set makes /dev/pf, /dev/null, /var/db (dhcpd's
+  lease database) and /var/empty (dhcpd's chroot target) its only
   writable paths: **a compromised parent cannot rewrite the committed
   config or the artifacts it loads** — worst case is network
-  misconfiguration by loading artifacts it was told to load.
+  misconfiguration by loading artifacts it was told to load. The v0.4
+  promise additions (ps/sendfd/id/getpw/cpath) exist only because
+  exec'd dhcpd(8) needs them (it drops privileges, looks up `_dhcp`,
+  chroots, and O_CREATs its lease file); unveil still confines every
+  one of those operations.
 - The child drops to `_omnid` (created by install.sh); the data
   directories are owned by that user, so the child manages all store
   state (history, WAL, pending, artifacts) without privilege.
@@ -150,7 +159,8 @@ minimal action set against live state and executes it. Rollback is
 therefore just deploying the old config through the same machinery —
 no imperative inverse-op journals to maintain.
 
-Apply order (dependency order): **interfaces -> static routes -> pf**.
+Apply order (dependency order): **interfaces -> WireGuard -> static
+routes -> pf -> dhcpd** (v0.4).
 
 - **pf**: generate artifact (banner + marker rule + injected management
   protection + operator rules) -> `pfctl -n` (validate) -> atomic
@@ -169,13 +179,52 @@ Apply order (dependency order): **interfaces -> static routes -> pf**.
   the committed config but absent now are deleted; foreign routes are
   never touched. Interface routes (`-iface`) and /32 host routes are
   rejected at validate for now (unverified semantics do not ship).
+- **WireGuard** (`[wireguard.<name>]`, v0.4): the wg-specific state of
+  an interface — private key, listen port, peer set — via ifconfig(8)
+  wg verbs (`wgkey`, `wgport`, `wgpeer` + per-peer params, `-wgpeer`).
+  The interface itself (existence, addresses, mtu, link state) is
+  owned by the interfaces adapter; a `[wireguard.X]` section therefore
+  requires an `[interfaces.X]` section (enforced at model check).
+  Managed-subset: live peers absent from the config are removed only
+  if the previous config managed them (or `strict = true`).
+- **DHCP server** (`[dhcpd]`, v0.4): generated `/etc/dhcpd.conf`
+  artifact (`/etc/dhcpd.conf` is a symlink, the pf pattern), validated
+  by `dhcpd -n -c <artifact>`, converged by service control: dhcpd has
+  no reload, so a change is stop + start through the parent, with the
+  service bounced only when the artifact or listen set changed or the
+  service state is wrong (audit/repair re-deploys are not restarts).
+  Absent section = never touched; `enabled = false` = managed but
+  stopped; section removed after being managed = stopped.
 
 **Combined state hash**: the snapshot used for verified reverts hashes
 the pf ruleset dump (marker-filtered) plus the parsed state of every
-interface and route get in the **universe** (union of desired+old —
-symmetric, so a commit's pre-hash and its expiry-revert post-hash cover
-identical universes). The universe is persisted in the state file so
-status/audit comparisons reproduce it exactly.
+interface, wg interface and route get in the **universe** (union of
+desired+old — symmetric, so a commit's pre-hash and its expiry-revert
+post-hash cover identical universes), plus a dhcpd line (service
+running + installed artifact hash — deterministic; dhcpd is a singleton
+so it needs no universe entry). The universe is persisted in the state
+file so status/audit comparisons reproduce it exactly.
+
+## WireGuard verification: deriving the public key (v0.4)
+
+ifconfig(8) never displays a wg interface's private key or a peer's
+PSK value — only the *derived* public key (`wgpubkey`) and PSK
+*presence* (`wgpsk (present)`). So:
+
+- `private_key` is verified by deriving its X25519 public key
+  in-process (src/crypto.rs, RFC 7748, no dependencies — the OpenBSD
+  build must stay offline-buildable) and comparing against the
+  kernel's `wgpubkey`. A commit whose verify passes is therefore
+  also an end-to-end agreement proof between this X25519 and the
+  wg(4) driver's own derivation; the integration suite asserts it
+  against the live kernel.
+- `preshared_key` is verified by presence only. A wrong PSK *value*
+  is indistinguishable from ifconfig's viewpoint and surfaces as
+  failed handshakes at runtime. Documented limitation.
+- tx/rx counters and handshake timestamps are excluded from the
+  hashed state; peer detail lines are parsed by their two-tab
+  indentation (as ifconfig.c wg_status prints them), not keyword
+  order.
 
 ## The five requirements, as enforced in v0.2
 
@@ -250,10 +299,39 @@ recorded so later versions do not rediscover them:
   and content-check every cycle; content comparison (not events) is
   the real drift detector, and the daemon's own writes compare equal.
 
-## Deliberately NOT in v0.3
+## Deliberately NOT in v0.4
 
 - interface routes (`-iface`), /32 host routes, rdomain management
+- wg endpoint hostnames (IPv4 literal endpoints only for now —
+  resolution in the parent would need a resolver story)
+- dhcpd host reservations (fixed-address) and shared networks
 - bgpd/iked adapters (imsg/`*ctl` live push for minimal-action applies)
 - YANG/OpenConfig, gNMI northbound, HA config sync
 - supervisor is unpledged (documented compromise: it only forks, reaps,
   and chowns; OpenSSH's listener makes the same tradeoff)
+
+## Hard-won v0.4 pledge lessons (ktrace-verified, recorded here so
+they are never rediscovered)
+
+- The privilege-drop promise is named **`id`** on OpenBSD 8.0
+  (PLEDGE_ID in kern_pledge.c; the "setid" name does not exist).
+  `setuid/setresuid/setgid/setresgid/setgroups` are all gated on it —
+  and anything an exec'd helper does *before* its own pledge call
+  runs under the PARENT's promise set.
+- `open(O_CREAT)` — even on an existing file, from any code path —
+  needs the **`cpath`** promise. The first v0.4 build SIGABRT'd in
+  the parent on exactly this: a "harmless idempotent touch" of
+  /var/db/dhcpd.leases. pledge inherits across exec, so the exec'd
+  dhcpd's own `open(path, O_WRONLY|O_CREAT)` (db_startup) requires
+  the parent to hold `cpath` anyway; unveil(/var/db, rwc) keeps the
+  blast radius to that directory.
+- An exec'd daemon's startup must be inventoried promise-by-promise:
+  dhcpd(8) needs `sendfd` (its own pledge), `id` (privilege drop),
+  `getpw` (getpwnam opens /etc/pwd.db — a special-cased
+  PLEDGEPATH), `cpath` (lease file O_CREAT), `ps`/`proc` for the
+  pgrep/pkill service control, `route`/`inet` for getifaddrs and
+  sockets; chroot(2) itself carries NO promise in 8.0 but its path
+  lookup must survive unveil (/var/empty r).
+- The rc script carries `# BEFORE: dhcpd` so rcorder(8) converges the
+  committed config (including a dhcpd restart) before the base dhcpd
+  starts at boot.

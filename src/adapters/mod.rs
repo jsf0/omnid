@@ -6,49 +6,66 @@
 //! config), it computes the minimal action set against live state and
 //! executes it. Rollback is therefore just deploying the old config
 //! through the same machinery — no imperative inverse-op journals.
+//!
+//! v0.4 adapters: interfaces, wireguard (ifconfig wg verbs), static
+//! routes, pf, dhcpd.
 
 use crate::model::Config;
 use serde_json::{json, Value};
 
+pub mod dhcpd;
 pub mod iface;
 pub mod route;
+pub mod wg;
 
-// pf stays in src/pf.rs (v0.1 layout) and is treated as the third adapter.
+// pf stays in src/pf.rs (v0.1 layout) and is treated as the fourth adapter.
 
-/// Dependency-ordered apply: interfaces -> routes -> pf.
+/// Dependency-ordered apply: interfaces -> wireguard -> routes -> pf
+/// -> dhcpd. WireGuard parameters go on interfaces the interfaces
+/// adapter just ensured; dhcpd goes last because it needs its listen
+/// interfaces to exist and carries the least-critical failure domain
+/// (a brief DHCP outage is survivable; a missing route or firewall
+/// hole may not be).
 /// `old` is the config the system most recently reflected (committed
 /// config for a commit; the failed candidate when reverting a failure).
 pub fn apply(cfg: &Config, old: &Config, txn_id: &str, store_paths: &StorePaths) -> Result<(), String> {
     iface::apply(cfg, old)?;
+    wg::apply(cfg, old)?;
     route::apply(cfg, old)?;
     crate::pf::apply_cfg(cfg, txn_id, &store_paths.artifacts, &store_paths.boot_artifact)?;
+    dhcpd::apply(cfg, old, txn_id, &store_paths.artifacts, &store_paths.dhcpd_boot_artifact)?;
     Ok(())
 }
 
 /// All-or-nothing validation BEFORE anything touches the kernel.
 pub fn validate(cfg: &Config, tmp_dir: &std::path::Path) -> Result<(), String> {
     iface::validate(cfg)?;
+    wg::validate(cfg)?;
     route::validate(cfg)?;
     let text = crate::pf::generate(cfg, "validate00");
     crate::pf::validate(&text, tmp_dir)?;
+    dhcpd::validate(cfg, tmp_dir)?;
     Ok(())
 }
 
 /// Verify live state matches desired for every adapter.
-pub fn verify(cfg: &Config, txn_id: &str) -> Result<(), String> {
+pub fn verify(cfg: &Config, txn_id: &str, store_paths: &StorePaths) -> Result<(), String> {
     iface::verify(cfg)?;
+    wg::verify(cfg)?;
     route::verify(cfg)?;
     crate::pf::verify(txn_id)?;
+    dhcpd::verify(cfg, &store_paths.dhcpd_boot_artifact)?;
     Ok(())
 }
 
-/// Combined snapshot of the parts of the OS the config manages. The
-/// universe (which ifaces/prefixes are hashed) is the union of desired
-/// and old; since the union is symmetric, a commit's pre-hash and its
-/// expiry-revert post-hash cover the same universe. The universe is
-/// persisted in the state file so later status/audit comparisons
-/// reproduce it exactly.
-pub fn universe(cfg: &Config, old: &Config) -> (Vec<String>, Vec<String>) {
+/// The combined snapshot covers a universe of interface names, wg
+/// interface names and route prefixes — each the union of desired and
+/// old, so a commit's pre-hash and its expiry-revert post-hash cover
+/// identical universes. The universe is persisted in the state file so
+/// later status/audit comparisons reproduce it exactly. dhcpd needs
+/// no universe entry (singleton): its hash line covers the service
+/// state and artifact hash unconditionally, deterministically.
+pub fn universe(cfg: &Config, old: &Config) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut ifaces: Vec<String> = cfg.interfaces.keys().cloned().collect();
     for n in old.interfaces.keys() {
         if !ifaces.contains(n) {
@@ -56,6 +73,13 @@ pub fn universe(cfg: &Config, old: &Config) -> (Vec<String>, Vec<String>) {
         }
     }
     ifaces.sort();
+    let mut wgs: Vec<String> = cfg.wireguard.keys().cloned().collect();
+    for n in old.wireguard.keys() {
+        if !wgs.contains(n) {
+            wgs.push(n.clone());
+        }
+    }
+    wgs.sort();
     let mut prefixes: Vec<String> = cfg.routing.static_routes.keys().cloned().collect();
     for p in old.routing.static_routes.keys() {
         if !prefixes.contains(p) {
@@ -63,32 +87,47 @@ pub fn universe(cfg: &Config, old: &Config) -> (Vec<String>, Vec<String>) {
         }
     }
     prefixes.sort();
-    (ifaces, prefixes)
+    (ifaces, wgs, prefixes)
 }
 
 /// Hash over an explicit universe.
-pub fn combined_hash_universe(ifaces: &[String], prefixes: &[String]) -> Result<String, String> {
+pub fn combined_hash_universe(
+    ifaces: &[String],
+    wgs: &[String],
+    prefixes: &[String],
+    store_paths: &StorePaths,
+) -> Result<String, String> {
     let mut s = String::new();
     s.push_str(&format!("pf={}\n", crate::pf::state_hash()?));
     for name in ifaces {
         s.push_str(&format!("if:{}={}\n", name, iface::state_line(name)?));
     }
+    for name in wgs {
+        s.push_str(&format!("wg:{}={}\n", name, wg::state_line(name)?));
+    }
     for prefix in prefixes {
         s.push_str(&format!("rt:{}={}\n", prefix, route::get_line(prefix)?));
     }
+    s.push_str(&format!(
+        "{}={}\n",
+        "dhcpd",
+        dhcpd::state_line(&store_paths.dhcpd_boot_artifact)?
+    ));
     Ok(crate::sys::sha256_hex(&s))
 }
 
-pub fn combined_hash(cfg: &Config, old: &Config) -> Result<String, String> {
-    let (ifaces, prefixes) = universe(cfg, old);
-    combined_hash_universe(&ifaces, &prefixes)
+pub fn combined_hash(cfg: &Config, old: &Config, store_paths: &StorePaths) -> Result<String, String> {
+    let (ifaces, wgs, prefixes) = universe(cfg, old);
+    combined_hash_universe(&ifaces, &wgs, &prefixes, store_paths)
 }
 
 /// Human/JSON drift report for status and audit.
-pub fn drift_report(cfg: &Config, old: &Config) -> Value {
+pub fn drift_report(cfg: &Config, old: &Config, store_paths: &StorePaths) -> Value {
     json!({
         "interfaces": iface::drift(cfg, old),
+        "wireguard": wg::drift(cfg, old),
         "routes": route::drift(cfg, old),
+        "dhcpd": dhcpd::drift(cfg, old, &store_paths.dhcpd_boot_artifact),
     })
 }
 
@@ -96,4 +135,5 @@ pub fn drift_report(cfg: &Config, old: &Config) -> Value {
 pub struct StorePaths {
     pub artifacts: std::path::PathBuf,
     pub boot_artifact: std::path::PathBuf,
+    pub dhcpd_boot_artifact: std::path::PathBuf,
 }

@@ -8,8 +8,9 @@
 //! - The parent parses nothing but these small fixed-format messages;
 //!   all untrusted parsing (TOML, client JSON, tool output) happens in
 //!   the child, which cannot exec anything.
-//! - The parent's unveil set makes /dev/pf and /dev/null its only
-//!   writable paths — artifacts are read-only to it.
+//! - The parent's unveil set keeps its writable paths to /dev/pf,
+//!   /dev/null, /var/db (dhcpd lease database) and /var/empty
+//!   (dhcpd chroot target) — artifacts are read-only to it.
 
 use crate::model::{parse_addr_prefix, parse_ipv4};
 use crate::sys;
@@ -17,6 +18,9 @@ use serde::{Deserialize, Serialize};
 pub const PFCTL: &str = "/sbin/pfctl";
 pub const IFCONFIG: &str = "/sbin/ifconfig";
 pub const ROUTE: &str = "/sbin/route";
+pub const DHCPD: &str = "/usr/sbin/dhcpd";
+pub const PGREP: &str = "/usr/bin/pgrep";
+pub const PKILL: &str = "/usr/bin/pkill";
 
 /// Privileged operations the child may request. Typed, closed set —
 /// adding privileged surface requires adding a variant here, which is
@@ -43,6 +47,29 @@ pub enum PrivReq {
     RouteGet { prefix: String },
     RouteAdd { prefix: String, gw: String },
     RouteDelete { prefix: String },
+    // ---- v0.4: WireGuard (all via ifconfig(8) wg verbs) ----
+    IfWgKey { iface: String, key: String },
+    IfWgPort { iface: String, port: u16 },
+    /// Add (or fully replace) one peer in a single ifconfig invocation.
+    IfWgPeer {
+        iface: String,
+        peer: String,
+        psk: Option<String>,
+        endpoint: Option<(String, u16)>,
+        aips: Vec<String>,
+        pka: Option<u32>,
+        descr: Option<String>,
+    },
+    IfWgPeerDel { iface: String, peer: String },
+    // ---- v0.4: DHCP server (dhcpd(8)) ----
+    /// Configtest an artifact: `dhcpd -n -c <path>`.
+    DhcpdTest { path: String },
+    /// Is a dhcpd process running? (pgrep -x dhcpd)
+    DhcpdRunning,
+    /// Stop any running dhcpd and wait for it to die.
+    DhcpdStop,
+    /// Start dhcpd listening on the given interfaces (it daemonizes).
+    DhcpdStart { ifaces: Vec<String> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +114,23 @@ pub fn valid_prefix(s: &str) -> Result<(), String> {
         Some(ap) if ap.prefix < 32 => Ok(()),
         _ => Err(format!("bad prefix {:?}", s)),
     }
+}
+
+/// WireGuard aip: /32 IS allowed here (cryptokey-routing entries,
+/// not kernel routes).
+pub fn valid_aip(s: &str) -> Result<(), String> {
+    match parse_addr_prefix(s) {
+        Some(_) => Ok(()),
+        None => Err(format!("bad allowed_ip {:?}", s)),
+    }
+}
+
+pub fn valid_wg_b64_key(s: &str) -> Result<(), String> {
+    if !crate::crypto::valid_wg_key(s) {
+        let head: String = s.chars().take(8).collect();
+        return Err(format!("bad wg key (want 44-char base64 of 32 bytes): {:?}...", head));
+    }
+    Ok(())
 }
 
 pub fn valid_desc(s: &str) -> Result<(), String> {
@@ -139,6 +183,67 @@ pub fn validate(req: &PrivReq) -> Result<(), String> {
             valid_prefix(prefix)?;
             valid_addr(gw)
         }
+        IfWgKey { iface, key } => {
+            valid_iface(iface)?;
+            valid_wg_b64_key(key)
+        }
+        IfWgPort { iface, port } => {
+            valid_iface(iface)?;
+            if *port == 0 {
+                return Err(format!("bad wg port {}", port));
+            }
+            Ok(())
+        }
+        IfWgPeer { iface, peer, psk, endpoint, aips, pka, descr } => {
+            valid_iface(iface)?;
+            valid_wg_b64_key(peer)?;
+            if let Some(p) = psk {
+                valid_wg_b64_key(p)?;
+            }
+            if let Some((addr, port)) = endpoint {
+                valid_addr(addr)?;
+                if *port == 0 {
+                    return Err("bad endpoint port".to_string());
+                }
+            }
+            if aips.is_empty() {
+                return Err("peer needs at least one allowed_ip".to_string());
+            }
+            for a in aips {
+                valid_aip(a)?;
+            }
+            if let Some(k) = pka {
+                if *k == 0 || *k > 3600 {
+                    return Err(format!("bad keepalive {}", k));
+                }
+            }
+            if let Some(d) = descr {
+                valid_desc(d)?;
+            }
+            Ok(())
+        }
+        IfWgPeerDel { iface, peer } => {
+            valid_iface(iface)?;
+            valid_wg_b64_key(peer)
+        }
+        DhcpdTest { path } => valid_path(path),
+        DhcpdRunning | DhcpdStop => Ok(()),
+        DhcpdStart { ifaces } => {
+            if ifaces.is_empty() {
+                return Err("dhcpd start: no interfaces".to_string());
+            }
+            if ifaces.len() > 8 {
+                return Err("dhcpd start: too many interfaces".to_string());
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for i in ifaces {
+                valid_iface(i)?;
+                if !seen.insert(i) {
+                    return Err(format!("dhcpd start: duplicate interface {:?}", i));
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -190,6 +295,90 @@ pub fn dispatch(req: PrivReq, uid: u32, gid: u32) -> PrivRsp {
             run(ROUTE, vec!["-n".into(), "add".into(), "-net".into(), prefix, gw])
         }
         RouteDelete { prefix } => run(ROUTE, vec!["-n".into(), "delete".into(), "-net".into(), prefix]),
+        IfWgKey { iface, key } => run(IFCONFIG, vec![iface, "wgkey".into(), key]),
+        IfWgPort { iface, port } => run(IFCONFIG, vec![iface, "wgport".into(), port.to_string()]),
+        IfWgPeer { iface, peer, psk, endpoint, aips, pka, descr } => {
+            // One invocation, wg-verb order as ifconfig(8) expects:
+            // wgpeer <pub> [wgpsk <psk>] [wgendpoint <host> <port>]
+            // [wgaip <cidr>]... [wgpka <sec>] [wgdescr <text>]
+            let mut argv = vec![iface, "wgpeer".into(), peer];
+            if let Some(p) = psk {
+                argv.push("wgpsk".into());
+                argv.push(p);
+            }
+            if let Some((addr, port)) = endpoint {
+                argv.push("wgendpoint".into());
+                argv.push(addr);
+                argv.push(port.to_string());
+            }
+            for a in aips {
+                argv.push("wgaip".into());
+                argv.push(a);
+            }
+            if let Some(k) = pka {
+                argv.push("wgpka".into());
+                argv.push(k.to_string());
+            }
+            if let Some(d) = descr {
+                argv.push("wgdescr".into());
+                argv.push(d);
+            }
+            run(IFCONFIG, argv)
+        }
+        IfWgPeerDel { iface, peer } => run(IFCONFIG, vec![iface, "-wgpeer".into(), peer]),
+        DhcpdTest { path } => run(DHCPD, vec!["-n".into(), "-c".into(), path]),
+        DhcpdRunning => run(PGREP, vec!["-x".into(), "dhcpd".into()]),
+        DhcpdStop => dhcpd_stop(),
+        DhcpdStart { ifaces } => {
+            // dhcpd(8) creates the lease database itself (db_startup:
+            // open(path, O_WRONLY|O_CREAT) — the `cpath` promise it
+            // needs is in the parent's set, and unveil confines any
+            // creation to /var/db). The parent never touches the file.
+            let argv: Vec<String> = ifaces.clone();
+            run(DHCPD, argv)
+        }
+    }
+}
+
+/// dhcpd_stop: SIGTERM all dhcpd processes, then wait (bounded) for
+/// them to die; SIGKILL as a last resort. Runs in the parent, which
+/// can block for up to ~7s — acceptable because the child serializes
+/// transactions anyway and its liveness ping queues behind this call
+/// rather than failing.
+fn dhcpd_stop() -> PrivRsp {
+    // pkill exit 1 = "no processes matched" — the desired state.
+    match sys::run(PKILL, &["-x", "dhcpd"]) {
+        Ok((0, _, _)) | Ok((1, _, _)) => {}
+        Ok((code, out, err)) => {
+            return PrivRsp::Output { code, stdout: out, stderr: err };
+        }
+        Err(e) => return PrivRsp::Error { detail: e },
+    }
+    // Wait up to 5s for a clean exit.
+    for _ in 0..20 {
+        match sys::run(PGREP, &["-x", "dhcpd"]) {
+            Ok((1, _, _)) => return PrivRsp::Output { code: 0, stdout: String::new(), stderr: String::new() },
+            Ok((0, _, _)) => {
+                // still alive; keep waiting
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Ok((code, out, err)) => return PrivRsp::Output { code, stdout: out, stderr: err },
+            Err(e) => return PrivRsp::Error { detail: e },
+        }
+    }
+    // Escalate.
+    let _ = sys::run(PKILL, &["-9", "-x", "dhcpd"]);
+    for _ in 0..8 {
+        match sys::run(PGREP, &["-x", "dhcpd"]) {
+            Ok((1, _, _)) => return PrivRsp::Output { code: 0, stdout: String::new(), stderr: String::new() },
+            Ok(_) => std::thread::sleep(std::time::Duration::from_millis(250)),
+            Err(e) => return PrivRsp::Error { detail: e },
+        }
+    }
+    PrivRsp::Output {
+        code: 1,
+        stdout: String::new(),
+        stderr: "dhcpd did not exit after SIGKILL".to_string(),
     }
 }
 
@@ -238,5 +427,61 @@ mod tests {
         assert!(validate(&PrivReq::IfMtu { iface: "lo1".into(), mtu: 8000 }).is_ok());
         assert!(validate(&PrivReq::IfMtu { iface: "lo1".into(), mtu: 0 }).is_err());
         assert!(validate(&PrivReq::IfMtu { iface: "lo1".into(), mtu: 9_999_999 }).is_err());
+    }
+
+    // ---- v0.4 ----
+
+    const K: &str = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXd7ulHbksK=";
+
+    #[test]
+    fn wg_key_requests() {
+        assert!(validate(&PrivReq::IfWgKey { iface: "wg0".into(), key: K.into() }).is_ok());
+        assert!(validate(&PrivReq::IfWgKey { iface: "wg0".into(), key: "short".into() }).is_err());
+        assert!(validate(&PrivReq::IfWgKey { iface: "wg0;rm".into(), key: K.into() }).is_err());
+        assert!(validate(&PrivReq::IfWgPort { iface: "wg0".into(), port: 51820 }).is_ok());
+        assert!(validate(&PrivReq::IfWgPort { iface: "wg0".into(), port: 0 }).is_err());
+    }
+
+    #[test]
+    fn wg_peer_requests() {
+        let mk = |psk: bool, ep: Option<(&str, u16)>, aips: Vec<&str>, pka: Option<u32>, descr: Option<&str>| PrivReq::IfWgPeer {
+            iface: "wg0".into(),
+            peer: K.into(),
+            psk: if psk { Some(K.into()) } else { None },
+            endpoint: ep.map(|(a, p)| (a.to_string(), p)),
+            aips: aips.into_iter().map(|s| s.to_string()).collect(),
+            pka,
+            descr: descr.map(|s| s.to_string()),
+        };
+        assert!(validate(&mk(true, Some(("203.0.113.9", 51820)), vec!["10.99.0.0/24", "10.99.9.9/32"], Some(25), Some("uplink"))).is_ok());
+        // flag-smuggling description rejected
+        assert!(validate(&mk(true, Some(("203.0.113.9", 51820)), vec!["10.0.0.0/8"], None, Some("-F /etc/passwd"))).is_err());
+        // empty aips rejected
+        assert!(validate(&mk(true, None, vec![], None, None)).is_err());
+        // /32 aips ARE allowed (unlike routes)
+        assert!(validate(&mk(true, None, vec!["10.99.1.1/32"], None, None)).is_ok());
+        // bad endpoint addr (hostnames not allowed in v0.4)
+        assert!(validate(&mk(true, Some(("vpn.example.com", 51820)), vec!["10.0.0.0/8"], None, None)).is_err());
+        // endpoint port 0
+        assert!(validate(&mk(true, Some(("203.0.113.9", 0)), vec!["10.0.0.0/8"], None, None)).is_err());
+        assert!(validate(&mk(false, None, vec!["10.0.0.0/8"], None, None)).is_ok()); // no psk is fine
+        // keepalive out of range
+        assert!(validate(&mk(true, None, vec!["10.0.0.0/8"], Some(4000), None)).is_err());
+        // malformed aip
+        assert!(validate(&mk(true, None, vec!["banana/24"], None, None)).is_err());
+        assert!(validate(&PrivReq::IfWgPeerDel { iface: "wg0".into(), peer: K.into() }).is_ok());
+        assert!(validate(&PrivReq::IfWgPeerDel { iface: "wg0".into(), peer: "bogus".into() }).is_err());
+    }
+
+    #[test]
+    fn dhcpd_requests() {
+        assert!(validate(&PrivReq::DhcpdTest { path: "/var/omnid/tmp/v.conf".into() }).is_ok());
+        assert!(validate(&PrivReq::DhcpdTest { path: "/etc/dhcpd.conf".into() }).is_err());
+        assert!(validate(&PrivReq::DhcpdRunning).is_ok());
+        assert!(validate(&PrivReq::DhcpdStop).is_ok());
+        assert!(validate(&PrivReq::DhcpdStart { ifaces: vec!["vether0".into()] }).is_ok());
+        assert!(validate(&PrivReq::DhcpdStart { ifaces: vec![] }).is_err());
+        assert!(validate(&PrivReq::DhcpdStart { ifaces: vec!["vether0".into(), "vether0".into()] }).is_err());
+        assert!(validate(&PrivReq::DhcpdStart { ifaces: vec!["x;rm".into()] }).is_err());
     }
 }

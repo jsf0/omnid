@@ -39,6 +39,8 @@ pub struct StateFile {
     pub universe_ifaces: Vec<String>,
     #[serde(default)]
     pub universe_prefixes: Vec<String>,
+    #[serde(default)]
+    pub universe_wg: Vec<String>,
 }
 
 #[derive(Clone)]

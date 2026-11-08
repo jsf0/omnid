@@ -125,11 +125,36 @@ pub fn harden_child() -> Result<(), String> {
 }
 
 /// Privsep: hardening for the privileged PARENT process. It execs the
-/// three network-control helpers (proc+exec) whose children need
-/// `inet` (ifconfig control sockets) and `route` (routing socket), and
-/// opens /dev/pf for writes — but its unveil set makes /dev/pf and
-/// /dev/null the ONLY writable paths. The artifacts it loads are
-/// read-only to it: a compromised parent cannot rewrite them.
+/// network-control helpers (proc+exec) whose children need `inet`
+/// (ifconfig control sockets) and `route` (routing socket), and opens
+/// /dev/pf for writes — but its unveil set keeps /dev/pf, /dev/null,
+/// /var/db (dhcpd lease database) and the runtime dirs as the only
+/// writable paths. The artifacts it loads are read-only to it: a
+/// compromised parent cannot rewrite them.
+///
+/// v0.4 additions and why (all needed by exec'd dhcpd(8), which
+/// inherits this pledge/unveil set and can only tighten it):
+/// - `ps`: pgrep/pkill (dhcpd service control) read the process
+///   table via KERN_PROC sysctl, which pledge gates on "ps".
+/// - `sendfd`: dhcpd itself pledges "stdio inet route sendfd".
+/// - `id`: dhcpd drops privileges via setgroups/setresgid/setresuid
+///   BEFORE its own pledge call — those syscalls are gated on the
+///   promise named "id" (PLEDGE_ID in kern_pledge.c).
+/// - `getpw`: dhcpd's getpwnam("_dhcp") opens /etc/pwd.db, which is
+///   gated on "getpw" (kern_pledge.c PLEDGEPATH_PWD special case).
+/// - `cpath`: dhcpd's db_startup() opens the lease database with
+///   O_CREAT (ktrace-verified kill without it). Unveil confines
+///   what can be created to /var/db only, so the extra promise is
+///   contained; the parent itself never creates anything.
+/// - /usr/sbin/dhcpd, /usr/bin/pgrep, /usr/bin/pkill rx: the helpers.
+/// - /var/db rwc: dhcpd's lease database, created/rewritten by dhcpd
+///   itself before its chroot to /var/empty.
+/// - /var/empty r: dhcpd chroots to _dhcp's home; the chroot(2) path
+///   lookup must survive unveil. chroot(2) itself carries no pledge
+///   promise in OpenBSD 8.0, and all dhcpd file opens happen before
+///   the chroot, so nothing under the chroot needs unveiling.
+/// - dhcpd's config read is /etc/dhcpd.conf -> /var/omnid/artifacts/
+///   dhcpd.conf, already covered by /var/omnid r (the pfctl pattern).
 #[cfg(target_os = "openbsd")]
 pub fn harden_parent() -> Result<(), String> {
     use std::ffi::CString;
@@ -138,7 +163,12 @@ pub fn harden_parent() -> Result<(), String> {
             ("/sbin/pfctl", "rx"),
             ("/sbin/ifconfig", "rx"),
             ("/sbin/route", "rx"),
+            ("/usr/sbin/dhcpd", "rx"),
+            ("/usr/bin/pgrep", "rx"),
+            ("/usr/bin/pkill", "rx"),
             ("/var/omnid", "r"), // helpers read artifacts; parent never writes them
+            ("/var/db", "rwc"),  // dhcpd lease database
+            ("/var/empty", "r"), // dhcpd chroot target
             ("/dev/pf", "rw"),
             ("/dev/null", "rw"),
             ("/dev/log", "rw"),
@@ -153,8 +183,9 @@ pub fn harden_parent() -> Result<(), String> {
             }
         }
         libc::unveil(std::ptr::null(), std::ptr::null());
-        // "unix" is needed by the parent's own socketpair on respawn.
-        let promises = CString::new("stdio rpath wpath exec proc inet route unix").unwrap();
+        // "unix" is needed by the parent's own socketpair on respawn;
+        // the v0.4 additions are documented above.
+        let promises = CString::new("stdio rpath wpath cpath exec proc inet route unix ps sendfd id getpw").unwrap();
         if libc::pledge(promises.as_ptr(), std::ptr::null()) != 0 {
             return Err("pledge failed".into());
         }

@@ -14,7 +14,7 @@
 //! machinery. Failure at any stage after snapshot triggers the revert
 //! ladder (target -> rescue), and every revert is itself verified.
 
-use crate::adapters::{self, StorePaths};
+use crate::adapters;
 use crate::diff;
 use crate::model::{Config, Firewall, Management};
 use crate::pf;
@@ -50,16 +50,21 @@ fn rescue_blob() -> String {
     toml::to_string_pretty(&cfg).unwrap_or_default()
 }
 
-/// The boot artifact path — /etc/pf.conf symlinks here (see install.sh).
-/// All daemon writes stay inside /var/omnid.
+/// The boot artifact paths — /etc/pf.conf and /etc/dhcpd.conf symlink
+/// here (see install.sh). All daemon writes stay inside /var/omnid.
 pub fn boot_artifact(store: &Store) -> std::path::PathBuf {
     store.artifacts.join("pf-boot.conf")
 }
 
-fn store_paths(store: &Store) -> StorePaths {
-    StorePaths {
+pub fn dhcpd_boot_artifact(store: &Store) -> std::path::PathBuf {
+    store.artifacts.join(adapters::dhcpd::ARTIFACT_NAME)
+}
+
+fn store_paths(store: &Store) -> adapters::StorePaths {
+    adapters::StorePaths {
         artifacts: store.artifacts.clone(),
         boot_artifact: boot_artifact(store),
+        dhcpd_boot_artifact: dhcpd_boot_artifact(store),
     }
 }
 
@@ -74,6 +79,7 @@ fn record(
     post_hash: &str,
     universe_ifaces: &[String],
     universe_prefixes: &[String],
+    universe_wg: &[String],
 ) -> Result<u64, (String, String)> {
     let seq = store.next_seq();
     let entry = HistEntry {
@@ -106,6 +112,7 @@ fn record(
             ts: entry.ts,
             universe_ifaces: universe_ifaces.to_vec(),
             universe_prefixes: universe_prefixes.to_vec(),
+            universe_wg: universe_wg.to_vec(),
         })
         .map_err(|e| ("store".to_string(), e))?;
     let _ = fs::remove_file(store.wal.join(format!("{}.json", txn_id)));
@@ -143,9 +150,10 @@ fn run_deploy(
     // Stage: snapshot. The universe (managed set hashed) is the union
     // of desired+old — symmetric, so a commit's pre-hash and its
     // expiry-revert post-hash cover identical universes.
-    let (universe_ifaces, universe_prefixes) = adapters::universe(&cfg, &old);
-    let pre_hash = adapters::combined_hash_universe(&universe_ifaces, &universe_prefixes)
-        .map_err(|e| ("snapshot".to_string(), e))?;
+    let (universe_ifaces, universe_wg, universe_prefixes) = adapters::universe(&cfg, &old);
+    let pre_hash =
+        adapters::combined_hash_universe(&universe_ifaces, &universe_wg, &universe_prefixes, &store_paths(store))
+            .map_err(|e| ("snapshot".to_string(), e))?;
 
     // Stage: WAL — evidence of an in-flight apply for crash recovery.
     let txn_id = new_txn_id();
@@ -157,19 +165,21 @@ fn run_deploy(
     });
     let _ = sys::atomic_write(&wal_path, &serde_json::to_string_pretty(&wal).unwrap(), 0o600);
 
-    // Stage: apply — dependency order: interfaces -> routes -> pf.
+    // Stage: apply — dependency order: interfaces -> wg -> routes
+    // -> pf -> dhcpd.
     adapters::apply(&cfg, &old, &txn_id, &store_paths(store)).map_err(|e| {
         let _ = fs::remove_file(&wal_path);
         ("apply".to_string(), e)
     })?;
 
     // Stage: verify — live state must match desired, per adapter.
-    adapters::verify(&cfg, &txn_id).map_err(|e| {
+    adapters::verify(&cfg, &txn_id, &store_paths(store)).map_err(|e| {
         let _ = fs::remove_file(&wal_path);
         ("verify".to_string(), e)
     })?;
-    let post_hash = adapters::combined_hash_universe(&universe_ifaces, &universe_prefixes)
-        .map_err(|e| ("verify".to_string(), e))?;
+    let post_hash =
+        adapters::combined_hash_universe(&universe_ifaces, &universe_wg, &universe_prefixes, &store_paths(store))
+            .map_err(|e| ("verify".to_string(), e))?;
 
     // A revert only counts if the post-deploy state hash matches the
     // pre-transaction snapshot of the transaction being undone.
@@ -191,6 +201,7 @@ fn run_deploy(
         &post_hash,
         &universe_ifaces,
         &universe_prefixes,
+        &universe_wg,
     )?;
     Ok(DeployOut {
         seq,
@@ -486,11 +497,17 @@ pub fn status(store: &Store) -> Value {
     let hist = store.history().ok().unwrap_or_default();
     let st = store.read_state().ok().flatten();
     let pending = store.read_pending().ok().flatten();
+    let sp = store_paths(store);
     // Compare against the recorded universe so the hash matches exactly.
     let matches = match &st {
-        Some(s) => adapters::combined_hash_universe(&s.universe_ifaces, &s.universe_prefixes)
-            .map(|h| h == s.state_hash)
-            .unwrap_or(false),
+        Some(s) => adapters::combined_hash_universe(
+            &s.universe_ifaces,
+            &s.universe_wg,
+            &s.universe_prefixes,
+            &sp,
+        )
+        .map(|h| h == s.state_hash)
+        .unwrap_or(false),
         None => false,
     };
     let drift = committed
@@ -498,10 +515,9 @@ pub fn status(store: &Store) -> Value {
         .and_then(|c| parse_cfg(c).ok())
         .map(|cfg| {
             let old = parse_cfg(&committed.clone().unwrap_or_default()).unwrap_or_else(|_| Config::empty());
-            let d = adapters::drift_report(&cfg, &old);
-            let ifd = d.get("interfaces").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
-            let rtd = d.get("routes").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
-            (ifd, rtd)
+            let d = adapters::drift_report(&cfg, &old, &sp);
+            let arr_nonempty = |k: &str| d.get(k).and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
+            (arr_nonempty("interfaces"), arr_nonempty("wireguard"), arr_nonempty("routes"), arr_nonempty("dhcpd"))
         });
     json!({
         "ok": true,
@@ -515,8 +531,10 @@ pub fn status(store: &Store) -> Value {
             _ => true,
         },
         "state_matches_live": matches,
-        "iface_drift": drift.as_ref().map(|(i, _)| *i).unwrap_or(false),
-        "route_drift": drift.as_ref().map(|(_, r)| *r).unwrap_or(false),
+        "iface_drift": drift.as_ref().map(|(i, _, _, _)| *i).unwrap_or(false),
+        "wg_drift": drift.as_ref().map(|(_, w, _, _)| *w).unwrap_or(false),
+        "route_drift": drift.as_ref().map(|(_, _, r, _)| *r).unwrap_or(false),
+        "dhcpd_drift": drift.as_ref().map(|(_, _, _, d)| *d).unwrap_or(false),
         "pending": pending.map(|p| json!({
             "txn_id": p.txn_id,
             "deadline": p.deadline,
@@ -542,7 +560,9 @@ pub fn history(store: &Store) -> Value {
 ///  - pf file drift (artifact vs regeneration) and running drift
 ///    (live ruleset hash vs commit-time hash)
 ///  - interface drift (desired vs parsed live state)
+///  - wireguard drift (key/port/peer set vs parsed live state)
 ///  - route drift (desired gateways vs route gets)
+///  - dhcpd drift (service state + artifact vs config)
 /// `--fix` re-deploys the committed config (diff-apply = no-op where
 /// state is already correct).
 pub fn audit(store: &Store, fix: bool) -> Value {
@@ -558,6 +578,7 @@ pub fn audit(store: &Store, fix: bool) -> Value {
         let old = parse_cfg(&committed).unwrap_or_else(|_| Config::empty());
         let st = store.read_state().ok().flatten();
         let txn_id = st.as_ref().map(|s| s.txn_id.clone()).unwrap_or_else(new_txn_id);
+        let sp = store_paths(store);
         let expected_artifact = pf::generate(&cfg, &txn_id);
         // Read the boot artifact directly: the unprivileged child cannot
         // read /etc (the artifact is what /etc/pf.conf symlinks to).
@@ -565,36 +586,41 @@ pub fn audit(store: &Store, fix: bool) -> Value {
         let file_drift = current_artifact != expected_artifact;
 
         let live = store.read_state().ok().flatten().and_then(|s| {
-            adapters::combined_hash_universe(&s.universe_ifaces, &s.universe_prefixes).ok().map(|h| (s.state_hash, h))
+            adapters::combined_hash_universe(&s.universe_ifaces, &s.universe_wg, &s.universe_prefixes, &sp)
+                .ok()
+                .map(|h| (s.state_hash, h))
         });
         let running_drift = match live {
             Some((recorded, current)) => recorded != current,
             None => false,
         };
-        let adapter_drift = adapters::drift_report(&cfg, &old);
-        let iface_drift = adapter_drift
-            .get("interfaces")
-            .and_then(|v| v.as_array())
-            .map(|a| !a.is_empty())
-            .unwrap_or(false);
-        let route_drift = adapter_drift
-            .get("routes")
-            .and_then(|v| v.as_array())
-            .map(|a| !a.is_empty())
-            .unwrap_or(false);
+        let adapter_drift = adapters::drift_report(&cfg, &old, &sp);
+        let drift_flag = |k: &str| {
+            adapter_drift
+                .get(k)
+                .and_then(|v| v.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false)
+        };
+        let iface_drift = drift_flag("interfaces");
+        let wg_drift = drift_flag("wireguard");
+        let route_drift = drift_flag("routes");
+        let dhcpd_drift = drift_flag("dhcpd");
 
-        let any_drift = file_drift || running_drift || iface_drift || route_drift;
+        let any_drift = file_drift || running_drift || iface_drift || wg_drift || route_drift || dhcpd_drift;
         if fix && any_drift {
             sys::syslog(5, "audit --fix: re-deploying committed config");
             return match repair_locked(store) {
                 Ok(v) => json!({"ok": true, "file_drift": file_drift, "running_drift": running_drift,
-                                "iface_drift": iface_drift, "route_drift": route_drift,
+                                "iface_drift": iface_drift, "wg_drift": wg_drift,
+                                "route_drift": route_drift, "dhcpd_drift": dhcpd_drift,
                                 "adapters": adapter_drift, "fixed": v}),
                 Err(e) => errv("repair", &e),
             };
         }
         json!({"ok": true, "file_drift": file_drift, "running_drift": running_drift,
-               "iface_drift": iface_drift, "route_drift": route_drift,
+               "iface_drift": iface_drift, "wg_drift": wg_drift,
+               "route_drift": route_drift, "dhcpd_drift": dhcpd_drift,
                "adapters": adapter_drift, "fixed": false})
     });
     match inner {
@@ -605,7 +631,9 @@ pub fn audit(store: &Store, fix: bool) -> Value {
 
 /// Re-deploy the committed config through the adapter pipeline (lock is
 /// already held by the caller). Diff-apply means no-op where state is
-/// already correct; the pf reload preserves the recorded txn marker.
+/// already correct; the pf reload preserves the recorded txn marker;
+/// dhcpd is only restarted if its artifact content changed or the
+/// service is in the wrong state.
 fn repair_locked(store: &Store) -> Result<Value, String> {
     let committed = store.read_committed()?;
     let cfg = parse_cfg(&committed)?;
@@ -618,18 +646,22 @@ fn repair_locked(store: &Store) -> Result<Value, String> {
         .unwrap_or_else(new_txn_id);
     // Reuse the recorded universe when present so the repaired state
     // hash stays comparable; fall back to the config's own universe.
-    let (ui, up) = match store.read_state().ok().flatten() {
-        Some(s) if !s.universe_ifaces.is_empty() || !s.universe_prefixes.is_empty() => {
-            (s.universe_ifaces, s.universe_prefixes)
+    let (ui, uw, up) = match store.read_state().ok().flatten() {
+        Some(s) if !s.universe_ifaces.is_empty()
+            || !s.universe_prefixes.is_empty()
+            || !s.universe_wg.is_empty() =>
+        {
+            (s.universe_ifaces, s.universe_wg, s.universe_prefixes)
         }
         _ => {
-            let (i, p) = adapters::universe(&cfg, &old);
-            (i, p)
+            let (i, w, p) = adapters::universe(&cfg, &old);
+            (i, w, p)
         }
     };
-    adapters::apply(&cfg, &old, &txn_id, &store_paths(store))?;
-    adapters::verify(&cfg, &txn_id)?;
-    let post = adapters::combined_hash_universe(&ui, &up)?;
+    let sp = store_paths(store);
+    adapters::apply(&cfg, &old, &txn_id, &sp)?;
+    adapters::verify(&cfg, &txn_id, &sp)?;
+    let post = adapters::combined_hash_universe(&ui, &uw, &up, &sp)?;
     store.write_state(&StateFile {
         txn_id,
         state_hash: post.clone(),
@@ -637,12 +669,15 @@ fn repair_locked(store: &Store) -> Result<Value, String> {
         ts: sys::now(),
         universe_ifaces: ui,
         universe_prefixes: up,
+        universe_wg: uw,
     })?;
     sys::syslog(5, "repair: committed config re-deployed and verified");
     Ok(json!({"fixed": true, "live_hash_after_fix": post}))
 }
 
-/// Watcher entry point: repair only if the pf artifact drifted.
+/// Watcher entry point: repair only if a managed artifact drifted
+/// (pf boot artifact or dhcpd.conf artifact vs a fresh regeneration
+/// of the committed config).
 pub fn repair_if_drift(store: &Store) -> Value {
     let inner = store.with_lock(|| {
         let committed = match store.read_committed() {
@@ -663,9 +698,25 @@ pub fn repair_if_drift(store: &Store) -> Value {
         // Read the artifact directly (child cannot read /etc).
         let actual = fs::read_to_string(boot_artifact(store)).unwrap_or_default();
         if actual == expected {
-            return json!({"ok": true, "action": "none"});
+            // v0.4: the dhcpd artifact is equally a managed, watched
+            // artifact — but only while [dhcpd] is actually managed.
+            // An unmanaged dhcpd's /etc/dhcpd.conf (seeded at install
+            // time from the operator's file) must NOT be clobbered by
+            // regeneration of a config that doesn't own it.
+            if let Some(_d) = &cfg.dhcpd {
+                let dhcpd_expected = match adapters::dhcpd::generate(&cfg) {
+                    Ok(t) => t,
+                    Err(e) => return errv("store", &format!("dhcpd regeneration failed: {}", e)),
+                };
+                let dhcpd_actual = fs::read_to_string(dhcpd_boot_artifact(store)).unwrap_or_default();
+                if dhcpd_actual == dhcpd_expected {
+                    return json!({"ok": true, "action": "none"});
+                }
+            } else {
+                return json!({"ok": true, "action": "none"});
+            }
         }
-        sys::syslog(4, "watcher: /etc/pf.conf drifted from committed config; auto-repairing");
+        sys::syslog(4, "watcher: a managed artifact drifted from committed config; auto-repairing");
         match repair_locked(store) {
             Ok(v) => json!({"ok": true, "action": "repair", "result": v}),
             Err(e) => {
@@ -743,6 +794,8 @@ mod tests {
         assert!(cfg.firewall.rules.contains(&"block log all".to_string()));
         assert!(cfg.interfaces.is_empty());
         assert!(cfg.routing.static_routes.is_empty());
+        assert!(cfg.wireguard.is_empty());
+        assert!(cfg.dhcpd.is_none());
     }
 
     #[test]

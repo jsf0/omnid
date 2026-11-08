@@ -9,7 +9,7 @@
 //! A process-global registry keeps the adapter call sites clean; the
 //! daemon initializes it once (before pledge, before any request).
 
-use crate::privsep::{PrivReq, PrivRsp, IFCONFIG, PFCTL, ROUTE};
+use crate::privsep::{PrivReq, PrivRsp, DHCPD, IFCONFIG, PFCTL, PGREP, PKILL, ROUTE};
 use crate::sys;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::FromRawFd;
@@ -35,6 +35,27 @@ pub trait PrivOps: Send + Sync {
     fn route_get(&self, prefix: &str) -> Result<(i32, String, String), String>;
     fn route_add(&self, prefix: &str, gw: &str) -> Result<(i32, String, String), String>;
     fn route_delete(&self, prefix: &str) -> Result<(i32, String, String), String>;
+    // ---- v0.4: WireGuard ----
+    fn wg_key(&self, iface: &str, key: &str) -> Result<(i32, String, String), String>;
+    fn wg_port(&self, iface: &str, port: u16) -> Result<(i32, String, String), String>;
+    #[allow(clippy::too_many_arguments)]
+    fn wg_peer_add(
+        &self,
+        iface: &str,
+        peer: &str,
+        psk: Option<&str>,
+        endpoint: Option<(String, u16)>,
+        aips: &[String],
+        pka: Option<u32>,
+        descr: Option<&str>,
+    ) -> Result<(i32, String, String), String>;
+    fn wg_peer_del(&self, iface: &str, peer: &str) -> Result<(i32, String, String), String>;
+    // ---- v0.4: DHCP server ----
+    fn dhcpd_test(&self, path: &str) -> Result<(i32, String, String), String>;
+    /// Ok(true) = a dhcpd process exists.
+    fn dhcpd_running(&self) -> Result<bool, String>;
+    fn dhcpd_stop(&self) -> Result<(i32, String, String), String>;
+    fn dhcpd_start(&self, ifaces: &[String]) -> Result<(i32, String, String), String>;
     fn ping(&self) -> Result<(), String>;
 }
 
@@ -112,6 +133,66 @@ impl PrivOps for DirectOps {
     }
     fn route_delete(&self, prefix: &str) -> Result<(i32, String, String), String> {
         sys::run(ROUTE, &["-n", "delete", "-net", prefix])
+    }
+    fn wg_key(&self, iface: &str, key: &str) -> Result<(i32, String, String), String> {
+        sys::run(IFCONFIG, &[iface, "wgkey", key])
+    }
+    fn wg_port(&self, iface: &str, port: u16) -> Result<(i32, String, String), String> {
+        sys::run(IFCONFIG, &[iface, "wgport", &port.to_string()])
+    }
+    fn wg_peer_add(
+        &self,
+        iface: &str,
+        peer: &str,
+        psk: Option<&str>,
+        endpoint: Option<(String, u16)>,
+        aips: &[String],
+        pka: Option<u32>,
+        descr: Option<&str>,
+    ) -> Result<(i32, String, String), String> {
+        let mut argv: Vec<String> = vec![iface.to_string(), "wgpeer".into(), peer.to_string()];
+        if let Some(p) = psk {
+            argv.push("wgpsk".into());
+            argv.push(p.to_string());
+        }
+        if let Some((addr, port)) = &endpoint {
+            argv.push("wgendpoint".into());
+            argv.push(addr.clone());
+            argv.push(port.to_string());
+        }
+        for a in aips {
+            argv.push("wgaip".into());
+            argv.push(a.clone());
+        }
+        if let Some(k) = pka {
+            argv.push("wgpka".into());
+            argv.push(k.to_string());
+        }
+        if let Some(d) = descr {
+            argv.push("wgdescr".into());
+            argv.push(d.to_string());
+        }
+        let argv: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+        sys::run(IFCONFIG, &argv)
+    }
+    fn wg_peer_del(&self, iface: &str, peer: &str) -> Result<(i32, String, String), String> {
+        sys::run(IFCONFIG, &[iface, "-wgpeer", peer])
+    }
+    fn dhcpd_test(&self, path: &str) -> Result<(i32, String, String), String> {
+        sys::run(DHCPD, &["-n", "-c", path])
+    }
+    fn dhcpd_running(&self) -> Result<bool, String> {
+        let (code, _out, _err) = sys::run(PGREP, &["-x", "dhcpd"])?;
+        Ok(code == 0)
+    }
+    fn dhcpd_stop(&self) -> Result<(i32, String, String), String> {
+        // Direct fallback (unit tests): plain pkill; the production
+        // parent's RPC implementation does the bounded wait loop.
+        sys::run(PKILL, &["-x", "dhcpd"])
+    }
+    fn dhcpd_start(&self, ifaces: &[String]) -> Result<(i32, String, String), String> {
+        let argv: Vec<&str> = ifaces.iter().map(|s| s.as_str()).collect();
+        sys::run(DHCPD, &argv)
     }
     fn ping(&self) -> Result<(), String> {
         Ok(())
@@ -235,6 +316,57 @@ impl PrivOps for RpcOps {
     }
     fn route_delete(&self, prefix: &str) -> Result<(i32, String, String), String> {
         self.exec_rsp(PrivReq::RouteDelete { prefix: prefix.to_string() })
+    }
+    fn wg_key(&self, iface: &str, key: &str) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::IfWgKey {
+            iface: iface.to_string(),
+            key: key.to_string(),
+        })
+    }
+    fn wg_port(&self, iface: &str, port: u16) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::IfWgPort {
+            iface: iface.to_string(),
+            port,
+        })
+    }
+    fn wg_peer_add(
+        &self,
+        iface: &str,
+        peer: &str,
+        psk: Option<&str>,
+        endpoint: Option<(String, u16)>,
+        aips: &[String],
+        pka: Option<u32>,
+        descr: Option<&str>,
+    ) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::IfWgPeer {
+            iface: iface.to_string(),
+            peer: peer.to_string(),
+            psk: psk.map(|s| s.to_string()),
+            endpoint,
+            aips: aips.to_vec(),
+            pka,
+            descr: descr.map(|s| s.to_string()),
+        })
+    }
+    fn wg_peer_del(&self, iface: &str, peer: &str) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::IfWgPeerDel {
+            iface: iface.to_string(),
+            peer: peer.to_string(),
+        })
+    }
+    fn dhcpd_test(&self, path: &str) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::DhcpdTest { path: path.to_string() })
+    }
+    fn dhcpd_running(&self) -> Result<bool, String> {
+        let (code, _out, _err) = self.exec_rsp(PrivReq::DhcpdRunning)?;
+        Ok(code == 0)
+    }
+    fn dhcpd_stop(&self) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::DhcpdStop)
+    }
+    fn dhcpd_start(&self, ifaces: &[String]) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::DhcpdStart { ifaces: ifaces.to_vec() })
     }
     fn ping(&self) -> Result<(), String> {
         match self.call(PrivReq::Ping)? {

@@ -176,16 +176,28 @@ fn print_ok(op: &str, resp: &Value) {
             println!("file drift    : {}", resp.get("file_drift").and_then(|v| v.as_bool()).unwrap_or(false));
             println!("running drift : {}", resp.get("running_drift").and_then(|v| v.as_bool()).unwrap_or(false));
             println!("iface drift   : {}", resp.get("iface_drift").and_then(|v| v.as_bool()).unwrap_or(false));
+            println!("wg drift      : {}", resp.get("wg_drift").and_then(|v| v.as_bool()).unwrap_or(false));
             println!("route drift   : {}", resp.get("route_drift").and_then(|v| v.as_bool()).unwrap_or(false));
+            println!("dhcpd drift   : {}", resp.get("dhcpd_drift").and_then(|v| v.as_bool()).unwrap_or(false));
             if let Some(a) = resp.get("adapters") {
                 if let Some(arr) = a.get("interfaces").and_then(|v| v.as_array()) {
                     for e in arr {
                         println!("  iface issue : {}", e);
                     }
                 }
+                if let Some(arr) = a.get("wireguard").and_then(|v| v.as_array()) {
+                    for e in arr {
+                        println!("  wg issue    : {}", e);
+                    }
+                }
                 if let Some(arr) = a.get("routes").and_then(|v| v.as_array()) {
                     for e in arr {
                         println!("  route issue : {}", e);
+                    }
+                }
+                if let Some(arr) = a.get("dhcpd").and_then(|v| v.as_array()) {
+                    for e in arr {
+                        println!("  dhcpd issue : {}", e);
                     }
                 }
             }

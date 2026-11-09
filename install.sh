@@ -194,6 +194,25 @@ ifconfig -a 2>/dev/null | grep -o '^[a-z][a-z0-9]*:' | tr -d ':' | sort -u | whi
     fi
 done
 
+# v0.10: bgpd. /etc/bgpd.conf becomes a symlink to the managed
+# artifact (the pf pattern), and the chroot dir is pre-created —
+# bgpd without it would silently degrade its own sandbox, and
+# omnid's validate() fails closed on a missing dir.
+mkdir -p /var/bgpd
+chmod 711 /var/bgpd
+if [ ! -f /var/omnid/artifacts/bgpd.conf ]; then
+    if [ -f /etc/bgpd.conf ] && [ ! -L /etc/bgpd.conf ]; then
+        cp /etc/bgpd.conf /var/omnid/artifacts/bgpd.conf
+        echo "seeded bgpd artifact from existing /etc/bgpd.conf"
+    else
+        : > /var/omnid/artifacts/bgpd.conf
+    fi
+    chmod 0600 /var/omnid/artifacts/bgpd.conf
+    rm -f /etc/bgpd.conf
+    ln -s /var/omnid/artifacts/bgpd.conf /etc/bgpd.conf
+    echo "/etc/bgpd.conf -> /var/omnid/artifacts/bgpd.conf"
+fi
+
 # v0.9.0: the managed secret store — 0600 files referenced by config
 # (private_key_file / preshared_key_file / wpakey_file). Managed via
 # `omnid secret set/ls/rm`; the child also ensures the directory.

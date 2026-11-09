@@ -70,6 +70,14 @@ pub trait PrivOps: Send + Sync {
     fn unbound_running(&self) -> Result<bool, String>;
     fn unbound_stop(&self) -> Result<(i32, String, String), String>;
     fn unbound_start(&self) -> Result<(i32, String, String), String>;
+    // ---- v0.10: BGP daemon ----
+    fn bgpd_test(&self, path: &str) -> Result<(i32, String, String), String>;
+    /// Ok(true) = a bgpd process exists.
+    fn bgpd_running(&self) -> Result<bool, String>;
+    fn bgpd_stop(&self) -> Result<(i32, String, String), String>;
+    fn bgpd_start(&self) -> Result<(i32, String, String), String>;
+    /// SIGHUP reload — sessions survive.
+    fn bgpd_reload(&self) -> Result<(i32, String, String), String>;
     // ---- v0.6 ----
     fn sysctl_set(&self, name: &str, value: &str) -> Result<(i32, String, String), String>;
     /// Ok(Some(v)) = sysctl value read back; Ok(None) = no such knob.
@@ -217,6 +225,23 @@ impl PrivOps for DirectOps {
     }
     fn unbound_start(&self) -> Result<(i32, String, String), String> {
         sys::run(UNBOUND, &["-c", "/var/unbound/etc/unbound.conf"])
+    }
+    // ---- v0.10: BGP daemon (DirectOps fallback) ----
+    fn bgpd_test(&self, path: &str) -> Result<(i32, String, String), String> {
+        sys::run(crate::privsep::BGPD, &["-n", "-f", path])
+    }
+    fn bgpd_running(&self) -> Result<bool, String> {
+        let (code, _out, _err) = sys::run(PGREP, &["-x", "bgpd"])?;
+        Ok(code == 0)
+    }
+    fn bgpd_stop(&self) -> Result<(i32, String, String), String> {
+        sys::run(PKILL, &["-x", "bgpd"])
+    }
+    fn bgpd_start(&self) -> Result<(i32, String, String), String> {
+        sys::run(crate::privsep::BGPD, &[])
+    }
+    fn bgpd_reload(&self) -> Result<(i32, String, String), String> {
+        sys::run(PKILL, &["-HUP", "-x", "bgpd"])
     }
     fn sysctl_set(&self, name: &str, value: &str) -> Result<(i32, String, String), String> {
         match sys::sysctl_set(name, value) {
@@ -447,6 +472,23 @@ impl PrivOps for RpcOps {
     }
     fn unbound_start(&self) -> Result<(i32, String, String), String> {
         self.exec_rsp(PrivReq::UnboundStart)
+    }
+    // ---- v0.10: BGP daemon ----
+    fn bgpd_test(&self, path: &str) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::BgpdTest { path: path.to_string() })
+    }
+    fn bgpd_running(&self) -> Result<bool, String> {
+        let (code, _out, _err) = self.exec_rsp(PrivReq::BgpdRunning)?;
+        Ok(code == 0)
+    }
+    fn bgpd_stop(&self) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::BgpdStop)
+    }
+    fn bgpd_start(&self) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::BgpdStart)
+    }
+    fn bgpd_reload(&self) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::BgpdReload)
     }
     fn sysctl_set(&self, name: &str, value: &str) -> Result<(i32, String, String), String> {
         self.exec_rsp(PrivReq::SysctlSet {

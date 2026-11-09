@@ -424,6 +424,14 @@ pub fn harden_parent() -> Result<(), String> {
             ("/usr/sbin/dhcpd", "rx"),
             ("/usr/sbin/unbound", "rx"),
             ("/usr/sbin/unbound-checkconf", "rx"),
+            // v0.10: bgpd — self-manages its own privsep (root main +
+            // SE + RDE + RTR as _bgpd, chroot /var/bgpd). Harness-
+            // verified under this exact set: start, SIGHUP reload and
+            // the /var/run/bgpd.sock.0 control socket all work with
+            // just these two entries; unix-socket bind needs no
+            // /var/run unveil.
+            ("/usr/sbin/bgpd", "rx"),
+            ("/var/bgpd", "r"),
             ("/usr/bin/pgrep", "rx"),
             ("/usr/bin/pkill", "rx"),
             ("/usr/local/bin/wg", "rx"), // wg(8): WireGuard secrets via files, never argv

@@ -1225,6 +1225,125 @@ echo "$AUD" | grep -q "file drift    : false" && echo "$AUD" | grep -q "running 
     && ok "audit clean after restart" || bad "drift after restart ($AUD)"
 
 echo
+echo "== T30: bgpd adapter (v0.10.0) =="
+# Config -> /etc/bgpd.conf (symlink to the managed artifact) ->
+# `bgpd -n` semantic gate -> start/reload lifecycle. A config change
+# on a running daemon must RELOAD (same PIDs) — not restart.
+cat > $TDIR/cbg1.toml <<EOF
+[firewall]
+rules = ["pass out keep state"]
+
+[bgpd]
+enabled = true
+router_id = "127.0.0.1"
+local_as = 65000
+fib_update = false
+networks = ["203.0.113.0/24"]
+
+[[bgpd.neighbors]]
+remote = "127.0.0.2"
+remote_as = 65010
+description = "suite peer"
+EOF
+if $OMNID load $TDIR/cbg1.toml >/dev/null && $OMNID commit --comment "T30 bgpd" >/dev/null; then
+    ok "bgpd commit ok (bgpd -n gate passed)"
+else
+    bad "bgpd commit failed"
+fi
+pgrep -x bgpd >/dev/null && ok "bgpd started (4-process privsep tree)" || bad "bgpd not running"
+grep -q "^AS 65000$" /var/omnid/artifacts/bgpd.conf \
+    && grep -q "neighbor 127.0.0.2 {" /var/omnid/artifacts/bgpd.conf \
+    && ok "artifact has AS/router-id/neighbor" || bad "artifact content wrong"
+ls -la /etc/bgpd.conf | grep -q "/var/omnid/artifacts/bgpd.conf" \
+    && ok "/etc/bgpd.conf symlinks to the managed artifact" || bad "bgpd.conf symlink wrong"
+bgpctl show summary 2>/dev/null | grep -q "suite peer" \
+    && ok "live daemon carries the config (bgpctl sees the neighbor)" \
+    || bad "bgpctl does not show the neighbor"
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "bgpd drift   : false" && ok "audit clean for bgpd" || bad "bgpd drift dirty ($AUD)"
+# RELOAD semantics: a config change must keep the SAME PIDs
+OLDPIDS=$(ps -axo pid,command | grep "^ *[0-9]* bgpd" | awk '{print $1}' | sort | tr '\n' ' ')
+cat > $TDIR/cbg2.toml <<EOF
+[firewall]
+rules = ["pass out keep state"]
+
+[bgpd]
+enabled = true
+router_id = "127.0.0.1"
+local_as = 65000
+fib_update = false
+networks = ["203.0.113.0/24", "198.51.100.0/24"]
+
+[[bgpd.neighbors]]
+remote = "127.0.0.2"
+remote_as = 65010
+description = "suite peer"
+
+[[bgpd.neighbors]]
+remote = "127.0.0.3"
+remote_as = 65030
+EOF
+$OMNID load $TDIR/cbg2.toml >/dev/null && $OMNID commit --comment "T30 bgpd reload" >/dev/null \
+    && ok "bgpd config-change commit ok" || bad "bgpd reload commit failed"
+NEWPIDS=$(ps -axo pid,command | grep "^ *[0-9]* bgpd" | awk '{print $1}' | sort | tr '\n' ' ')
+[ -n "$OLDPIDS" ] && [ "$OLDPIDS" = "$NEWPIDS" ] \
+    && ok "RELOAD preserved all bgpd PIDs (sessions would survive)" \
+    || bad "PIDs changed across the config change ($OLDPIDS -> $NEWPIDS)"
+bgpctl show summary 2>/dev/null | grep -q "127.0.0.3" \
+    && ok "reloaded daemon carries the new neighbor" || bad "reload did not pick up the new config"
+# hand-edit drift -> --fix reloads (PIDs again preserved)
+echo "# hand edit" >> /var/omnid/artifacts/bgpd.conf
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "bgpd drift   : true" && ok "bgpd artifact hand-edit detected as drift" || bad "hand-edit not detected ($AUD)"
+$OMNID audit --fix >/dev/null 2>&1
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "bgpd drift   : false" && ok "audit --fix restored the artifact" || bad "fix failed ($AUD)"
+FIXPIDS=$(ps -axo pid,command | grep "^ *[0-9]* bgpd" | awk '{print $1}' | sort | tr '\n' ' ')
+[ "$NEWPIDS" = "$FIXPIDS" ] && ok "--fix reloaded without a restart" || bad "--fix restarted bgpd"
+# md5 key via the secret store: literal only in the artifact
+MD5HEX="deadbeefcafe0102"
+printf '%s' "$MD5HEX" | $OMNID secret set bgp-md5.key >/dev/null
+cat > $TDIR/cbg3.toml <<EOF
+[firewall]
+rules = ["pass out keep state"]
+
+[bgpd]
+enabled = true
+router_id = "127.0.0.1"
+local_as = 65000
+fib_update = false
+
+[[bgpd.neighbors]]
+remote = "127.0.0.2"
+remote_as = 65010
+description = "suite peer"
+md5_key_file = "/var/omnid/secrets/bgp-md5.key"
+EOF
+$OMNID load $TDIR/cbg3.toml >/dev/null && $OMNID commit --comment "T30 bgpd md5" >/dev/null \
+    && ok "commit with md5_key_file ok" || bad "md5 commit failed"
+grep -q "tcp md5sig key \"$MD5HEX\"" /var/omnid/artifacts/bgpd.conf \
+    && ok "artifact carries the md5 literal" || bad "artifact missing md5 key"
+if grep -q -- "$MD5HEX" /var/omnid/committed.conf; then
+    bad "md5 key leaked into the config blob"
+else
+    ok "md5 key absent from the config blob (reference only)"
+fi
+# enabled=false -> managed but stopped
+sed 's/enabled = true/enabled = false/' $TDIR/cbg3.toml > $TDIR/cbg4.toml
+$OMNID load $TDIR/cbg4.toml >/dev/null && $OMNID commit --comment "T30 bgpd disabled" >/dev/null
+pgrep -x bgpd >/dev/null && bad "bgpd still running with enabled=false" || ok "bgpd stopped with enabled=false"
+# teardown: unmanage + clean up
+cat > $TDIR/cbg5.toml <<'EOF'
+[firewall]
+rules = ["pass out keep state"]
+EOF
+$OMNID load $TDIR/cbg5.toml >/dev/null && $OMNID commit --comment "T30 teardown" >/dev/null \
+    && ok "teardown commit ok" || bad "teardown commit failed"
+pgrep -x bgpd >/dev/null && bad "bgpd running after unmanage" || ok "bgpd stopped after unmanage"
+$OMNID secret rm bgp-md5.key >/dev/null
+rm -f /var/run/bgpd.sock.0
+
+echo
 echo "== summary =="
 echo "PASS: $PASS  FAIL: $FAIL"
 echo

@@ -17,7 +17,10 @@ reservations, with service control), **DNS forwarder** (unbound:
 listen ACLs, upstream forwarders — plain UDP or DNS-over-TLS with
 per-forwarder certificate names, DNSSEC validation, static LAN
 records, with service
-control), **a managed secret store** (`omnid secret set/ls/rm`;
+control), **BGP daemon** (bgpd: router-id/AS, neighbors with
+multihop/local-address and secret-store TCP-MD5 keys, originated
+networks — config changes apply by SIGHUP reload, sessions
+survive), **a managed secret store** (`omnid secret set/ls/rm`;
 0600 files under /var/omnid/secrets referenced as
 `private_key_file` / `preshared_key_file` / `wpakey_file`, so key
 material never enters the config blob or the transaction history),
@@ -198,7 +201,7 @@ or the daemon dies.
 - `cargo test` — unit tests (crypto RFC 7748 vectors, model, store,
   adapters, privsep validators)
 - `tests/integration.sh` — root integration suite on a live pf system
-  (235 assertions); independently verifies via `pfctl`, `ifconfig`,
+  (253 assertions); independently verifies via `pfctl`, `ifconfig`,
   `route`, `sysctl` and `pgrep` that every claim holds — including
   end-to-end WireGuard key agreement against the wg(4) driver,
   interface-route renumber convergence, dhcpd works-or-reverts, unbound

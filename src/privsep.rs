@@ -24,6 +24,7 @@ pub const PGREP: &str = "/usr/bin/pgrep";
 pub const PKILL: &str = "/usr/bin/pkill";
 pub const UNBOUND: &str = "/usr/sbin/unbound";
 pub const UNBOUNDCHECKCONF: &str = "/usr/sbin/unbound-checkconf";
+pub const BGPD: &str = "/usr/sbin/bgpd";
 
 /// Privileged operations the child may request. Typed, closed set —
 /// adding privileged surface requires adding a variant here, which is
@@ -103,6 +104,25 @@ pub enum PrivReq {
     /// `unbound -c /var/unbound/etc/unbound.conf` — the symlink to
     /// the managed artifact).
     UnboundStart,
+    // ---- v0.10: bgpd ----
+    /// `bgpd -n -f <artifact>` configtest (the semantic validation
+    /// gate, like pfctl -n / dhcpd -n / unbound-checkconf).
+    BgpdTest { path: String },
+    /// Is a bgpd process running? (pgrep -x bgpd — matches all four
+    /// privsep processes: main, SE, RDE, RTR engine.)
+    BgpdRunning,
+    /// Stop bgpd (pkill -x bgpd, bounded wait like the others).
+    BgpdStop,
+    /// Start bgpd on the system config (no argv: bgpd reads
+    /// /etc/bgpd.conf — the symlink to the managed artifact).
+    BgpdStart,
+    /// Reload bgpd: SIGHUP — bgpd re-reads /etc/bgpd.conf and
+    /// reconfigures WITHOUT dropping established sessions (VM-verified:
+    /// all four processes survive the HUP). The artifact is already
+    /// `bgpd -n`-validated at this point; a bad reload would leave
+    /// bgpd running on the OLD config (its own fail-safe), which
+    /// verify would then catch.
+    BgpdReload,
     // ---- v0.6: sysctl, dhcp ifaces, wireless, resolver ----
     /// Set a kernel sysctl. Served by the unpledged sysctl-setter,
     /// which execs sysctl(8) with a single `name=value` argv — see
@@ -371,6 +391,8 @@ pub fn validate(req: &PrivReq) -> Result<(), String> {
         }
         UnboundTest { path } => valid_path(path),
         UnboundRunning | UnboundStop | UnboundStart => Ok(()),
+        BgpdTest { path } => valid_path(path),
+        BgpdRunning | BgpdStop | BgpdStart | BgpdReload => Ok(()),
         SysctlSet { name, value } => {
             valid_sysctl_name(name)?;
             valid_sysctl_value(value)
@@ -504,6 +526,32 @@ pub fn dispatch(req: PrivReq, uid: u32, gid: u32) -> PrivRsp {
             UNBOUND,
             vec!["-c".into(), "/var/unbound/etc/unbound.conf".into()],
         ),
+        // v0.10: bgpd — start/reload semantics empirically verified
+        // under the parent's exact pledge/unveil set (harness): bgpd
+        // self-manages its 4-process privsep (root main + SE + RDE +
+        // RTR engine as _bgpd), creates /var/run/bgpd.sock.0 without
+        // needing any /var/run unveil from us (unix-socket bind is
+        // not veil-gated, and a stale socket is unlinked at start),
+        // and chroots to /var/bgpd (pre-created by install.sh).
+        BgpdTest { path } => {
+            // Fail closed on a missing chroot dir: bgpd would run with
+            // its own sandbox silently degraded. This check lives HERE
+            // (parent) — the child's veil cannot stat /var/bgpd.
+            if !std::path::Path::new("/var/bgpd").is_dir() {
+                return PrivRsp::Error {
+                    detail: "bgpd: /var/bgpd is missing (run install.sh)".to_string(),
+                };
+            }
+            run(BGPD, vec!["-n".into(), "-f".into(), path])
+        }
+        BgpdRunning => run(PGREP, vec!["-x".into(), "bgpd".into()]),
+        BgpdStop => stop_service("bgpd"),
+        BgpdStart => run(BGPD, Vec::new()),
+        BgpdReload => {
+            // pkill -HUP -x bgpd: exit 0 = signaled, 1 = no process
+            // (died in between; verify catches the state mismatch).
+            run(PKILL, vec!["-HUP".into(), "-x".into(), "bgpd".into()])
+        }
         SysctlShow { .. } | SysctlSet { .. } => PrivRsp::Error {
             detail: "sysctl requests are served by the sysctl-setter, not this dispatch".to_string(),
         },

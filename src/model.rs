@@ -35,6 +35,11 @@ pub struct Config {
     /// = artifact managed, daemon kept stopped.
     #[serde(default)]
     pub unbound: Option<UnboundCfg>,
+    /// The BGP daemon (`bgpd(8)`, v0.10.0). Same managed-subset
+    /// semantics as dhcpd/unbound; config changes apply by SIGHUP
+    /// RELOAD (sessions survive).
+    #[serde(default)]
+    pub bgpd: Option<BgpdCfg>,
     /// Kernel sysctls (v0.6), keyed by name ("net.inet.ip.forwarding").
     /// Values are numeric (decimal). Empty/absent = the section is
     /// unmanaged and the artifact (the installer-seeded
@@ -351,6 +356,62 @@ pub struct DhcpdHost {
     pub address: String,
 }
 
+/// The BGP daemon section (`[bgpd]`, v0.10.0). Config generation +
+/// service lifecycle like dhcpd/unbound, with one crucial
+/// difference: a config change is applied by SIGHUP RELOAD, not a
+/// restart — bgpd re-reads the config without dropping established
+/// sessions (VM-verified: all four bgpd processes survive the HUP).
+/// md5sig neighbor keys are HEX strings (bgpd requirement) stored in
+/// the secret store; the literal goes only into the 0600 artifact.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BgpdCfg {
+    /// Start (and keep running) bgpd when true; manage the config
+    /// artifact but keep the daemon stopped when false.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// BGP router ID (an IPv4 of this box).
+    pub router_id: String,
+    /// Local autonomous system number.
+    pub local_as: u32,
+    /// Let bgpd install learned routes into the kernel FIB (default
+    /// true — bgpd's own default).
+    #[serde(default = "yes")]
+    pub fib_update: bool,
+    /// Neighbors (sessions to configure).
+    #[serde(default)]
+    pub neighbors: Vec<BgpdNeighbor>,
+    /// Prefixes to originate (`network` statements).
+    #[serde(default)]
+    pub networks: Vec<String>,
+}
+
+/// One BGP neighbor (`[[bgpd.neighbors]]`). deny_unknown_fields: a
+/// key placed after a `[[bgpd.neighbors]]` table in TOML lands on the
+/// NEIGHBOR, not [bgpd] — silently dropped keys (a config that looks
+/// right but does nothing) must fail the load instead.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BgpdNeighbor {
+    /// Neighbor address (IPv4 for v0.10).
+    pub remote: String,
+    pub remote_as: u32,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional TCP-MD5 neighbor key, referenced from the secret
+    /// store; the file must contain a HEX string (bgpd parses
+    /// `tcp md5sig key` as hex — even length, hex digits only).
+    #[serde(default)]
+    pub md5_key_file: Option<String>,
+    /// eBGP multihop TTL (omit for directly connected peers).
+    #[serde(default)]
+    pub multihop: Option<u32>,
+    /// Source address for the session (needed for multihop or
+    /// shared-transfer networks).
+    #[serde(default)]
+    pub local_address: Option<String>,
+}
+
 /// Validate and normalize a MAC address ("aa:bb:cc:dd:ee:ff").
 pub fn valid_mac(s: &str) -> Option<String> {
     let parts: Vec<&str> = s.split(':').collect();
@@ -440,6 +501,21 @@ pub fn valid_hostname(s: &str) -> bool {
         }
     }
     true
+}
+
+/// Resolve a neighbor's TCP-MD5 key from the secret store: the file
+/// must contain a HEX string (bgpd parses `tcp md5sig key` as hex —
+/// even length, hex digits only; "test-md5-secret" is REJECTED by
+/// `bgpd -n` with "key must be of even length", VM-verified).
+pub fn resolve_md5_key(f: &str) -> Result<String, String> {
+    let v = read_secret_file(f)?;
+    if v.is_empty() || v.len() > 128 || v.len() % 2 != 0 {
+        return Err(format!("{}: md5 key must be a non-empty even-length hex string", f));
+    }
+    if !v.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("{}: md5 key must contain only hex digits", f));
+    }
+    Ok(v)
 }
 
 /// The managed secret store (v0.9.0): 0600 files under this
@@ -821,6 +897,59 @@ impl Config {
                 }
             }
         }
+        // bgpd (v0.10.0): path/charset validation only — md5 key
+        // CONTENT (hex, even length) is enforced at generate/apply
+        // time via resolve_md5_key + `bgpd -n` (fail-closed), keeping
+        // check() I/O-free.
+        if let Some(b) = &self.bgpd {
+            if parse_ipv4(&b.router_id).is_none() {
+                return Err(format!("bgpd: bad router_id {:?} (want an IPv4)", b.router_id));
+            }
+            if b.local_as == 0 {
+                return Err(format!("bgpd: bad local_as {}", b.local_as));
+            }
+            let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            for (i, n) in b.neighbors.iter().enumerate() {
+                if parse_ipv4(&n.remote).is_none() {
+                    return Err(format!("bgpd.neighbors[{}]: bad remote address {:?}", i, n.remote));
+                }
+                if n.remote_as == 0 {
+                    return Err(format!("bgpd.neighbors[{}]: bad remote_as {}", i, n.remote_as));
+                }
+                if !seen.insert(n.remote.clone()) {
+                    return Err(format!("bgpd.neighbors[{}]: duplicate neighbor {}", i, n.remote));
+                }
+                if let Some(d) = &n.description {
+                    if d.is_empty() || d.len() > 64
+                        || !d.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+                        || d.contains('"')
+                        || d.contains('\\')
+                    {
+                        return Err(format!("bgpd.neighbors[{}]: bad description", i));
+                    }
+                }
+                if let Some(f) = &n.md5_key_file {
+                    if let Err(e) = valid_secret_path(f) {
+                        return Err(format!("bgpd.neighbors[{}]: {}", i, e));
+                    }
+                }
+                if let Some(t) = n.multihop {
+                    if t == 0 || t > 255 {
+                        return Err(format!("bgpd.neighbors[{}]: multihop must be 1-255", i));
+                    }
+                }
+                if let Some(a) = &n.local_address {
+                    if parse_ipv4(a).is_none() {
+                        return Err(format!("bgpd.neighbors[{}]: bad local_address {:?}", i, a));
+                    }
+                }
+            }
+            for (i, p) in b.networks.iter().enumerate() {
+                if parse_addr_prefix(p).is_none() {
+                    return Err(format!("bgpd.networks[{}]: bad prefix {:?}", i, p));
+                }
+            }
+        }
         if let Some(d) = &self.dhcpd {
             if d.enabled {
                 if d.listen.is_empty() {
@@ -1038,6 +1167,7 @@ impl Config {
             wireguard: BTreeMap::new(),
             dhcpd: None,
             unbound: None,
+            bgpd: None,
             sysctl: BTreeMap::new(),
         }
     }

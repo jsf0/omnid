@@ -326,6 +326,33 @@ routes -> pf -> dhcpd** (v0.4).
   tls_upstream is set (without a name unbound does not validate the
   server certificate — a silent MITM downgrade). Same absent/false/
   removed semantics as dhcpd.
+- **BGP daemon** (`[bgpd]`, v0.10.0): the pf/dhcpd/unbound artifact
+  pattern with one crucial difference — a config change on a RUNNING
+  daemon is a SIGHUP **reload**, not a restart: bgpd re-reads
+  /etc/bgpd.conf and soft-reconfigures without dropping established
+  sessions (VM-verified: all four bgpd PIDs survive the HUP; an
+  `omnid audit --fix` after a hand-edit reloads too, still without a
+  restart). Managed: router_id, local_as, fib_update, neighbors
+  (remote/remote_as/description/multihop/local_address, and
+  `md5_key_file` — TCP-MD5 keys from the secret store; bgpd requires
+  HEX keys, enforced at generate time and by `bgpd -n`), and
+  originated networks. Validation gate: `bgpd -n -f <artifact>` (the
+  parent execs it; bgpd runs under the parent's veil with just
+  `/usr/sbin/bgpd` rx + `/var/bgpd` r — harness-verified: its
+  self-managed 4-process privsep (root main + SE + RDE + RTR engine
+  as _bgpd), chroot, and the /var/run/bgpd.sock.0 control socket all
+  work, unix-socket bind being not veil-gated; a stale socket is
+  unlinked at next start). /etc/bgpd.conf symlinks to the managed
+  artifact (installer seeds from an existing config); /var/bgpd is
+  pre-created by install.sh (validate fails closed if missing — bgpd
+  without its chroot dir would silently degrade its own sandbox).
+  Verify/drift cover the artifact regeneration (md5 key rotation is
+  picked up: the regeneration re-reads the secret, drift triggers,
+  `audit --fix` reloads) and the process state — NOT neighbor session
+  state, which depends on the peer being up (normal operation, not
+  drift). Not yet modeled: import/export filters, route-reflector
+  policies, communities, IPv6 neighbors, RPKI/RTR configuration —
+  the bgpd.conf policy language is deliberately not raw-injected.
 - **Kernel sysctls** (`[sysctl]`, v0.6; arbitrary entries since
   v0.6.1): any knob sysctl(8) can resolve — `hw.setperf`,
   `kern.somaxconn`, `net.inet.tcp.keepidle`, string knobs like

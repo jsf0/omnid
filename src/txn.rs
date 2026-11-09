@@ -86,6 +86,7 @@ fn store_paths(store: &Store) -> adapters::StorePaths {
         boot_artifact: boot_artifact(store),
         dhcpd_boot_artifact: dhcpd_boot_artifact(store),
         unbound_boot_artifact: unbound_boot_artifact(store),
+        bgpd_boot_artifact: store.artifacts.join(adapters::bgpd::ARTIFACT_NAME),
         sysctl_boot_artifact: sysctl_boot_artifact(store),
         dhcpleased_artifact: dhcpleased_artifact(store),
         resolv_artifact: resolv_artifact(store),
@@ -682,6 +683,7 @@ pub fn audit(store: &Store, fix: bool) -> Value {
         let sysctl_drift = drift_flag("sysctl");
         let dhcpd_drift = drift_flag("dhcpd");
         let unbound_drift = drift_flag("unbound");
+        let bgpd_drift = drift_flag("bgpd");
         let resolver_drift = drift_flag("resolver");
 
         let any_drift = file_drift
@@ -692,6 +694,7 @@ pub fn audit(store: &Store, fix: bool) -> Value {
             || sysctl_drift
             || dhcpd_drift
             || unbound_drift
+            || bgpd_drift
             || resolver_drift;
         if fix && any_drift {
             sys::syslog(5, "audit --fix: re-deploying committed config");
@@ -700,6 +703,7 @@ pub fn audit(store: &Store, fix: bool) -> Value {
                                 "iface_drift": iface_drift, "wg_drift": wg_drift,
                                 "route_drift": route_drift, "sysctl_drift": sysctl_drift,
                                 "dhcpd_drift": dhcpd_drift, "unbound_drift": unbound_drift,
+                                "bgpd_drift": bgpd_drift,
                                 "resolver_drift": resolver_drift,
                                 "adapters": adapter_drift, "fixed": v}),
                 Err(e) => errv("repair", &e),
@@ -709,6 +713,7 @@ pub fn audit(store: &Store, fix: bool) -> Value {
                "iface_drift": iface_drift, "wg_drift": wg_drift,
                "route_drift": route_drift, "sysctl_drift": sysctl_drift,
                "dhcpd_drift": dhcpd_drift, "unbound_drift": unbound_drift,
+               "bgpd_drift": bgpd_drift,
                "resolver_drift": resolver_drift,
                "adapters": adapter_drift, "fixed": false})
     });

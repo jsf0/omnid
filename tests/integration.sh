@@ -759,6 +759,72 @@ if ! ping -c1 -w5 9.9.9.9 >/dev/null 2>&1; then
 fi
 
 echo
+echo "== T24: v0.7.1 hardening (audit H2/M4/M7/M9/M10) =="
+# M4: a connected-but-silent client must not block the control plane
+# (threaded connection handling + socket timeouts). NOTE: a shell
+# cannot open a Unix socket via redirection (EOPNOTSUPP) — a real
+# connection needs perl's IO::Socket::UNIX.
+perl -e 'use IO::Socket::UNIX; my $s = IO::Socket::UNIX->new(Peer => "/var/omnid/sock", Type => SOCK_STREAM) or die "connect: $!"; sleep 20' &
+HUNG_PID=$!
+sleep 1
+if omnid status >/dev/null 2>&1; then
+    ok "daemon serves clients while a silent connection is open"
+else
+    bad "silent connection froze the control plane"
+fi
+kill $HUNG_PID 2>/dev/null; wait $HUNG_PID 2>/dev/null
+
+# H2 (outer gate): a genuine non-root uid cannot even connect (DAC).
+useradd -m -s /sbin/nologin omprobe 2>/dev/null
+if perl -e 'my ($u,$g) = (getpwnam("omprobe"))[2,3]; $(=$)=$g+0; $<=$>=$u; exec "/usr/local/bin/omnid", "status";' 2>/dev/null; then
+    bad "non-root user reached the control plane"
+else
+    ok "non-root user rejected by the control-plane socket (DAC)"
+fi
+# H2 (inner gate): _omnid OWNS the socket (DAC passes) — the daemon
+# must still reject it via getpeereid (uid != 0). The client gets a
+# dropped connection instead of a response.
+OUT=$(perl -e 'my ($u,$g) = (getpwnam("_omnid"))[2,3]; $(=$)=$g+0; $<=$>=$u; exec "/usr/local/bin/omnid", "status";' 2>&1)
+if echo "$OUT" | grep -qE "bad daemon response|read:"; then
+    ok "non-root peer (socket owner) rejected by getpeereid"
+else
+    bad "socket-owner non-root peer got a control-plane response"
+fi
+userdel -r omprobe 2>/dev/null
+
+# M7: pf table addresses must not be able to escape the table wrapper.
+cat > $TDIR/chd1.toml <<EOF
+[firewall]
+rules = ["block all", "pass out keep state"]
+
+[firewall.tables]
+bad = ["1.2.3.4 }\npass in quick from any to any port 22"]
+EOF
+if $OMNID load $TDIR/chd1.toml >/dev/null 2>&1; then
+    bad "table-address injection must be rejected at load"
+else
+    ok "table-address injection rejected at load (model check)"
+fi
+# M9: interface descriptions validated at load, not mid-commit.
+cat > $TDIR/chd2.toml <<EOF
+[firewall]
+rules = ["block all", "pass out keep state"]
+
+[interfaces.lo9]
+create = true
+description = "-F /etc/passwd"
+EOF
+if $OMNID load $TDIR/chd2.toml >/dev/null 2>&1; then
+    bad "argv-smuggling interface description must be rejected at load"
+else
+    ok "argv-smuggling interface description rejected at load"
+fi
+# M10: no per-transaction archive files may accumulate (they were
+# removed in v0.7.1; the startup prune removes old ones).
+N=$(ls /var/omnid/artifacts/pf-t*.conf /var/omnid/artifacts/dhcpd-t*.conf /var/omnid/artifacts/unbound-t*.conf 2>/dev/null | wc -l | tr -d ' ')
+[ "$N" -eq 0 ] && ok "no per-txn artifact archives accumulate" || bad "$N artifact archives left behind"
+
+echo
 echo "== summary =="
 echo "PASS: $PASS  FAIL: $FAIL"
 echo

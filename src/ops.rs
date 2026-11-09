@@ -12,7 +12,7 @@
 use crate::privsep::{PrivReq, PrivRsp, DHCPD, IFCONFIG, PFCTL, PGREP, PKILL, ROUTE, UNBOUND, UNBOUNDCHECKCONF};
 use crate::sys;
 use crate::sys::WG;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{Mutex, OnceLock};
@@ -324,9 +324,10 @@ impl RpcOps {
             .write_all(wire.as_bytes())
             .and_then(|_| reader.get_mut().write_all(b"\n"))
             .map_err(|e| format!("rpc write: {}", e))?;
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
+        // Audit M4: cap the parent's response at the read — responses
+        // carry tool output (ifconfig dumps, rulesets), never anything
+        // legitimate near this bound.
+        let line = sys::read_line_capped(&mut *reader, 16 << 20)
             .map_err(|e| format!("rpc read: {}", e))?;
         if line.trim().is_empty() {
             return Err("rpc: parent closed (empty response)".to_string());

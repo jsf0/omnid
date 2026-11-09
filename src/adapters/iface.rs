@@ -57,25 +57,28 @@ pub fn parse_ifconfig_output(out: &str) -> IfaceState {
     // folded into the WlanState when it exists (or is created).
     let mut media_mode: Option<String> = None;
     let mut media_hostap = false;
-    for line in out.lines() {
+    for (idx, line) in out.lines().enumerate() {
         let line = line.trim_start();
-        // Flags/mtu live on the first line, prefixed by the iface name:
-        // "lo1: flags=2008049<UP,...> mtu 32768"
-        if let Some(rest) = line.split("flags=").nth(1) {
-            if rest.contains("<UP") {
-                st.up = true;
+        // Audit M8: flags and mtu live ONLY on the first line (the
+        // interface header). Scanning every line let a description
+        // like "flags=<UP" corrupt the parsed link state.
+        if idx == 0 {
+            if let Some(rest) = line.split("flags=").nth(1) {
+                if rest.contains("<UP") {
+                    st.up = true;
+                }
+                if rest.contains("AUTOCONF4") {
+                    st.autoconf = true;
+                }
             }
-            if rest.contains("AUTOCONF4") {
-                st.autoconf = true;
-            }
-        }
-        if let Some(pos) = line.find("mtu ") {
-            let mtu_str: String = line[pos + 4..]
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Some(m) = mtu_str.parse().ok() {
-                st.mtu = Some(m);
+            if let Some(pos) = line.find("mtu ") {
+                let mtu_str: String = line[pos + 4..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Some(m) = mtu_str.parse().ok() {
+                    st.mtu = Some(m);
+                }
             }
         }
         if let Some(a) = line.strip_prefix("description: ") {
@@ -599,5 +602,22 @@ lo1: flags=2008049<UP,LOOPBACK,RUNNING,MULTICAST,LRO> mtu 8000
         a.autoconf = false;
         b.autoconf = false;
         assert_ne!(hash_line(&a), hash_line(&b));
+    }
+
+    #[test]
+    fn hostile_description_cannot_corrupt_parsed_state() {
+        // Audit M8: a description containing "flags=" or "mtu " used
+        // to flip the parsed up/mtu state — only the header line
+        // (idx 0) may define them now.
+        let st = parse_ifconfig_output(
+            "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tdescription: flags=<DOWN mtu 9000 attack\n\tinet 10.0.0.1 netmask 0xffffff00\n",
+        );
+        assert!(st.up);
+        assert_eq!(st.mtu, Some(1500));
+        assert_eq!(st.description.as_deref(), Some("flags=<DOWN mtu 9000 attack"));
+        // and the real header still wins when it is present
+        let st = parse_ifconfig_output("em0: flags=8802<BROADCAST,SIMPLEX,MULTICAST> mtu 9000\n");
+        assert!(!st.up);
+        assert_eq!(st.mtu, Some(9000));
     }
 }

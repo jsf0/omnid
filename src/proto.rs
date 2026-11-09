@@ -2,18 +2,26 @@
 //! one response line out, connection closed.
 
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 
+use crate::sys;
+
+/// Cap on one client request line (audit M4): configs are kilobytes;
+/// 4 MiB is orders of magnitude beyond any legitimate request and
+/// bounds what a client can make the daemon allocate.
+const MAX_REQUEST: usize = 4 << 20; // 4 MiB
+
 pub fn read_msg(stream: &UnixStream) -> Result<Value, String> {
+    // Audit M4: a connected-but-silent client must not hang the
+    // handler thread forever (the daemon sets a socket timeout for
+    // us), and an endless line must not OOM it.
     let mut reader = BufReader::new(
         stream
             .try_clone()
             .map_err(|e| format!("clone stream: {}", e))?,
     );
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
+    let line = sys::read_line_capped(&mut reader, MAX_REQUEST)
         .map_err(|e| format!("read request: {}", e))?;
     if line.trim().is_empty() {
         return Err("empty request".to_string());

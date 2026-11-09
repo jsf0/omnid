@@ -33,9 +33,9 @@ pub fn apply(cfg: &Config, old: &Config, txn_id: &str, store_paths: &StorePaths)
     iface::apply(cfg, old)?;
     wg::apply(cfg, old, &store_paths.tmp)?;
     route::apply(cfg, old)?;
-    crate::pf::apply_cfg(cfg, txn_id, &store_paths.artifacts, &store_paths.boot_artifact)?;
-    dhcpd::apply(cfg, old, txn_id, &store_paths.artifacts, &store_paths.dhcpd_boot_artifact)?;
-    unbound::apply(cfg, old, txn_id, &store_paths.artifacts, &store_paths.unbound_boot_artifact)?;
+    crate::pf::apply_cfg(cfg, txn_id, &store_paths.boot_artifact)?;
+    dhcpd::apply(cfg, old, &store_paths.dhcpd_boot_artifact)?;
+    unbound::apply(cfg, old, &store_paths.unbound_boot_artifact)?;
     resolver::apply(
         cfg,
         old,
@@ -45,6 +45,37 @@ pub fn apply(cfg: &Config, old: &Config, txn_id: &str, store_paths: &StorePaths)
         &store_paths.resolv_seed,
     )?;
     Ok(())
+}
+
+/// Audit M10: remove the per-transaction artifact archives
+/// (pf-t*.conf, dhcpd-t*.conf, unbound-t*.conf) that older versions
+/// wrote next to the boot artifacts. They duplicated the history blobs
+/// (same content, indexed) and grew unboundedly with every commit.
+/// Current versions no longer write them; this prunes old installs.
+/// Boot artifacts (pf-boot.conf, dhcpd.conf, ...) never match the
+/// `-t<hex>.conf` shape and are left alone.
+pub fn prune_txn_archives(artifacts: &std::path::Path) {
+    const PREFIXES: [&str; 3] = ["pf-", "dhcpd-", "unbound-"];
+    if let Ok(rd) = std::fs::read_dir(artifacts) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let rest = match PREFIXES.iter().find_map(|p| name.strip_prefix(p)) {
+                Some(r) => r,
+                None => continue,
+            };
+            let is_txn_archive = rest
+                .strip_suffix(".conf")
+                .filter(|id| {
+                    id.len() >= 2
+                        && id.starts_with('t')
+                        && id[1..].chars().all(|c| c.is_ascii_hexdigit())
+                })
+                .is_some();
+            if is_txn_archive {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
 }
 
 /// All-or-nothing validation BEFORE anything touches the kernel.

@@ -59,6 +59,11 @@ use std::sync::atomic::{AtomicI32, Ordering};
 const CHILD_USER: &str = "_omnid";
 const RESPAWN_WINDOW_SECS: u64 = 300;
 const MAX_RESPAWNS_IN_WINDOW: usize = 5;
+/// Audit M4: cap on one protocol line over the internal privileged
+/// channels (child->parent, parent->setter). Requests are small; a
+/// compromised child must not be able to OOM the root parent with an
+/// endless line.
+const MAX_PRIV_LINE: usize = 1 << 20; // 1 MiB
 
 static SERVER_PID: AtomicI32 = AtomicI32::new(0);
 
@@ -187,12 +192,22 @@ fn main() {
                 break;
             }
         }
+        // Audit M5: NEVER give up permanently. A dead supervisor is a
+        // dead router (rc.d does not respawn it), so a 5-crash window
+        // used to turn a transient child bug into console-only
+        // intervention. The window still bounds the restart rate (the
+        // DoS protection the limit existed for) via exponential
+        // backoff, and recovery without a human is guaranteed.
         if crashes.len() > MAX_RESPAWNS_IN_WINDOW {
-            sys::syslog(2, "supervisor: child keeps crashing; giving up (MANUAL attention required)");
-            exit(1);
+            sys::syslog(
+                4,
+                &format!("supervisor: {} crashes in window; backing off before respawn", crashes.len()),
+            );
         }
-        sys::syslog(4, &format!("supervisor: respawning (crash {} in window)", crashes.len()));
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        let backoff = std::cmp::min(crashes.len().saturating_sub(1), 6);
+        let delay = 1u64 << backoff; // 1s .. 64s
+        sys::syslog(4, &format!("supervisor: respawning in {}s (crash {} in window)", delay, crashes.len()));
+        std::thread::sleep(std::time::Duration::from_secs(delay));
     }
 }
 
@@ -223,13 +238,19 @@ fn sysctl_setter_main(fd: RawFd) {
         Ok(w) => w,
         Err(_) => exit(1),
     };
-    let reader = BufReader::new(stream);
-    for line in reader.lines() {
-        let line = match line {
+    let mut reader = BufReader::new(stream);
+    loop {
+        // Audit M4: cap request lines even on this trusted channel —
+        // the line arrives from the parent, which forwards child input.
+        let line = match sys::read_line_capped(&mut reader, MAX_PRIV_LINE) {
             Ok(l) => l,
-            Err(_) => break, // parent died
+            Err(_) => break, // oversized or unreadable: drop the connection
         };
-        let rsp: PrivRsp = match serde_json::from_str(line.trim()) {
+        let line = match line.trim().to_string() {
+            l if l.is_empty() => break, // parent died
+            l => l,
+        };
+        let rsp: PrivRsp = match serde_json::from_str(&line) {
             Ok(PrivReq::SysctlShow { name }) => match privsep::validate(&PrivReq::SysctlShow {
                 name: name.clone(),
             }) {
@@ -369,50 +390,71 @@ fn serve_parent(fd: RawFd, setter_fd: RawFd, uid: u32, gid: u32) {
         Ok(w) => w,
         Err(_) => return,
     };
-    let reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream);
     let setter = unsafe { UnixStream::from_raw_fd(setter_fd) };
     let mut setter_writer = match setter.try_clone() {
         Ok(w) => w,
         Err(_) => return,
     };
-    for line in reader.lines() {
-        let line = match line {
+    loop {
+        // Audit M4: cap child->parent request lines AT THE READ so an
+        // oversized line can never be allocated in the root parent.
+        let line = match sys::read_line_capped(&mut reader, MAX_PRIV_LINE) {
             Ok(l) => l,
-            Err(_) => break, // child died
+            Err(_) => break, // oversized or connection error: drop it
         };
         let trimmed = line.trim();
-        let is_sysctl = trimmed.contains("SysctlShow") || trimmed.contains("SysctlSet");
-        let rsp: PrivRsp = if is_sysctl {
-            // Forward to the unpledged setter (it re-validates the
-            // typed request against the whitelist).
-            let fwd = setter_writer
-                .write_all(format!("{}\n", trimmed).as_bytes())
-                .and_then(|_| {
-                    let mut sline = String::new();
-                    match BufReader::new(setter.try_clone()?).read_line(&mut sline) {
-                        Ok(n) if n > 0 && !sline.trim().is_empty() => Ok(sline),
-                        _ => Err(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "setter closed",
-                        )),
-                    }
-                });
-            match fwd {
-                Ok(sline) => serde_json::from_str(sline.trim()).unwrap_or(PrivRsp::Error {
-                    detail: "setter: undecodable response".to_string(),
-                }),
-                Err(e) => {
-                    sys::syslog(3, &format!("parent: sysctl-setter unreachable: {}", e));
+        if trimmed.is_empty() {
+            break; // child died
+        }
+        // Audit M6: route by the TYPED request, never by substring
+        // matching the wire line (contains("SysctlSet") misrouted any
+        // request whose fields merely contained that text). Sysctl
+        // variants are re-serialized for the setter so the forwarded
+        // bytes are exactly the parsed, validated request.
+        let parsed: PrivReq = match serde_json::from_str(trimmed) {
+            Ok(req) => req,
+            Err(e) => {
+                let rsp = PrivRsp::Error {
+                    detail: format!("bad request: {}", e),
+                };
+                let wire = serde_json::to_string(&rsp).unwrap_or_default();
+                if writer.write_all(format!("{}\n", wire).as_bytes()).is_err() {
                     break;
                 }
+                continue;
             }
-        } else {
-            match serde_json::from_str(trimmed) {
-                Ok(req) => privsep::dispatch(req, uid, gid),
-                Err(e) => PrivRsp::Error {
-                    detail: format!("bad request: {}", e),
-                },
+        };
+        let rsp: PrivRsp = match parsed {
+            req @ (PrivReq::SysctlShow { .. } | PrivReq::SysctlSet { .. }) => {
+                let wire = match serde_json::to_string(&req) {
+                    Ok(w) => w,
+                    Err(_) => break,
+                };
+                let fwd = setter_writer
+                    .write_all(format!("{}\n", wire).as_bytes())
+                    .and_then(|_| {
+                        let mut sline = String::new();
+                        let mut sr = BufReader::new(setter.try_clone()?);
+                        match sys::read_line_capped(&mut sr, MAX_PRIV_LINE) {
+                            Ok(n) if !n.trim().is_empty() => Ok(n),
+                            _ => Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "setter closed",
+                            )),
+                        }
+                    });
+                match fwd {
+                    Ok(sline) => serde_json::from_str(sline.trim()).unwrap_or(PrivRsp::Error {
+                        detail: "setter: undecodable response".to_string(),
+                    }),
+                    Err(e) => {
+                        sys::syslog(3, &format!("parent: sysctl-setter unreachable: {}", e));
+                        break;
+                    }
+                }
             }
+            req => privsep::dispatch(req, uid, gid),
         };
         let wire = match serde_json::to_string(&rsp) {
             Ok(w) => w,
@@ -508,17 +550,46 @@ fn run_child(fd: RawFd) {
             exit(1);
         }
     };
-    let _ = fs::set_permissions(&store.sock, fs::Permissions::from_mode(0o600));
+    // Audit H2: the socket mode is the primary access control (0600
+    // _omnid; root connects via DAC bypass). A chmod failure must be
+    // FATAL, not ignored — an unguarded socket hands the full
+    // root-equivalent control plane to every local user.
+    if let Err(e) = fs::set_permissions(&store.sock, fs::Permissions::from_mode(0o600)) {
+        sys::syslog(2, &format!("child: chmod {} 0600 failed: {} — REFUSING to serve", store.sock.display(), e));
+        exit(1);
+    }
+    // Audit M10: prune per-transaction artifact archives left by older
+    // versions (they duplicated history blobs and grew unboundedly).
+    // The wg key/PSK handoff sweep covers a child that died mid-apply.
+    omnid::adapters::prune_txn_archives(&store.artifacts);
+    omnid::adapters::wg::sweep_secrets(&store.tmp);
 
     for conn in &listener {
         match conn {
-            Ok(stream) => handle(stream, &store),
+            Ok(stream) => {
+                // Audit M4: serve each client on its own thread so a
+                // connected-but-silent client can never block the
+                // accept loop (the confirm-timer and watcher threads
+                // already prove threads work under the child's pledge).
+                let s = store.clone();
+                std::thread::spawn(move || handle(stream, &s));
+            }
             Err(e) => sys::syslog(4, &format!("child: accept: {}", e)),
         }
     }
 }
 
 fn handle(mut stream: UnixStream, store: &Store) {
+    // Audit H2: the socket mode gates access via DAC, but DAC alone
+    // must not be the whole story — verify the connected uid is root
+    // and reject anyone else explicitly.
+    if !sys::peer_is_root(&stream) {
+        sys::syslog(3, "child: rejecting client (getpeereid: not root)");
+        return;
+    }
+    // Audit M4: bounded patience with a client that connects and then
+    // goes silent (killed CLI, network-lost session, hostile local).
+    sys::set_socket_timeouts(&stream, 30);
     let resp = match proto::read_msg(&stream) {
         Ok(req) => dispatch(req, store),
         Err(e) => json!({"ok": false, "stage": "protocol", "detail": e}),

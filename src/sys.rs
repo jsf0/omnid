@@ -2,7 +2,7 @@
 //! syslog, and best-effort OpenBSD hardening (unveil + pledge).
 
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
@@ -48,6 +48,63 @@ pub fn sha256_hex(data: &str) -> String {
         s.push_str(&format!("{:02x}", b));
     }
     s
+}
+
+/// Read one line, refusing to allocate beyond `cap` bytes (audit M4:
+/// a hostile or hung peer must not be able to OOM the reader with an
+/// endless line). A line truncated by the cap (no trailing newline at
+/// exactly the limit) is a protocol violation, not a short read.
+pub fn read_line_capped<R: std::io::BufRead>(r: &mut R, cap: usize) -> std::io::Result<String> {
+    let mut line = String::new();
+    let mut limited = std::io::Read::take(&mut *r, cap as u64);
+    let n = limited.read_line(&mut line)?;
+    if n as usize >= cap && !line.ends_with('\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "request line exceeds the size cap",
+        ));
+    }
+    Ok(line)
+}
+
+/// Best-effort SO_RCVTIMEO/SO_SNDTIMEO on an accepted client stream
+/// (audit M4: a connected-but-silent client must not hold the daemon
+/// forever). Failures are ignored: connection handling is threaded, so
+/// a timeout is resilience, not correctness.
+#[cfg(target_os = "openbsd")]
+pub fn set_socket_timeouts(stream: &std::os::unix::net::UnixStream, secs: u64) {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let tv = libc::timeval {
+        tv_sec: secs as libc::time_t,
+        tv_usec: 0,
+    };
+    unsafe {
+        let p = &tv as *const libc::timeval as *const libc::c_void;
+        let len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
+        let _ = libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, p, len);
+        let _ = libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDTIMEO, p, len);
+    }
+}
+
+#[cfg(not(target_os = "openbsd"))]
+pub fn set_socket_timeouts(_stream: &std::os::unix::net::UnixStream, _secs: u64) {}
+
+/// Audit H2: on OpenBSD, verify the peer of an accepted control-plane
+/// connection is root. The 0600 socket already gates access via DAC,
+/// but DAC is the ONLY gate today — this makes a chmod failure or a
+/// future mode mistake non-exploitable instead of silently fatal.
+#[cfg(target_os = "openbsd")]
+pub fn peer_is_root(stream: &std::os::unix::net::UnixStream) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) == 0 && uid == 0 }
+}
+
+#[cfg(not(target_os = "openbsd"))]
+pub fn peer_is_root(_stream: &std::os::unix::net::UnixStream) -> bool {
+    true
 }
 
 /// Atomic durable write: temp file in the same directory, fsync, chmod,

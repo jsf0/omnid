@@ -73,7 +73,8 @@ and the box resolver, and OpenSSH-style privilege separation.
 /etc/pf.conf                     SYMLINK -> /var/omnid/artifacts/pf-boot.conf
                                 (created by install.sh; boot parity preserved)
 /var/omnid/history/             every committed blob + index.json
-/var/omnid/artifacts/           pf-boot.conf (live+boot artifact) + per-txn archives
+/var/omnid/artifacts/           pf-boot.conf (live+boot artifact) + service artifacts
+                                 (v0.7.1: no per-txn archives — history/ carries them)
 /var/omnid/quarantine/          stashes of hand-edited canonical files
 /var/omnid/wal/                 in-flight transaction journals
 /var/omnid/pending.json         commit-confirm deadline (survives restarts)
@@ -368,6 +369,42 @@ captured a root process's argv this way. The fix:
 - Residual: the wireless wpakey has no file-input analog in ANY tool
   (it is not WireGuard); it remains ifconfig argv. Documented
   accepted risk — the box must not host untrusted local accounts.
+
+### Control-plane client authentication & DoS bounds (v0.7.1, audit fixes)
+
+- **Two-gate client auth (H2)**: the socket is 0600 `_omnid` (outer
+  DAC gate — only root and _omnid can even connect), and the daemon
+  additionally verifies `getpeereid(2) == 0` on every accepted
+  connection (inner gate). The socket chmod is now FATAL on failure
+  (an unguarded socket hands the full root-equivalent control plane
+  to every local user), and the supervisor's `umask(077)` covers the
+  bind()-before-chmod window.
+- **Bounded readers, non-blocking accepts (M4)**: every protocol line
+  is read through a size cap at the allocation point (4 MiB client
+  requests, 1 MiB internal privileged lines, 16 MiB responses), all
+  client connections get SO_RCVTIMEO/SO_SNDTIMEO, and each connection
+  is served on its own thread — a connected-but-silent client can
+  never freeze the control plane.
+- **No permanent crash give-up (M5)**: the supervisor backs off
+  exponentially (1s→64s) instead of exiting after 5 crashes — a dead
+  supervisor is a dead router, and rc.d does not respawn it.
+- **Typed protocol routing (M6)**: the parent parses each request as
+  the typed PrivReq enum and re-serializes sysctl variants for the
+  setter — no more substring matching on the raw wire line.
+- **Injection-proof pf interpolation (M7)**: `firewall.tables`
+  addresses and `management.nets` are charset-validated (no
+  whitespace/braces/newlines), so nothing operator-supplied can
+  escape the generated artifact's table/rule wrappers; pfctl -n
+  remains the semantic gate.
+- **Read-side parsing scoping (M8)**: ifconfig flags/mtu are parsed
+  from the interface header line only — a description containing
+  "flags=<UP" can no longer corrupt the parsed link state.
+- **Model-level description check (M9)**: interface descriptions are
+  argv-injection validated at load (same rules the parent enforces),
+  failing cleanly instead of mid-commit.
+- **No unbounded artifact growth (M10)**: per-transaction artifact
+  archives are gone (the indexed history blobs carry the same
+  content); startup prunes archives left by older versions.
 
 Back to the read-side bullets from the verification model above:
 

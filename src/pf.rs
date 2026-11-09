@@ -116,19 +116,19 @@ pub fn is_enabled() -> Result<bool, String> {
 /// Load a config: archive per-transaction, atomically install as the
 /// boot artifact, then `pfctl -f` (atomic in-kernel two-phase swap — pf
 /// never runs a partial ruleset).
-pub fn apply_cfg(cfg: &Config, txn_id: &str, artifacts_dir: &Path, boot_artifact: &Path) -> Result<(), String> {
+pub fn apply_cfg(cfg: &Config, txn_id: &str, boot_artifact: &Path) -> Result<(), String> {
     let text = generate(cfg, txn_id);
-    apply(&text, txn_id, artifacts_dir, boot_artifact)
+    apply(&text, boot_artifact)
 }
 
-/// Load the artifact: archive it per-transaction, atomically install it
-/// as the boot artifact (`/var/omnid/artifacts/pf-boot.conf`, which
-/// `/etc/pf.conf` symlinks to — the daemon never writes into /etc),
-/// then `pfctl -f` (atomic in-kernel two-phase swap — pf never runs a
-/// partial ruleset).
-pub fn apply(text: &str, txn_id: &str, artifacts_dir: &Path, boot_artifact: &Path) -> Result<(), String> {
-    let art = artifacts_dir.join(format!("pf-{}.conf", txn_id));
-    sys::atomic_write(&art, text, 0o600)?;
+/// Load a config: atomically install it as the boot artifact
+/// (`/var/omnid/artifacts/pf-boot.conf`, which `/etc/pf.conf`
+/// symlinks to — the daemon never writes into /etc), then
+/// `pfctl -f` (atomic in-kernel two-phase swap — pf never runs a
+/// partial ruleset). v0.7.1: the per-transaction archive copies are
+/// gone — the history blobs carry the same content, indexed (audit
+/// M10: they grew unboundedly).
+pub fn apply(text: &str, boot_artifact: &Path) -> Result<(), String> {
     sys::atomic_write(boot_artifact, text, 0o600)?;
     let (code, _out, err) = ops::get().pf_load(&boot_artifact.to_string_lossy())?;
     if code != 0 {

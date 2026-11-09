@@ -202,10 +202,12 @@ fn start_service() -> Result<(), String> {
     Err("unbound did not come up after start".to_string())
 }
 
-/// Apply: write artifacts, converge the service. `listen` changes are
+/// Apply: write the artifact, converge the service. `listen` changes are
 /// artifact changes (interface: lines), so the artifact comparison
 /// covers them — no dhcpd-style separate listen check is needed.
-pub fn apply(cfg: &Config, old: &Config, txn_id: &str, artifacts_dir: &Path, boot_artifact: &Path) -> Result<(), String> {
+/// v0.7.1: per-txn archive copies removed (audit M10 — history blobs
+/// carry the same content, indexed).
+pub fn apply(cfg: &Config, old: &Config, boot_artifact: &Path) -> Result<(), String> {
     let desired = cfg.unbound.as_ref();
     let was_managed = old.unbound.is_some();
 
@@ -218,8 +220,6 @@ pub fn apply(cfg: &Config, old: &Config, txn_id: &str, artifacts_dir: &Path, boo
         }
         Some(u) => {
             let text = generate(cfg)?;
-            let archive = artifacts_dir.join(format!("unbound-{}.conf", txn_id));
-            sys::atomic_write(&archive, &text, 0o600)?;
             let current = std::fs::read_to_string(boot_artifact).unwrap_or_default();
             let artifact_changed = current != text;
             sys::atomic_write(boot_artifact, &text, 0o600)?;

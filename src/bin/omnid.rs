@@ -2,9 +2,11 @@
 //! root-only Unix socket, so CLI and (future) API share one code path.
 
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::process::exit;
+
+use omnid::sys;
 
 const SOCK: &str = "/var/omnid/sock";
 
@@ -104,6 +106,9 @@ fn main() {
             exit(3);
         }
     };
+    // Audit M4: never hang forever on an unresponsive daemon, and
+    // never read an unbounded response line.
+    sys::set_socket_timeouts(&stream, 30);
     stream
         .write_all(format!("{}\n", req).as_bytes())
         .unwrap_or_else(|e| {
@@ -112,12 +117,16 @@ fn main() {
         });
     let _ = stream.flush();
 
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    reader.read_line(&mut line).unwrap_or_else(|e| {
-        eprintln!("omnid: read: {}", e);
-        exit(3);
-    });
+    let line = {
+        let mut reader = BufReader::new(stream);
+        match sys::read_line_capped(&mut reader, 16 << 20) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("omnid: read: {}", e);
+                exit(3);
+            }
+        }
+    };
     let resp: Value = serde_json::from_str(line.trim()).unwrap_or_else(|_| {
         eprintln!("omnid: bad daemon response: {}", line.trim());
         exit(3);

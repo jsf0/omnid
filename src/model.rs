@@ -377,6 +377,38 @@ pub fn valid_wg_iface_name(s: &str) -> bool {
     !digits.is_empty() && digits.len() <= 13 && digits.chars().all(|c| c.is_ascii_digit())
 }
 
+/// Audit M7: one pf table ADDRESS entry. pf accepts IPv4/IPv6
+/// addresses, prefixes and resolvable hostnames — all expressible in
+/// [0-9a-zA-Z.:/_-]. Anything else (whitespace, braces, quotes,
+/// newlines) could escape the `table <x> const { ... }` wrapper in the
+/// generated artifact, so it is rejected by construction; pfctl -n
+/// remains the semantic gate.
+pub fn valid_pf_table_entry(s: &str) -> Result<(), String> {
+    if s.is_empty() || s.len() > 255 {
+        return Err(format!("bad pf table address {:?}", s));
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '/' | '-' | '_'))
+    {
+        return Err(format!("bad pf table address {:?}", s));
+    }
+    Ok(())
+}
+
+/// Audit M7: one [management].nets entry (IPv4/IPv6 prefix). Same
+/// charset discipline — these are interpolated into the injected
+/// management-protection rule, which must never be escapable.
+pub fn valid_pf_net(s: &str) -> Result<(), String> {
+    if s.is_empty() || s.len() > 64 {
+        return Err(format!("bad management net {:?}", s));
+    }
+    if !s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '/')) {
+        return Err(format!("bad management net {:?}", s));
+    }
+    Ok(())
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Config, String> {
         toml::from_str(text).map_err(|e| format!("toml parse: {}", e))
@@ -391,13 +423,30 @@ impl Config {
             if addrs.is_empty() {
                 return Err(format!("table <{}> has no addresses", name));
             }
+            // Audit M7: addresses are interpolated into the generated
+            // artifact — injection-proof by charset, semantics by pfctl.
+            for a in addrs {
+                valid_pf_table_entry(a)?;
+            }
         }
         if self.management.protect && self.management.ports.is_empty() {
             return Err("management.protect is true but no ports configured".into());
         }
+        // Audit M7: nets go into the injected management-protection rule.
+        for n in &self.management.nets {
+            valid_pf_net(n)?;
+        }
         for (name, icfg) in &self.interfaces {
             if name.is_empty() || name.len() > 15 || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
                 return Err(format!("invalid interface name {:?}", name));
+            }
+            // Audit M9: interface descriptions reach ifconfig argv —
+            // the same argv-injection rules the parent enforces
+            // (privsep::valid_desc, one implementation), checked here
+            // so a bad value fails load instead of mid-commit.
+            if let Some(d) = &icfg.description {
+                crate::privsep::valid_desc(d)
+                    .map_err(|_| format!("interfaces.{}: bad description", name))?;
             }
             if icfg.dhcp && !icfg.ips.is_empty() {
                 return Err(format!(
@@ -957,6 +1006,48 @@ mod tests {
             PRIV_A,
             "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXd7ulHbksJ="
         )
+    }
+
+    #[test]
+    fn pf_interpolated_strings_are_injection_proof() {
+        // Audit M7: table addresses must not be able to escape the
+        // `table <x> const { ... }` wrapper in the generated artifact.
+        let c = Config::parse(
+            "[firewall.tables]\nmartians = [\"192.0.2.0/24\", \"198.51.100.0/24\", \"example.com\"]\n",
+        )
+        .unwrap();
+        c.check().unwrap();
+        // IPv6 forms are legal table entries
+        let c = Config::parse("[firewall.tables]\nv6 = [\"2001:db8::/32\"]\n").unwrap();
+        c.check().unwrap();
+        // brace/newline/space smuggling is rejected by construction
+        for bad in [
+            "1.2.3.4 }\\npass in quick from any",
+            "10.0.0.0/8 }",
+            "192.0.2.1, 198.51.100.1", // spaces are separators — one entry per string
+        ] {
+            let c = Config::parse(&format!("[firewall.tables]\nbad = [\"{}\"]\n", bad.replace('"', "\\\"")))
+                .unwrap();
+            assert!(c.check().is_err(), "table address {:?} must be rejected", bad);
+        }
+        // management nets land inside the injected protection rule
+        let c = Config::parse("[management]\nnets = [\"10.0.0.0/8\", \"2001:db8::/32\"]\n").unwrap();
+        c.check().unwrap();
+        let c = Config::parse("[management]\nnets = [\"0.0.0.0/0 }\"]\n").unwrap();
+        assert!(c.check().is_err());
+    }
+
+    #[test]
+    fn interface_description_is_argv_validated_at_load() {
+        // Audit M9: descriptions reach ifconfig argv — the parent
+        // already rejected them mid-commit; the model check must
+        // reject them at load time with a clean error.
+        let c = Config::parse("[interfaces.lo9]\ncreate = true\ndescription = \"uplink to dc1\"\n").unwrap();
+        c.check().unwrap();
+        let c = Config::parse("[interfaces.lo9]\ncreate = true\ndescription = \"-F /etc/passwd\"\n").unwrap();
+        assert!(c.check().is_err());
+        let c = Config::parse("[interfaces.lo9]\ncreate = true\ndescription = \"line\\nbreak\"\n").unwrap();
+        assert!(c.check().is_err());
     }
 
     #[test]

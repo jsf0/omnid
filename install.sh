@@ -187,6 +187,12 @@ ifconfig -a 2>/dev/null | grep -o '^[a-z][a-z0-9]*:' | tr -d ':' | sort -u | whi
     fi
 done
 
+# v0.9.0: the managed secret store — 0600 files referenced by config
+# (private_key_file / preshared_key_file / wpakey_file). Managed via
+# `omnid secret set/ls/rm`; the child also ensures the directory.
+mkdir -p /var/omnid/secrets
+chmod 700 /var/omnid/secrets
+
 rcctl enable omnid
 rcctl restart omnid 2>/dev/null || true
 echo "installed: omnidd daemon + omnid client"

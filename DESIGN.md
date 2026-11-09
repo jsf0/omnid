@@ -416,17 +416,28 @@ captured a root process's argv this way. The fix:
 - vm-verified quirk: a peer whose public key equals the interface's
   own public key is silently dropped by the kernel (wg(8) exits 0
   with no peer installed) — model::check rejects self-peers.
-- Residual, CLOSED (v0.7.2, refined v0.7.3): the wireless wpakey no
-  longer rides in any runtime RPC — wireless lives in the managed
-  /etc/hostname.<if> artifact, applied by netstart at boot and, on a
-  live radio, immediately on commit (netstart's per-line action
-  executed from the artifact). What remains by design: the wpakey
-  appears in the applying ifconfig's argv during the apply window —
-  milliseconds at boot, or during a wireless-config change on a live
-  radio — identical to what `sh /etc/netstart <if>` itself does, and
-  never in steady-state operation; plus the committed config holding
-  keys plaintext at 0600. Both are documented accepted risk — the box
-  should not host untrusted local accounts.
+- Residual, CLOSED (v0.9.0): secrets in the CONFIG BLOB. Config now
+  references secret FILES instead of embedding values —
+  `private_key_file`, `preshared_key_file`, `wpakey_file`, each
+  pointing at a 0600 file under /var/omnid/secrets (managed with
+  `omnid secret set/ls/rm`; values arrive over the root-only control
+  socket and are never echoed). With the file form, key material
+  exists in exactly one file per secret — not in committed.conf, the
+  candidate, the transaction history, or any CLI output; wg(8) reads
+  the file directly (embedded keys keep their transient tmp handoff).
+  Rotation = `omnid secret set` + `omnid audit --fix`: the audit
+  re-derives the pubkey from the file, sees kernel drift, and
+  re-applies. Check() validates secret PATHS only; existence and
+  content fail closed at apply/verify (a missing file fails the
+  commit and reverts; an unreadable one shows as drift). The embedded
+  fields remain supported for compatibility — operators who embed
+  accept the old residual by choice.
+- Residual, documented accepted risk: the wpakey appears in the
+  applying ifconfig's argv during the wireless apply window —
+  milliseconds at boot or during a wireless change on a live radio —
+  identical to what `sh /etc/netstart <if>` itself does, and never in
+  steady-state operation. The box should not host untrusted local
+  accounts.
 
 ### Control-plane client authentication & DoS bounds (v0.7.1, audit fixes)
 

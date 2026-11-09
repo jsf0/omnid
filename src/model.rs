@@ -139,8 +139,16 @@ pub struct InterfaceCfg {
 pub struct WirelessCfg {
     /// Access point name (nwid), 1-32 bytes printable ASCII.
     pub nwid: String,
-    /// WPA passphrase (wpakey), 8-63 bytes printable ASCII.
-    pub wpakey: String,
+    /// WPA passphrase (wpakey), 8-63 bytes printable ASCII. Exactly
+    /// one of wpakey / wpakey_file (v0.9.0: the file form keeps the
+    /// secret out of the config blob, history and every output).
+    #[serde(default)]
+    pub wpakey: Option<String>,
+    /// Reference to a 0600 secret file under /var/omnid/secrets/
+    /// (create with `omnid secret set <name>`). The child reads it
+    /// when generating the boot artifact.
+    #[serde(default)]
+    pub wpakey_file: Option<String>,
     /// Channel number.
     pub chan: u16,
     /// e.g. "11n" (`ifconfig ... mode 11n`); omit for the card default.
@@ -190,8 +198,17 @@ pub struct AddrPrefix {
 pub struct WgCfg {
     /// Interface private key, base64 (32 bytes). Write-only against
     /// the kernel: verification derives the public key (X25519) and
-    /// compares it to the kernel-reported `wgpubkey`.
-    pub private_key: String,
+    /// compares it to the kernel-reported `wgpubkey`. Exactly one of
+    /// private_key / private_key_file (v0.9.0: the file form keeps
+    /// the secret out of the config blob and history).
+    #[serde(default)]
+    pub private_key: Option<String>,
+    /// Reference to a 0600 secret file under /var/omnid/secrets/
+    /// (create with `omnid secret set <name>`). wg(8) reads it
+    /// directly — the key material never enters the config, the RPC
+    /// or any argv.
+    #[serde(default)]
+    pub private_key_file: Option<String>,
     /// UDP listen port (`wgport`).
     #[serde(default)]
     pub listen_port: Option<u16>,
@@ -218,9 +235,14 @@ pub struct WgPeer {
     #[serde(default)]
     pub endpoint: Option<String>,
     /// Optional preshared key, base64 (32 bytes). Write-only: the
-    /// kernel only reports its presence ("wgpsk (present)").
+    /// kernel only reports its presence ("wgpsk (present)"). Exactly
+    /// one of preshared_key / preshared_key_file.
     #[serde(default)]
     pub preshared_key: Option<String>,
+    /// Reference to a 0600 secret file under /var/omnid/secrets/
+    /// (v0.9.0). wg(8) reads it directly per-apply.
+    #[serde(default)]
+    pub preshared_key_file: Option<String>,
     #[serde(default)]
     pub persistent_keepalive: Option<u32>,
     #[serde(default)]
@@ -420,6 +442,100 @@ pub fn valid_hostname(s: &str) -> bool {
     true
 }
 
+/// The managed secret store (v0.9.0): 0600 files under this
+/// directory, owned by the child. Config references them by path;
+/// the key material never enters the config blob, the transaction
+/// history, or any CLI output. Created by install.sh / Store::ensure.
+pub const SECRETS_DIR: &str = "/var/omnid/secrets";
+
+/// Validate a secret FILE NAME (the part after the directory): used
+/// by the `omnid secret set/ls/rm` ops. Alphanumeric start, then
+/// alnum . _ -, 1..=48 bytes, no slash, no dot-dot.
+pub fn valid_secret_name(s: &str) -> Result<(), String> {
+    if s.is_empty() || s.len() > 48 || s.contains("..") || s.contains('/') {
+        return Err(format!("bad secret name {:?}", s));
+    }
+    let c0 = s.chars().next().unwrap();
+    if !c0.is_ascii_alphanumeric() {
+        return Err(format!("bad secret name {:?} (must start alphanumeric)", s));
+    }
+    if !s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+        return Err(format!("bad secret name {:?}", s));
+    }
+    Ok(())
+}
+
+/// Validate a secret REFERENCE as used in config: strictly
+/// SECRETS_DIR + "/" + valid name. Check-time validation is by PATH
+/// only — existence and content are enforced at apply/verify time
+/// (fail-closed), so config validation stays I/O-free.
+pub fn valid_secret_path(s: &str) -> Result<(), String> {
+    let rest = s
+        .strip_prefix(SECRETS_DIR)
+        .and_then(|r| r.strip_prefix('/'))
+        .ok_or_else(|| format!("secret path must be under {} (got {:?})", SECRETS_DIR, s))?;
+    valid_secret_name(rest)
+}
+
+/// Read a secret file (apply/verify context only, not check time):
+/// trimmed of trailing whitespace, non-empty, bounded.
+pub fn read_secret_file(path: &str) -> Result<String, String> {
+    valid_secret_path(path)?;
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("read secret {}: {} (create it with `omnid secret set`)", path, e))?;
+    let t = content.trim();
+    if t.is_empty() {
+        return Err(format!("secret file {} is empty", path));
+    }
+    if t.len() > 4096 {
+        return Err(format!("secret file {} too large", path));
+    }
+    Ok(t.to_string())
+}
+
+/// Resolve the wg interface private key: embedded value or secret
+/// file (read at apply/verify time).
+pub fn resolve_private_key(w: &WgCfg) -> Result<String, String> {
+    match (&w.private_key, &w.private_key_file) {
+        (Some(k), None) => Ok(k.clone()),
+        (None, Some(p)) => read_secret_file(p),
+        _ => Err("wireguard: exactly one of private_key / private_key_file required".into()),
+    }
+}
+
+/// Resolve a peer preshared key (Ok(None) = no PSK configured).
+pub fn resolve_psk(p: &WgPeer) -> Result<Option<String>, String> {
+    match (&p.preshared_key, &p.preshared_key_file) {
+        (Some(k), None) => Ok(Some(k.clone())),
+        (None, Some(f)) => Ok(Some(read_secret_file(f)?)),
+        (None, None) => Ok(None),
+        _ => Err("peers: exactly one of preshared_key / preshared_key_file required".into()),
+    }
+}
+
+/// Resolve the wireless section to a config whose wpakey holds the
+/// literal value (embedded or read from the secret file). The
+/// hostname.<if> artifact needs the literal; with wpakey_file the
+/// value lives ONLY in the secret file and the artifact, never in
+/// the config blob.
+pub fn resolve_wireless(w: &WirelessCfg) -> Result<WirelessCfg, String> {
+    let mut out = w.clone();
+    let wpakey = match (&w.wpakey, &w.wpakey_file) {
+        (Some(k), None) => k.clone(),
+        (None, Some(f)) => {
+            let v = read_secret_file(f)?;
+            if v.len() < 8 || v.len() > 63 || !v.chars().all(|c| c.is_ascii_graphic()) {
+                return Err(format!("{}: bad wpakey content (8-63 printable bytes)", f));
+            }
+            v
+        }
+        _ => return Err("wireless: exactly one of wpakey / wpakey_file required".into()),
+    };
+    out.wpakey = Some(wpakey);
+    out.wpakey_file = None;
+    Ok(out)
+}
+
 /// Does `addr` fall inside `net/plen`?
 pub fn ip_in_prefix(addr: u32, net: u32, plen: u8) -> bool {
     if plen == 0 {
@@ -529,9 +645,28 @@ impl Config {
                 if !nwid_ok {
                     return Err(format!("interfaces.{}.wireless: bad nwid (1-32 printable bytes, no spaces)", name));
                 }
-                let key_ok = w.wpakey.len() >= 8 && w.wpakey.len() <= 63 && w.wpakey.chars().all(|c| c.is_ascii_graphic());
-                if !key_ok {
-                    return Err(format!("interfaces.{}.wireless: bad wpakey (8-63 printable bytes)", name));
+                // v0.9.0: wpakey may be embedded or referenced from
+                // the secret store — exactly one of the two. The file
+                // form keeps the passphrase out of the config blob
+                // and history entirely.
+                match (&w.wpakey, &w.wpakey_file) {
+                    (Some(k), None) => {
+                        let key_ok = k.len() >= 8 && k.len() <= 63 && k.chars().all(|c| c.is_ascii_graphic());
+                        if !key_ok {
+                            return Err(format!("interfaces.{}.wireless: bad wpakey (8-63 printable bytes)", name));
+                        }
+                    }
+                    (None, Some(f)) => {
+                        if let Err(e) = valid_secret_path(f) {
+                            return Err(format!("interfaces.{}.wireless: {}", name, e));
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "interfaces.{}.wireless: exactly one of wpakey / wpakey_file required",
+                            name
+                        ));
+                    }
                 }
                 if w.chan == 0 || w.chan > 255 {
                     return Err(format!("interfaces.{}.wireless: bad chan {}", name, w.chan));
@@ -584,20 +719,42 @@ impl Config {
                     name, name
                 ));
             }
-            if !valid_wg_key(&w.private_key) {
-                return Err(format!("wireguard.{}: bad private key (want 44-char base64, 32 bytes)", name));
+            // v0.9.0: private_key embedded or private_key_file —
+            // exactly one. check() validates the PATH only for the
+            // file form (existence/content fail-closed at apply).
+            match (&w.private_key, &w.private_key_file) {
+                (Some(k), None) => {
+                    if !valid_wg_key(k) {
+                        return Err(format!("wireguard.{}: bad private key (want 44-char base64, 32 bytes)", name));
+                    }
+                }
+                (None, Some(f)) => {
+                    if let Err(e) = valid_secret_path(f) {
+                        return Err(format!("wireguard.{}: {}", name, e));
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "wireguard.{}: exactly one of private_key / private_key_file required",
+                        name
+                    ));
+                }
             }
             // A peer whose public key equals the interface's OWN public key
             // is silently dropped by the kernel (VM-verified on 8.0: wg(8)
             // and even ifconfig exit 0 with no error) — reject it here so
             // it surfaces as a clean load error, not a verify-time mystery.
-            if let Some(own_pub) = crate::crypto::wg_public_from_private(&w.private_key) {
-                for (i, peer) in w.peers.iter().enumerate() {
-                    if peer.public_key == own_pub {
-                        return Err(format!(
-                            "wireguard.{}.peers[{}]: peer public key equals the interface's own public key (self-peer; the kernel drops it)",
-                            name, i
-                        ));
+            // (For the file form the value is unavailable at check time;
+            // the wg adapter re-checks after resolving the key.)
+            if let Some(k) = &w.private_key {
+                if let Some(own_pub) = crate::crypto::wg_public_from_private(k) {
+                    for (i, peer) in w.peers.iter().enumerate() {
+                        if peer.public_key == own_pub {
+                            return Err(format!(
+                                "wireguard.{}.peers[{}]: peer public key equals the interface's own public key (self-peer; the kernel drops it)",
+                                name, i
+                            ));
+                        }
                     }
                 }
             }
@@ -629,9 +786,25 @@ impl Config {
                         return Err(format!("wireguard.{}.peers[{}]: bad endpoint {:?} (want \"a.b.c.d:port\" or \"hostname:port\")", name, i, ep));
                     }
                 }
-                if let Some(psk) = &peer.preshared_key {
-                    if !valid_wg_key(psk) {
-                        return Err(format!("wireguard.{}.peers[{}]: bad preshared_key", name, i));
+                // v0.9.0: PSK embedded or referenced — exactly one
+                // (or neither: no PSK at all).
+                match (&peer.preshared_key, &peer.preshared_key_file) {
+                    (Some(psk), None) => {
+                        if !valid_wg_key(psk) {
+                            return Err(format!("wireguard.{}.peers[{}]: bad preshared_key", name, i));
+                        }
+                    }
+                    (None, Some(f)) => {
+                        if let Err(e) = valid_secret_path(f) {
+                            return Err(format!("wireguard.{}.peers[{}]: {}", name, i, e));
+                        }
+                    }
+                    (None, None) => {}
+                    _ => {
+                        return Err(format!(
+                            "wireguard.{}.peers[{}]: exactly one of preshared_key / preshared_key_file (both set)",
+                            name, i
+                        ));
                     }
                 }
                 if let Some(pka) = peer.persistent_keepalive {
@@ -1156,7 +1329,7 @@ mod tests {
     fn parse_wireguard() {
         let c = Config::parse(&wg_toml()).unwrap();
         let w = &c.wireguard["wg0"];
-        assert_eq!(w.private_key, PRIV_A);
+        assert_eq!(w.private_key.as_deref(), Some(PRIV_A));
         assert_eq!(w.listen_port, Some(51820));
         assert_eq!(w.peers.len(), 1);
         assert_eq!(w.peers[0].allowed_ips, vec!["10.99.1.0/24", "10.99.2.7/32"]);
@@ -1203,8 +1376,10 @@ mod tests {
         // wg(8) exits 0 with no peer installed) — model::check must
         // reject it with a clean error instead.
         let mut c = Config::parse(&wg_toml()).unwrap();
-        let own =
-            crate::crypto::wg_public_from_private(c.wireguard["wg0"].private_key.as_str()).unwrap();
+        let own = crate::crypto::wg_public_from_private(
+            c.wireguard["wg0"].private_key.as_deref().unwrap_or(""),
+        )
+        .unwrap();
         c.wireguard.get_mut("wg0").unwrap().peers[0].public_key = own;
         let err = c.check().unwrap_err();
         assert!(err.contains("self-peer"), "want self-peer error, got: {}", err);
@@ -1287,5 +1462,59 @@ range = [\"10.10.0.100\", \"10.10.0.200\"]
         assert!(!valid_wg_iface_name("wlan0"));
         assert!(!valid_wg_iface_name("wg1x"));
         assert!(!valid_wg_iface_name("WG0"));
+    }
+
+    #[test]
+    fn secret_store_validation_and_resolution() {
+        // name rules
+        assert!(valid_secret_name("wg0.key").is_ok());
+        assert!(valid_secret_name("a-b_C.9").is_ok());
+        assert!(valid_secret_name(".hidden").is_err());
+        assert!(valid_secret_name("-x").is_err());
+        assert!(valid_secret_name("has/slash").is_err());
+        assert!(valid_secret_name("has..dot").is_err());
+        // path rules: strictly under SECRETS_DIR
+        assert!(valid_secret_path("/var/omnid/secrets/wg0.key").is_ok());
+        assert!(valid_secret_path("/etc/wg0.key").is_err());
+        assert!(valid_secret_path("/var/omnid/secrets/../../etc/master.passwd").is_err());
+        assert!(valid_secret_path("/var/omnid/tmp/wg-key-1").is_err());
+        // resolution: exactly-one-of is enforced structurally
+        let base = "[interfaces.wg0]\ncreate = true\nup = true\n[wireguard.wg0]\nprivate_key = \"dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=\"\n";
+        assert!(Config::parse(base).unwrap().check().is_ok());
+        let neither = "[interfaces.wg0]\ncreate = true\nup = true\n[wireguard.wg0]\nlisten_port = 1\n";
+        let err = Config::parse(neither).unwrap().check().unwrap_err();
+        assert!(err.contains("exactly one of private_key"));
+        let both = format!("{}private_key_file = \"/var/omnid/secrets/k\"\n", base);
+        let err = Config::parse(&both).unwrap().check().unwrap_err();
+        assert!(err.contains("exactly one of private_key"));
+        // a bad secret path in the file form fails check
+        let bad = "[interfaces.wg0]\ncreate = true\nup = true\n[wireguard.wg0]\nprivate_key_file = \"/etc/k\"\n";
+        assert!(Config::parse(bad).unwrap().check().is_err());
+        // the file form with a valid path passes check even though the
+        // file does not exist (existence/content fail-closed at apply)
+        let ok_file = "[interfaces.wg0]\ncreate = true\nup = true\n[wireguard.wg0]\nprivate_key_file = \"/var/omnid/secrets/gone.key\"\n";
+        let c = Config::parse(ok_file).unwrap();
+        c.check().unwrap();
+        assert!(resolve_private_key(&c.wireguard["wg0"]).is_err());
+        // psk exactly-one-of
+        let psk_both = "[interfaces.wg0]\ncreate = true\nup = true\n[wireguard.wg0]\nprivate_key = \"dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=\"\n\
+                        [[wireguard.wg0.peers]]\npublic_key = \"lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA=\"\n\
+                        allowed_ips = [\"10.0.0.0/8\"]\npreshared_key = \"dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=\"\n\
+                        preshared_key_file = \"/var/omnid/secrets/p\"\n";
+        let err = Config::parse(psk_both).unwrap().check().unwrap_err();
+        assert!(err.contains("preshared_key"));
+        // wpakey exactly-one-of
+        let wl_both = "[interfaces.athn0]\n[interfaces.athn0.wireless]\nnwid = \"x\"\nchan = 1\n\
+                       wpakey = \"longenough\"\nwpakey_file = \"/var/omnid/secrets/w\"\n";
+        let err = Config::parse(wl_both).unwrap().check().unwrap_err();
+        assert!(err.contains("wpakey"));
+        let wl_file = "[interfaces.athn0]\n[interfaces.athn0.wireless]\nnwid = \"x\"\nchan = 1\n\
+                        wpakey_file = \"/var/omnid/secrets/w\"\n";
+        assert!(Config::parse(wl_file).unwrap().check().is_ok());
+        // resolvers: file form reads at apply time, missing file fails
+        // (not at check time)
+        let c = Config::parse(wl_file).unwrap();
+        c.check().unwrap();
+        assert!(resolve_wireless(&c.interfaces["athn0"].wireless.clone().unwrap()).is_err());
     }
 }

@@ -612,6 +612,51 @@ fn dispatch(req: Value, store: &Store) -> Value {
         "history" => txn::history(store),
         "audit" => txn::audit(store, req.get("fix").and_then(|v| v.as_bool()).unwrap_or(false)),
         "load" => txn::load(store, req.get("content").and_then(|v| v.as_str()).unwrap_or("")),
+        // v0.9.0: managed secret store. Values arrive over the
+        // root-only socket (two-gate auth, same trust as `load`) and
+        // are written 0600 by the child; content is never echoed
+        // back by any op.
+        "secret_set" => {
+            let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let content = req.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            match store.secret_path(name) {
+                Ok(path) => {
+                    if content.trim().is_empty() {
+                        json!({"ok": false, "stage": "secret", "detail": "refusing to store an empty secret"})
+                    } else if content.len() > 4096 {
+                        json!({"ok": false, "stage": "secret", "detail": "secret too large (max 4096 bytes)"})
+                    } else {
+                        match sys::atomic_write(&path, content, 0o600) {
+                            Ok(()) => json!({"ok": true, "name": name, "bytes": content.trim().len()}),
+                            Err(e) => json!({"ok": false, "stage": "secret", "detail": e}),
+                        }
+                    }
+                }
+                Err(e) => json!({"ok": false, "stage": "secret", "detail": e}),
+            }
+        }
+        "secret_ls" => {
+            let mut names = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&store.secrets) {
+                for e in rd.flatten() {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    let bytes = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    names.push(json!({"name": n, "bytes": bytes}));
+                }
+            }
+            names.sort_by_key(|v| v["name"].as_str().unwrap_or("").to_string());
+            json!({"ok": true, "secrets": names})
+        }
+        "secret_rm" => {
+            let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            match store.secret_path(name) {
+                Ok(path) => match std::fs::remove_file(&path) {
+                    Ok(()) => json!({"ok": true, "removed": name}),
+                    Err(e) => json!({"ok": false, "stage": "secret", "detail": format!("remove {}: {}", name, e)}),
+                },
+                Err(e) => json!({"ok": false, "stage": "secret", "detail": e}),
+            }
+        }
         _ => json!({"ok": false, "stage": "dispatch", "detail": format!("unknown op {:?}", op)}),
     }
 }

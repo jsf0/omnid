@@ -23,6 +23,9 @@ usage:
   omnid rollback [N]                    revert N commits back (or pending)
   omnid history                         list config revisions
   omnid audit [--fix]                   detect (and optionally revert) drift
+  omnid secret set <name>               store a secret from stdin (0600)
+  omnid secret ls                       list stored secrets (names only)
+  omnid secret rm <name>               remove a stored secret
 ";
 
 fn main() {
@@ -89,6 +92,49 @@ fn main() {
         "audit" => {
             if args.iter().any(|a| a == "--fix") {
                 req["fix"] = json!(true);
+            }
+        }
+        "secret" => {
+            // v0.9.0: manage the secret store (/var/omnid/secrets,
+            // 0600). `set` reads stdin so values never land in shell
+            // history or ps(1) argv.
+            let sub = args.get(1).cloned().unwrap_or_default();
+            match sub.as_str() {
+                "set" => {
+                    let name = match args.get(2) {
+                        Some(n) => n.clone(),
+                        None => {
+                            eprintln!("omnid: secret set <name> required");
+                            exit(2);
+                        }
+                    };
+                    let mut content = String::new();
+                    // UFCS: Read::take (the trait is not in scope here,
+                    // and method syntax would resolve to Iterator::take).
+                    let mut stdin_cap = std::io::Read::take(std::io::stdin(), 4096);
+                    if let Err(e) = std::io::Read::read_to_string(&mut stdin_cap, &mut content) {
+                        eprintln!("omnid: read stdin: {}", e);
+                        exit(2);
+                    }
+                    req = json!({"op": "secret_set", "name": name, "content": content});
+                }
+                "ls" | "list" => {
+                    req = json!({"op": "secret_ls"});
+                }
+                "rm" | "del" => {
+                    let name = match args.get(2) {
+                        Some(n) => n.clone(),
+                        None => {
+                            eprintln!("omnid: secret rm <name> required");
+                            exit(2);
+                        }
+                    };
+                    req = json!({"op": "secret_rm", "name": name});
+                }
+                s => {
+                    eprintln!("omnid: unknown secret subcommand {:?}", s);
+                    exit(2);
+                }
             }
         }
         "status" | "confirm" | "check" | "diff" | "history" => {}

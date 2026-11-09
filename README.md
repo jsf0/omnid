@@ -8,7 +8,8 @@ if anything fails. See `DESIGN.md` for the architecture.
 Adapters: **pf** (firewall), **interfaces** (addresses/MTU/link
 state/creation, WAN DHCP via dhcpleased, wireless hostap), **static
 routes** (gateway routes, /32 host routes, interface routes),
-**WireGuard** (keys, listen port, peer set, aips, endpoints — IPv4
+**WireGuard** (keys — embedded or secret-file references — listen
+port, peer set, aips, endpoints — IPv4
 literals or resolvable hostnames, PSKs,
 keepalives), **DHCP server** (dhcpd subnets/ranges/options, shared
 networks, host
@@ -16,7 +17,11 @@ reservations, with service control), **DNS forwarder** (unbound:
 listen ACLs, upstream forwarders — plain UDP or DNS-over-TLS with
 per-forwarder certificate names, DNSSEC validation, static LAN
 records, with service
-control), **kernel sysctls** (arbitrary entries — any knob sysctl(8)
+control), **a managed secret store** (`omnid secret set/ls/rm`;
+0600 files under /var/omnid/secrets referenced as
+`private_key_file` / `preshared_key_file` / `wpakey_file`, so key
+material never enters the config blob or the transaction history),
+**kernel sysctls** (arbitrary entries — any knob sysctl(8)
 can resolve, applied live by the unpledged setter and at boot via the
 managed artifact), and the **box resolver** (resolv.conf +
 dhcpleased.conf, so the router itself resolves through its own
@@ -193,7 +198,7 @@ or the daemon dies.
 - `cargo test` — unit tests (crypto RFC 7748 vectors, model, store,
   adapters, privsep validators)
 - `tests/integration.sh` — root integration suite on a live pf system
-  (207 assertions); independently verifies via `pfctl`, `ifconfig`,
+  (223 assertions); independently verifies via `pfctl`, `ifconfig`,
   `route`, `sysctl` and `pgrep` that every claim holds — including
   end-to-end WireGuard key agreement against the wg(4) driver,
   interface-route renumber convergence, dhcpd works-or-reverts, unbound

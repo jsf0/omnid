@@ -61,6 +61,9 @@ pub struct Store {
     pub tmp: PathBuf,
     pub sock: PathBuf,
     pub lock: PathBuf,
+    /// v0.9.0: the managed secret store — 0600 files referenced by
+    /// config (private_key_file / preshared_key_file / wpakey_file).
+    pub secrets: PathBuf,
 }
 
 impl Store {
@@ -83,6 +86,7 @@ impl Store {
             tmp: var.join("tmp"),
             sock: var.join("sock"),
             lock: var.join("lock"),
+            secrets: var.join("secrets"),
         }
     }
 
@@ -93,6 +97,15 @@ impl Store {
         let _ = fs::create_dir_all(&self.tmp);
         let _ = fs::create_dir_all(&self.wal);
         let _ = fs::create_dir_all(self.hist_dir.parent().unwrap().join("quarantine"));
+        // v0.9.0: secret store. umask 0o077 (set by the supervisor
+        // before any fork) makes this 0700.
+        let _ = fs::create_dir_all(&self.secrets);
+    }
+
+    /// Path of one secret file by name (validated).
+    pub fn secret_path(&self, name: &str) -> Result<PathBuf, String> {
+        crate::model::valid_secret_name(name)?;
+        Ok(self.secrets.join(name))
     }
 
     pub fn quarantine_dir(&self) -> PathBuf {

@@ -1060,6 +1060,117 @@ pgrep -x dhcpd >/dev/null && bad "dhcpd still running after unmanage" || ok "dhc
 ifconfig vether0 destroy 2>/dev/null
 
 echo
+echo "== T28: secret store indirection (v0.9.0) =="
+# Secrets live in 0600 files under /var/omnid/secrets; config carries
+# only references. Key material must never appear in committed.conf,
+# the candidate, the history, or any CLI output.
+SECKEY=$(openssl rand -base64 32)
+SECPSK=$(openssl rand -base64 32)
+SECPASS="SuiteRotationPass"
+printf '%s' "$SECKEY" | $OMNID secret set wg9.key
+printf '%s' "$SECPSK" | $OMNID secret set wg9-peer.psk
+printf '%s' "$SECPASS" | $OMNID secret set wlan.pass
+[ -f /var/omnid/secrets/wg9.key ] && ok "secret set wrote the file" || bad "secret set failed"
+[ "$(stat -f '%Lp' /var/omnid/secrets/wg9.key)" = "600" ] && ok "secret file is 0600" || bad "secret file mode wrong: $(stat -f '%Lp' /var/omnid/secrets/wg9.key)"
+$OMNID secret ls | grep -q "wg9.key" && ok "secret ls lists names" || bad "secret ls missing entry"
+cat > $TDIR/csec1.toml <<EOF
+[firewall]
+rules = ["pass out keep state"]
+
+[interfaces.wg9]
+ips = ["10.97.9.1/24"]
+up = true
+create = true
+
+[interfaces.vether9]
+create = true
+up = true
+
+[interfaces.vether9.wireless]
+nwid = "SecretAP"
+wpakey_file = "/var/omnid/secrets/wlan.pass"
+chan = 6
+
+[wireguard.wg9]
+private_key_file = "/var/omnid/secrets/wg9.key"
+
+[[wireguard.wg9.peers]]
+public_key = "lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA="
+allowed_ips = ["10.97.1.0/24"]
+preshared_key_file = "/var/omnid/secrets/wg9-peer.psk"
+EOF
+if $OMNID load $TDIR/csec1.toml >/dev/null && $OMNID commit --comment "T28 secrets" >/dev/null; then
+    ok "commit with secret-file references ok"
+else
+    bad "commit with secret-file references failed"
+fi
+# THE assertion: key material appears ONLY in the secret files and
+# the wireless artifact (which needs the literal) — never in the
+# config blob, its mirror, or the transaction history.
+if grep -rq -- "$SECKEY" /var/omnid/committed.conf /etc/omnid/ /var/omnid/history/ 2>/dev/null \
+    || grep -rq -- "$SECPSK" /var/omnid/committed.conf /etc/omnid/ /var/omnid/history/ 2>/dev/null; then
+    bad "key material leaked into the config blob or history"
+else
+    ok "no key material in committed config, mirror or history"
+fi
+if grep -q -- "$SECPASS" /var/omnid/committed.conf; then
+    bad "wpakey leaked into the config blob"
+else
+    ok "wpakey absent from the config blob"
+fi
+# live state derived from the secret file
+ifconfig wg9 | grep -q "wgpubkey $(printf '%s' "$SECKEY" | wg pubkey)" \
+    && ok "kernel pubkey derived from the secret-file key" \
+    || bad "pubkey does not match the secret-file key"
+ifconfig wg9 | grep -q "wgpsk" && ok "psk installed from secret file" || bad "psk missing"
+grep -q -- "$SECPASS" /var/omnid/artifacts/hostname.vether9 \
+    && ok "wireless artifact carries the literal passphrase (by design)" \
+    || bad "wireless artifact missing the passphrase"
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "wg drift      : false" && echo "$AUD" | grep -q "iface drift   : false" \
+    && ok "audit clean with secret-file config" || bad "drift with secret-file config ($AUD)"
+# rotation: replace the secret, audit sees the pubkey drift, --fix
+# converges the kernel to the NEW key — the whole point of the store.
+SECNEW=$(openssl rand -base64 32)
+printf '%s' "$SECNEW" | $OMNID secret set wg9.key
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "wg drift      : true" && ok "secret rotation detected as drift" || bad "rotation not detected ($AUD)"
+$OMNID audit --fix >/dev/null 2>&1
+ifconfig wg9 | grep -q "wgpubkey $(printf '%s' "$SECNEW" | wg pubkey)" \
+    && ok "audit --fix converged to the rotated key" \
+    || bad "rotation fix failed: $(ifconfig wg9 | grep wgpubkey)"
+# a missing secret file fails the commit cleanly (check is path-only;
+# apply fails closed and reverts)
+printf '%s' "somekey" | $OMNID secret set gone.key >/dev/null
+$OMNID secret rm gone.key >/dev/null
+cat > $TDIR/csec2.toml <<EOF
+[firewall]
+rules = ["pass out keep state"]
+
+[interfaces.wg8]
+create = true
+up = true
+
+[wireguard.wg8]
+private_key_file = "/var/omnid/secrets/gone.key"
+EOF
+$OMNID load $TDIR/csec2.toml >/dev/null 2>&1 && ok "load accepts missing-secret reference (path valid)" || bad "load rejected a valid missing-secret path"
+if $OMNID commit --comment "T28 missing secret" >/dev/null 2>&1; then
+    bad "commit with missing secret file should fail"
+else
+    ok "commit with missing secret file fails cleanly (reverts)"
+fi
+# teardown: back to baseline, secrets removed
+cat > $TDIR/csec3.toml <<'EOF'
+[firewall]
+rules = ["pass out keep state"]
+EOF
+$OMNID load $TDIR/csec3.toml >/dev/null && $OMNID commit --comment "T28 teardown" >/dev/null \
+    && ok "teardown commit ok" || bad "teardown commit failed"
+$OMNID secret rm wg9.key >/dev/null && $OMNID secret rm wg9-peer.psk >/dev/null && $OMNID secret rm wlan.pass >/dev/null
+[ -f /var/omnid/secrets/wg9.key ] && bad "secret rm failed" || ok "secrets removed"
+
+echo
 echo "== summary =="
 echo "PASS: $PASS  FAIL: $FAIL"
 echo

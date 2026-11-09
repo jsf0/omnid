@@ -170,7 +170,10 @@ fn peer_plan(peer: &WgPeer) -> Result<PeerPlan, String> {
         .collect();
     aips.sort();
     Ok(PeerPlan {
-        psk: peer.preshared_key.clone(),
+        // v0.9.0: resolve from the secret store when referenced —
+        // presence-only comparison, but the file must be readable
+        // (fail-closed).
+        psk: crate::model::resolve_psk(peer)?,
         endpoint: match &peer.endpoint {
             Some(ep) => Some(parse_endpoint(ep).ok_or_else(|| format!("bad endpoint {:?}", ep))?),
             None => None,
@@ -211,7 +214,10 @@ fn endpoints_match(
 }
 
 fn expected_pubkey(w: &WgCfg) -> Result<String, String> {
-    crate::crypto::wg_public_from_private(&w.private_key)
+    // v0.9.0: the key may live in the secret store — resolve it here
+    // (apply/verify context; missing/unreadable file fails closed).
+    let key = crate::model::resolve_private_key(w)?;
+    crate::crypto::wg_public_from_private(&key)
         .ok_or_else(|| "private key is not valid base64(32)".to_string())
 }
 
@@ -254,15 +260,37 @@ fn apply_one(name: &str, w: &WgCfg, old_w: Option<&WgCfg>, strict: bool, tmp: &P
     // Private key: compare the DERIVED public key against the kernel's.
     // If it differs, hand wg(8) a 0600 FILE — never argv (audit H1:
     // ifconfig's wgkey put the private key in ps(1)-visible argv).
+    // v0.9.0: with private_key_file, wg(8) reads the persistent secret
+    // file directly (no transient copy); with an embedded key the
+    // transient tmp handoff remains.
     let want_pub = expected_pubkey(w)?;
     if live.pubkey.as_deref() != Some(want_pub.as_str()) {
-        let path = write_secret(tmp, "key", &w.private_key)?;
-        let r = ops::get().wg_key(name, &path.to_string_lossy());
-        let _ = std::fs::remove_file(&path); // even on error: never linger
-        let (code, _o, err) = r?;
-        if code != 0 {
-            return Err(format!("wg set {} private-key: {}", name, err.trim()));
+        match (&w.private_key, &w.private_key_file) {
+            (Some(k), None) => {
+                let path = write_secret(tmp, "key", k)?;
+                let r = ops::get().wg_key(name, &path.to_string_lossy());
+                let _ = std::fs::remove_file(&path); // even on error: never linger
+                let (code, _o, err) = r?;
+                if code != 0 {
+                    return Err(format!("wg set {} private-key: {}", name, err.trim()));
+                }
+            }
+            (None, Some(f)) => {
+                // The parent valid_path-checks it; wg(8) reads it.
+                let (code, _o, err) = ops::get().wg_key(name, f)?;
+                if code != 0 {
+                    return Err(format!("wg set {} private-key {}: {}", name, f, err.trim()));
+                }
+            }
+            _ => return Err(format!("wg {}: private_key/private_key_file both or neither set", name)),
         }
+    }
+    // Self-peer guard, both key forms (the model check covers only
+    // the embedded form — check time cannot read secret files; here
+    // the resolved value is available): the kernel silently drops a
+    // self-peer (wg(8) exits 0 with no peer installed).
+    if w.peers.iter().any(|p| p.public_key == want_pub) {
+        return Err(format!("wg {}: peer public key equals the interface's own public key (self-peer)", name));
     }
 
     // Listen port.
@@ -303,13 +331,19 @@ fn apply_one(name: &str, w: &WgCfg, old_w: Option<&WgCfg>, strict: bool, tmp: &P
             None => {}
         }
         // PSK travels as a FILE PATH (ps(1) hygiene, like the key).
-        let psk_file = match &peer.preshared_key {
-            Some(psk) => Some(write_secret(tmp, "psk", psk)?),
-            None => None,
+        // v0.9.0: preshared_key_file hands wg(8) the PERSISTENT
+        // secret path directly (no transient copy); an embedded PSK
+        // keeps the tmp handoff.
+        let psk_file = match (&peer.preshared_key, &peer.preshared_key_file) {
+            (Some(psk), None) => Some(write_secret(tmp, "psk", psk)?),
+            (None, Some(_)) => None,
+            (None, None) => None,
+            _ => return Err(format!("wg {}: peer {} psk fields both set", name, &peer.public_key[..8])),
         };
         let psk_path: Option<String> = psk_file
             .as_deref()
-            .map(|p| p.to_string_lossy().to_string());
+            .map(|p| p.to_string_lossy().to_string())
+            .or_else(|| peer.preshared_key_file.clone());
         let r = ops::get().wg_peer_add(
             name,
             &peer.public_key,

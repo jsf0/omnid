@@ -350,7 +350,17 @@ routes -> pf -> dhcpd** (v0.4).
   picked up: the regeneration re-reads the secret, drift triggers,
   `audit --fix` reloads) and the process state — NOT neighbor session
   state, which depends on the peer being up (normal operation, not
-  drift). Not yet modeled: import/export filters, route-reflector
+  drift). CAVEAT from bgpd.conf(5): "After changing keys, a session
+  needs to be reset to use the new keys" — a reload reconfigures
+  bgpd, but an ESTABLISHED session keeps running on the old key until
+  it is reset. A deliberate md5 rotation should therefore be
+  followed by a session reset (bgpctl, or a bgpd restart) once the
+  reload has landed; teaching the adapter to detect md5-content
+  changes and reset affected sessions is future work. Note also the
+  `tcp md5sig password <secret>` form (any passphrase — bgpd.conf(5))
+  exists alongside the hex `key` form omnid currently emits; the
+  password form is the friendlier secret-store shape and a natural
+  addition. Not yet modeled: import/export filters, route-reflector
   policies, communities, IPv6 neighbors, RPKI/RTR configuration —
   the bgpd.conf policy language is deliberately not raw-injected.
 - **Kernel sysctls** (`[sysctl]`, v0.6; arbitrary entries since

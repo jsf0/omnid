@@ -31,7 +31,7 @@ pub mod wg;
 pub fn apply(cfg: &Config, old: &Config, txn_id: &str, store_paths: &StorePaths) -> Result<(), String> {
     sysctl::apply(cfg, old, &store_paths.sysctl_boot_artifact)?;
     iface::apply(cfg, old)?;
-    wg::apply(cfg, old)?;
+    wg::apply(cfg, old, &store_paths.tmp)?;
     route::apply(cfg, old)?;
     crate::pf::apply_cfg(cfg, txn_id, &store_paths.artifacts, &store_paths.boot_artifact)?;
     dhcpd::apply(cfg, old, txn_id, &store_paths.artifacts, &store_paths.dhcpd_boot_artifact)?;
@@ -171,4 +171,7 @@ pub struct StorePaths {
     pub dhcpleased_artifact: std::path::PathBuf,
     pub resolv_artifact: std::path::PathBuf,
     pub resolv_seed: std::path::PathBuf,
+    /// Scratch dir for transient files — wg(8) key/PSK handoff files
+    /// live here (0600, deleted the moment the parent's exec returns).
+    pub tmp: std::path::PathBuf,
 }

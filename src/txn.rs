@@ -90,6 +90,7 @@ fn store_paths(store: &Store) -> adapters::StorePaths {
         dhcpleased_artifact: dhcpleased_artifact(store),
         resolv_artifact: resolv_artifact(store),
         resolv_seed: resolv_seed(store),
+        tmp: store.tmp.clone(),
     }
 }
 
@@ -464,6 +465,9 @@ pub fn crash_recovery(store: &Store) -> Value {
         let _ = fs::remove_file(p);
     }
     sys::syslog(4, &format!("crash recovery: {} leftover WAL entries; re-deploying committed", leftovers.len()));
+    // A child that died mid-apply may have left wg(8) key/PSK handoff
+    // files in tmp — they are 0600 but must not outlive the deploy.
+    adapters::wg::sweep_secrets(&store.tmp);
     let committed = store.read_committed().unwrap_or_default();
     let v = revert_ladder(
         store,

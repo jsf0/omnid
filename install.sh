@@ -3,6 +3,21 @@
 set -e
 cd "$(dirname "$0")"
 
+# wg(8) (wireguard-tools) is omnid's ONE package dependency: it is the
+# only file-based way to apply WireGuard private keys/PSKs (wg(8)
+# reads them from 0600 files), keeping secrets out of ps(1)-visible
+# argv. There is no wg(8) in the base system.
+if ! [ -x /usr/local/bin/wg ]; then
+    echo "wireguard-tools not found - installing (required: wg(8) applies"
+    echo "WireGuard secrets via files so they never appear in ps(1) argv)"
+    pkg_add wireguard-tools || {
+        echo "ERROR: could not install wireguard-tools."
+        echo "omnid requires it. On an offline box, pkg_add the wireguard-tools"
+        echo "package (or build it from ports) and re-run this installer."
+        exit 1
+    }
+fi
+
 cargo build --release
 install -m 0755 target/release/omnidd /usr/local/sbin/omnidd
 install -m 0755 target/release/omnid  /usr/local/bin/omnid

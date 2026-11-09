@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -54,16 +54,30 @@ pub fn sha256_hex(data: &str) -> String {
 /// rename. A reader (or a daemon loading the file) can never observe a
 /// partial file.
 ///
+/// SECURITY: the temp file is created with the FINAL mode from the
+/// first syscall (OpenOptions mode is masked only by the process
+/// umask, and the supervisor sets umask 077 before any fork), so a
+/// secret-bearing artifact (wg key files, committed config with wg
+/// private keys / wpakeys) is never observable world-readable in the
+/// create→chmod window — the audit's H3 race.
+///
 /// NOTE: parent directories are NOT created here — all runtime parents
 /// are pre-created by Store::ensure() (before pledge/unveil are applied).
 /// Under a tight unveil set, mkdir of pre-existing system dirs is a
 /// spurious EPERM, and we never need it at runtime anyway.
 pub fn atomic_write(path: &Path, content: &str, mode: u32) -> Result<(), String> {
     let tmp = path.with_extension("tmp.new");
-    let mut f = fs::File::create(&tmp).map_err(|e| format!("create {}: {}", tmp.display(), e))?;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .open(&tmp)
+        .map_err(|e| format!("create {}: {}", tmp.display(), e))?;
     f.write_all(content.as_bytes())
         .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
-    f.sync_all().map_err(|e| format!("fsync {}: {}", tmp.display(), e))?;
+    f.sync_all()
+        .map_err(|e| format!("fsync {}: {}", tmp.display(), e))?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
         .map_err(|e| format!("chmod {}: {}", tmp.display(), e))?;
     fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {}", path.display(), e))?;
@@ -96,6 +110,12 @@ pub fn syslog(level: i32, msg: &str) {
 
 /// Path to sysctl(8) (OpenBSD base system).
 pub const SYSCTL: &str = "/sbin/sysctl";
+
+/// Path to wg(8) (wireguard-tools package — the ONE dependency omnid
+/// takes, and the only file-based way to apply WireGuard secrets:
+/// wg(8) reads private keys and PSKs from files so they never appear
+/// in ps(1) argv, which ifconfig(8)'s wgkey/wgpsk verbs cannot avoid).
+pub const WG: &str = "/usr/local/bin/wg";
 
 /// Sysctl access via exec of sysctl(8) (v0.6.1).
 ///
@@ -267,6 +287,7 @@ pub fn harden_parent() -> Result<(), String> {
             ("/usr/sbin/unbound-checkconf", "rx"),
             ("/usr/bin/pgrep", "rx"),
             ("/usr/bin/pkill", "rx"),
+            ("/usr/local/bin/wg", "rx"), // wg(8): WireGuard secrets via files, never argv
             ("/var/omnid", "r"), // helpers read artifacts; parent never writes them
             ("/var/db", "rwc"),  // dhcpd lease database
             ("/var/empty", "r"), // dhcpd chroot target

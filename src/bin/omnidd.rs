@@ -7,11 +7,10 @@
 //!   supervisor (root, unpledged)         — forks/respawns, waitpid
 //!   ├─ server-parent (root, pledged      — typed imsg dispatch,
 //!   │    "stdio rpath wpath cpath        execs pfctl/ifconfig/route/
-//!   │    exec proc inet route unix       dhcpd/unbound/pgrep/pkill,
-//!   │    ps sendfd id getpw dns",        unveil: /dev/pf, /var/db,
-//!   │    unveil: those + /var/empty      /var/empty, /var/unbound,
-//!   │    + /var/unbound + resolv.conf    /etc/resolv.conf only
-//!   │                                     writable)
+//!   │    exec proc inet route unix        dhcpd/unbound/pgrep/pkill/
+//!   │    ps sendfd id getpw dns",        wg(8) — WireGuard secrets
+//!   │    unveil: those + /var/empty      travel as 0600 FILES it
+//!   │    + /var/unbound + resolv.conf    reads, never as argv)
 //!   │   └─ child (_omnid user, pledged   — UDS listener + client
 //!   │        "stdio rpath wpath cpath      protocol, TOML + tool-output
 //!   │        unix flock fattr" — NO exec,  parsing, store, watcher,
@@ -80,6 +79,17 @@ extern "C" fn on_sigterm(_sig: libc::c_int) {
 }
 
 fn main() {
+    // Security-audit fix (H2/H3): tighten the umask BEFORE any fork or
+    // bind so every child inherits it. This closes the world-readable
+    // windows on (a) UnixListener::bind, which takes no mode argument
+    // (the socket would sit at 0666&~umask until the explicit chmod),
+    // and (b) any file created before its explicit chmod. Combined
+    // with atomic_write's create-with-mode, no daemon file is ever
+    // observable with group/other permission bits.
+    unsafe {
+        libc::umask(0o077);
+    }
+
     let store = Store::new();
     store.ensure();
 

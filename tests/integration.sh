@@ -291,6 +291,20 @@ ifconfig wg0 | grep -q "10.99.9.1" && ok "wg0 address via [interfaces] adapter" 
 AUD=$($OMNID audit)
 echo "$AUD" | grep -q "wg drift      : false" && ok "audit clean for wg0" || bad "wg drift dirty ($AUD)"
 
+# v0.7: wg(8) applied this config (secrets via 0600 files, never argv).
+# Cross-verify with wg(8) itself — an independent parser + key derivation:
+# the pubkey the kernel reports must equal `wg pubkey` of the config key.
+PUB_FROM_PRIV=$(echo "$PRIV" | wg pubkey)
+WGSHOW=$(wg show wg0 2>/dev/null)
+echo "$WGSHOW" | grep -q "public key: $PUB_FROM_PRIV" && ok "wg show pubkey == wg pubkey of config private key" || bad "wg show pubkey mismatch"
+echo "$WGSHOW" | grep -q "peer: $PEER1" && ok "wg show sees the peer" || bad "wg show missing peer"
+echo "$WGSHOW" | grep -q "persistent keepalive: every 25 seconds" && ok "wg show sees keepalive" || bad "wg show missing pka"
+echo "$WGSHOW" | grep -q "private key: (hidden)" && ok "wg show never discloses the private key" || bad "wg show leaked the private key"
+# The key/PSK handoff files (written 0600, consumed by root wg(8))
+# must never linger after the commit.
+N=$(ls /var/omnid/tmp/wg-key-* /var/omnid/tmp/wg-psk-* 2>/dev/null | wc -l | tr -d ' ')
+[ "$N" -eq 0 ] && ok "no wg key/PSK handoff files linger in tmp" || bad "$N wg secret file(s) left in tmp"
+
 echo
 echo "== T16b: hand-removed peer detected and fixed =="
 ifconfig wg0 -wgpeer $PEER1

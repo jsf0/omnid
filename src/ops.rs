@@ -11,6 +11,7 @@
 
 use crate::privsep::{PrivReq, PrivRsp, DHCPD, IFCONFIG, PFCTL, PGREP, PKILL, ROUTE, UNBOUND, UNBOUNDCHECKCONF};
 use crate::sys;
+use crate::sys::WG;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
@@ -35,21 +36,28 @@ pub trait PrivOps: Send + Sync {
     fn route_get(&self, prefix: &str) -> Result<(i32, String, String), String>;
     fn route_add(&self, prefix: &str, gw: &str, iface: bool) -> Result<(i32, String, String), String>;
     fn route_delete(&self, prefix: &str) -> Result<(i32, String, String), String>;
-    // ---- v0.4: WireGuard ----
-    fn wg_key(&self, iface: &str, key: &str) -> Result<(i32, String, String), String>;
+    // ---- v0.4: WireGuard (v0.7: wg(8), secrets via 0600 files) ----
+    /// Set the private key. `path` points at a 0600 file the child
+    /// wrote under /var/omnid/tmp; wg(8) reads it as root so the key
+    /// never appears in argv (ps(1) exposes argv to all local users).
+    fn wg_key(&self, iface: &str, path: &str) -> Result<(i32, String, String), String>;
     fn wg_port(&self, iface: &str, port: u16) -> Result<(i32, String, String), String>;
     #[allow(clippy::too_many_arguments)]
+    /// Add or fully replace one peer. `psk_path` (not a PSK value!) is
+    /// the 0600 file wg(8) reads the preshared key from, if any.
     fn wg_peer_add(
         &self,
         iface: &str,
         peer: &str,
-        psk: Option<&str>,
+        psk_path: Option<&str>,
         endpoint: Option<(String, u16)>,
         aips: &[String],
         pka: Option<u32>,
-        descr: Option<&str>,
     ) -> Result<(i32, String, String), String>;
     fn wg_peer_del(&self, iface: &str, peer: &str) -> Result<(i32, String, String), String>;
+    /// Set a peer description (OpenBSD ifconfig wgdescr extension —
+    /// wg(8) has no equivalent; not secret-bearing).
+    fn wg_peer_descr(&self, iface: &str, peer: &str, descr: &str) -> Result<(i32, String, String), String>;
     // ---- v0.4: DHCP server ----
     fn dhcpd_test(&self, path: &str) -> Result<(i32, String, String), String>;
     /// Ok(true) = a dhcpd process exists.
@@ -162,49 +170,30 @@ impl PrivOps for DirectOps {
         let argv = crate::privsep::route_argv("delete", prefix, None, false);
         sys::run(ROUTE, &argv.iter().map(|s| s.as_str()).collect::<Vec<_>>())
     }
-    fn wg_key(&self, iface: &str, key: &str) -> Result<(i32, String, String), String> {
-        sys::run(IFCONFIG, &[iface, "wgkey", key])
+    fn wg_key(&self, iface: &str, path: &str) -> Result<(i32, String, String), String> {
+        sys::run(WG, &["set", iface, "private-key", path])
     }
     fn wg_port(&self, iface: &str, port: u16) -> Result<(i32, String, String), String> {
-        sys::run(IFCONFIG, &[iface, "wgport", &port.to_string()])
+        sys::run(WG, &["set", iface, "listen-port", &port.to_string()])
     }
     fn wg_peer_add(
         &self,
         iface: &str,
         peer: &str,
-        psk: Option<&str>,
+        psk_path: Option<&str>,
         endpoint: Option<(String, u16)>,
         aips: &[String],
         pka: Option<u32>,
-        descr: Option<&str>,
     ) -> Result<(i32, String, String), String> {
-        let mut argv: Vec<String> = vec![iface.to_string(), "wgpeer".into(), peer.to_string()];
-        if let Some(p) = psk {
-            argv.push("wgpsk".into());
-            argv.push(p.to_string());
-        }
-        if let Some((addr, port)) = &endpoint {
-            argv.push("wgendpoint".into());
-            argv.push(addr.clone());
-            argv.push(port.to_string());
-        }
-        for a in aips {
-            argv.push("wgaip".into());
-            argv.push(a.clone());
-        }
-        if let Some(k) = pka {
-            argv.push("wgpka".into());
-            argv.push(k.to_string());
-        }
-        if let Some(d) = descr {
-            argv.push("wgdescr".into());
-            argv.push(d.to_string());
-        }
+        let argv = crate::privsep::wg_set_peer_argv(iface, peer, psk_path, endpoint, aips, pka);
         let argv: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
-        sys::run(IFCONFIG, &argv)
+        sys::run(WG, &argv)
     }
     fn wg_peer_del(&self, iface: &str, peer: &str) -> Result<(i32, String, String), String> {
-        sys::run(IFCONFIG, &[iface, "-wgpeer", peer])
+        sys::run(WG, &["set", iface, "peer", peer, "remove"])
+    }
+    fn wg_peer_descr(&self, iface: &str, peer: &str, descr: &str) -> Result<(i32, String, String), String> {
+        sys::run(IFCONFIG, &[iface, "wgpeer", peer, "wgdescr", descr])
     }
     fn dhcpd_test(&self, path: &str) -> Result<(i32, String, String), String> {
         sys::run(DHCPD, &["-n", "-c", path])
@@ -420,14 +409,14 @@ impl PrivOps for RpcOps {
     fn route_delete(&self, prefix: &str) -> Result<(i32, String, String), String> {
         self.exec_rsp(PrivReq::RouteDelete { prefix: prefix.to_string() })
     }
-    fn wg_key(&self, iface: &str, key: &str) -> Result<(i32, String, String), String> {
-        self.exec_rsp(PrivReq::IfWgKey {
+    fn wg_key(&self, iface: &str, path: &str) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::WgSetKey {
             iface: iface.to_string(),
-            key: key.to_string(),
+            path: path.to_string(),
         })
     }
     fn wg_port(&self, iface: &str, port: u16) -> Result<(i32, String, String), String> {
-        self.exec_rsp(PrivReq::IfWgPort {
+        self.exec_rsp(PrivReq::WgSetPort {
             iface: iface.to_string(),
             port,
         })
@@ -436,26 +425,31 @@ impl PrivOps for RpcOps {
         &self,
         iface: &str,
         peer: &str,
-        psk: Option<&str>,
+        psk_path: Option<&str>,
         endpoint: Option<(String, u16)>,
         aips: &[String],
         pka: Option<u32>,
-        descr: Option<&str>,
     ) -> Result<(i32, String, String), String> {
-        self.exec_rsp(PrivReq::IfWgPeer {
+        self.exec_rsp(PrivReq::WgSetPeer {
             iface: iface.to_string(),
             peer: peer.to_string(),
-            psk: psk.map(|s| s.to_string()),
+            psk_path: psk_path.map(|s| s.to_string()),
             endpoint,
             aips: aips.to_vec(),
             pka,
-            descr: descr.map(|s| s.to_string()),
         })
     }
     fn wg_peer_del(&self, iface: &str, peer: &str) -> Result<(i32, String, String), String> {
-        self.exec_rsp(PrivReq::IfWgPeerDel {
+        self.exec_rsp(PrivReq::WgPeerRemove {
             iface: iface.to_string(),
             peer: peer.to_string(),
+        })
+    }
+    fn wg_peer_descr(&self, iface: &str, peer: &str, descr: &str) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::WgSetDescr {
+            iface: iface.to_string(),
+            peer: peer.to_string(),
+            descr: descr.to_string(),
         })
     }
     fn dhcpd_test(&self, path: &str) -> Result<(i32, String, String), String> {

@@ -470,6 +470,20 @@ impl Config {
             if !valid_wg_key(&w.private_key) {
                 return Err(format!("wireguard.{}: bad private key (want 44-char base64, 32 bytes)", name));
             }
+            // A peer whose public key equals the interface's OWN public key
+            // is silently dropped by the kernel (VM-verified on 8.0: wg(8)
+            // and even ifconfig exit 0 with no error) — reject it here so
+            // it surfaces as a clean load error, not a verify-time mystery.
+            if let Some(own_pub) = crate::crypto::wg_public_from_private(&w.private_key) {
+                for (i, peer) in w.peers.iter().enumerate() {
+                    if peer.public_key == own_pub {
+                        return Err(format!(
+                            "wireguard.{}.peers[{}]: peer public key equals the interface's own public key (self-peer; the kernel drops it)",
+                            name, i
+                        ));
+                    }
+                }
+            }
             if let Some(p) = w.listen_port {
                 if p == 0 {
                     return Err(format!("wireguard.{}: listen_port must be 1-65535", name));
@@ -984,6 +998,20 @@ mod tests {
         // keepalive out of range
         let t = wg_toml().replace("persistent_keepalive = 25", "persistent_keepalive = 9999");
         assert!(Config::parse(&t).unwrap().check().is_err());
+    }
+
+    #[test]
+    fn wireguard_rejects_self_peer() {
+        // A peer whose public key equals the interface's own derived
+        // public key is silently dropped by the kernel (VM-verified:
+        // wg(8) exits 0 with no peer installed) — model::check must
+        // reject it with a clean error instead.
+        let mut c = Config::parse(&wg_toml()).unwrap();
+        let own =
+            crate::crypto::wg_public_from_private(c.wireguard["wg0"].private_key.as_str()).unwrap();
+        c.wireguard.get_mut("wg0").unwrap().peers[0].public_key = own;
+        let err = c.check().unwrap_err();
+        assert!(err.contains("self-peer"), "want self-peer error, got: {}", err);
     }
 
     #[test]

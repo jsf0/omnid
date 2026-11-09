@@ -27,7 +27,10 @@ in a single verified transaction.
 ## Quick start (on the OpenBSD target, as root)
 
 ```sh
-pkg_add rust
+pkg_add rust            # and wireguard-tools if not present;
+                         # install.sh checks and installs it (wg(8)
+                         # applies WireGuard secrets via files, never
+                         # ps(1)-visible argv)
 ./install.sh            # builds release, installs /usr/local/sbin/omnidd
                          # + /usr/local/bin/omnid, writes /etc/rc.d/omnid,
                          # rcctl enable + start; /etc/pf.conf AND
@@ -131,7 +134,7 @@ default-deny+management as the bottom rung. The commit-confirm
 deadline lives on-disk, so the revert fires even if your SSH session
 or the daemon dies.
 
-## Notes on the v0.4 adapters
+## Notes on the v0.4+ adapters
 
 - **WireGuard keys are verified against the kernel**: the private key
   is write-only, but ifconfig reports the derived public key
@@ -139,6 +142,16 @@ or the daemon dies.
   dependency-free) and a commit only succeeds if it matches what
   wg(4) reports. A PSK is verified by presence only (the kernel never
   discloses it); its value shows up as failed handshakes at runtime.
+- **WireGuard secrets never appear in `ps` output (v0.7)**: omnid
+  applies keys and PSKs through `wg(8)` (the **wireguard-tools**
+  package — omnid's one dependency), which reads them from 0600
+  files. OpenBSD exposes any process's argv to every local user via
+  `ps(1)`, so the old `ifconfig wgX wgkey <key>` path was a live
+  secret leak; `wg set <if> private-key <file>` is not. Peer
+  descriptions stay on ifconfig (not secret). The wireless `wpakey`
+  has no file-based analog in any tool and remains an accepted,
+  documented residual — one reason an omnid box should not host
+  untrusted local accounts.
 - **dhcpd has no reload**: a config change means a stop+start through
   the privileged parent (bounded wait, SIGKILL fallback). An unchanged
   config re-deploy (audit --fix, watcher, boot) never bounces the

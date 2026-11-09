@@ -14,6 +14,7 @@
 
 use crate::model::{parse_addr_prefix, parse_ipv4};
 use crate::sys;
+use crate::sys::WG;
 use serde::{Deserialize, Serialize};
 pub const PFCTL: &str = "/sbin/pfctl";
 pub const IFCONFIG: &str = "/sbin/ifconfig";
@@ -49,20 +50,37 @@ pub enum PrivReq {
     RouteGet { prefix: String },
     RouteAdd { prefix: String, gw: String, iface: bool },
     RouteDelete { prefix: String },
-    // ---- v0.4: WireGuard (all via ifconfig(8) wg verbs) ----
-    IfWgKey { iface: String, key: String },
-    IfWgPort { iface: String, port: u16 },
-    /// Add (or fully replace) one peer in a single ifconfig invocation.
-    IfWgPeer {
+    // ---- v0.4: WireGuard. Since v0.7 all KEY-BEARING operations go
+    // through wg(8) (wireguard-tools): private keys and PSKs are read
+    // from 0600 files under /var/omnid/tmp, NEVER passed as argv —
+    // OpenBSD exposes any process's argv to any local user via ps(1),
+    // which made the old ifconfig wgkey/wgpsk verbs a live secret
+    // leak. wg(8) reads the file itself as root, so the secret never
+    // exists in a process table entry. Descriptions have no wg(8)
+    // equivalent (an OpenBSD ifconfig extension) and are not secret —
+    // they stay on ifconfig wgpeer/wgdescr. ----
+    /// Set the interface private key: `wg set <if> private-key <file>`.
+    WgSetKey { iface: String, path: String },
+    /// Set the listen port: `wg set <if> listen-port <port>`.
+    WgSetPort { iface: String, port: u16 },
+    /// Add or fully replace one peer: `wg set <if> peer <pub>
+    /// [preshared-key <file>] [endpoint <a:p>] [allowed-ips a,b]
+    /// [persistent-keepalive <n>]`. Managed-subset semantics are the
+    /// caller's business (peers not mentioned in this request are
+    /// untouched by wg(8) — per-peer `set`, never setconf).
+    WgSetPeer {
         iface: String,
         peer: String,
-        psk: Option<String>,
+        psk_path: Option<String>,
         endpoint: Option<(String, u16)>,
         aips: Vec<String>,
         pka: Option<u32>,
-        descr: Option<String>,
     },
-    IfWgPeerDel { iface: String, peer: String },
+    /// Remove one peer: `wg set <if> peer <pub> remove`.
+    WgPeerRemove { iface: String, peer: String },
+    /// Set a peer description (OpenBSD ifconfig extension, not wg(8)):
+    /// `ifconfig <if> wgpeer <pub> wgdescr <text>`. Not secret-bearing.
+    WgSetDescr { iface: String, peer: String, descr: String },
     // ---- v0.4: DHCP server (dhcpd(8)) ----
     /// Configtest an artifact: `dhcpd -n -c <path>`.
     DhcpdTest { path: String },
@@ -277,22 +295,22 @@ pub fn validate(req: &PrivReq) -> Result<(), String> {
             valid_prefix(prefix)?;
             valid_addr(gw)
         }
-        IfWgKey { iface, key } => {
+        WgSetKey { iface, path } => {
             valid_iface(iface)?;
-            valid_wg_b64_key(key)
+            valid_path(path)
         }
-        IfWgPort { iface, port } => {
+        WgSetPort { iface, port } => {
             valid_iface(iface)?;
             if *port == 0 {
                 return Err(format!("bad wg port {}", port));
             }
             Ok(())
         }
-        IfWgPeer { iface, peer, psk, endpoint, aips, pka, descr } => {
+        WgSetPeer { iface, peer, psk_path, endpoint, aips, pka } => {
             valid_iface(iface)?;
             valid_wg_b64_key(peer)?;
-            if let Some(p) = psk {
-                valid_wg_b64_key(p)?;
+            if let Some(p) = psk_path {
+                valid_path(p)?;
             }
             if let Some((addr, port)) = endpoint {
                 valid_addr(addr)?;
@@ -311,14 +329,16 @@ pub fn validate(req: &PrivReq) -> Result<(), String> {
                     return Err(format!("bad keepalive {}", k));
                 }
             }
-            if let Some(d) = descr {
-                valid_desc(d)?;
-            }
             Ok(())
         }
-        IfWgPeerDel { iface, peer } => {
+        WgPeerRemove { iface, peer } => {
             valid_iface(iface)?;
             valid_wg_b64_key(peer)
+        }
+        WgSetDescr { iface, peer, descr } => {
+            valid_iface(iface)?;
+            valid_wg_b64_key(peer)?;
+            valid_desc(descr)
         }
         DhcpdTest { path } => valid_path(path),
         DhcpdRunning | DhcpdStop => Ok(()),
@@ -419,37 +439,26 @@ pub fn dispatch(req: PrivReq, uid: u32, gid: u32) -> PrivRsp {
         RouteGet { prefix } => run(ROUTE, route_argv("get", &prefix, None, false)),
         RouteAdd { prefix, gw, iface } => run(ROUTE, route_argv("add", &prefix, Some(&gw), iface)),
         RouteDelete { prefix } => run(ROUTE, route_argv("delete", &prefix, None, false)),
-        IfWgKey { iface, key } => run(IFCONFIG, vec![iface, "wgkey".into(), key]),
-        IfWgPort { iface, port } => run(IFCONFIG, vec![iface, "wgport".into(), port.to_string()]),
-        IfWgPeer { iface, peer, psk, endpoint, aips, pka, descr } => {
-            // One invocation, wg-verb order as ifconfig(8) expects:
-            // wgpeer <pub> [wgpsk <psk>] [wgendpoint <host> <port>]
-            // [wgaip <cidr>]... [wgpka <sec>] [wgdescr <text>]
-            let mut argv = vec![iface, "wgpeer".into(), peer];
-            if let Some(p) = psk {
-                argv.push("wgpsk".into());
-                argv.push(p);
-            }
-            if let Some((addr, port)) = endpoint {
-                argv.push("wgendpoint".into());
-                argv.push(addr);
-                argv.push(port.to_string());
-            }
-            for a in aips {
-                argv.push("wgaip".into());
-                argv.push(a);
-            }
-            if let Some(k) = pka {
-                argv.push("wgpka".into());
-                argv.push(k.to_string());
-            }
-            if let Some(d) = descr {
-                argv.push("wgdescr".into());
-                argv.push(d);
-            }
-            run(IFCONFIG, argv)
+        // v0.7: WireGuard through wg(8) — argv carries only public
+        // keys, paths and numbers; secrets travel in 0600 files that
+        // wg(8) reads itself. The old ifconfig wgkey/wgpsk verbs put
+        // the private key in ps(1)-visible argv (audit H1).
+        WgSetKey { iface, path } => {
+            run(WG, vec!["set".into(), iface, "private-key".into(), path])
         }
-        IfWgPeerDel { iface, peer } => run(IFCONFIG, vec![iface, "-wgpeer".into(), peer]),
+        WgSetPort { iface, port } => {
+            run(WG, vec!["set".into(), iface, "listen-port".into(), port.to_string()])
+        }
+        WgSetPeer { iface, peer, psk_path, endpoint, aips, pka } => {
+            let argv = wg_set_peer_argv(&iface, &peer, psk_path.as_deref(), endpoint, &aips, pka);
+            run(WG, argv)
+        }
+        WgPeerRemove { iface, peer } => {
+            run(WG, vec!["set".into(), iface, "peer".into(), peer, "remove".into()])
+        }
+        WgSetDescr { iface, peer, descr } => {
+            run(IFCONFIG, vec![iface, "wgpeer".into(), peer, "wgdescr".into(), descr])
+        }
         DhcpdTest { path } => run(DHCPD, vec!["-n".into(), "-c".into(), path]),
         DhcpdRunning => run(PGREP, vec!["-x".into(), "dhcpd".into()]),
         DhcpdStop => stop_service("dhcpd"),
@@ -560,6 +569,39 @@ fn stop_service(name: &str) -> PrivRsp {
         stdout: String::new(),
         stderr: format!("{} did not exit after SIGKILL", name),
     }
+}
+
+/// Build the wg(8) argv for one peer add/replace. ARGV-HYGIENE: this
+/// must never carry a secret — the preshared key travels as a FILE
+/// PATH (the child writes a 0600 file under /var/omnid/tmp, wg(8)
+/// reads it as root), and the peer key is public. Endpoint is a single
+/// "addr:port" token; allowed-ips is wg(8)'s comma-joined form.
+pub fn wg_set_peer_argv(
+    iface: &str,
+    peer: &str,
+    psk_path: Option<&str>,
+    endpoint: Option<(String, u16)>,
+    aips: &[String],
+    pka: Option<u32>,
+) -> Vec<String> {
+    let mut argv = vec!["set".to_string(), iface.to_string(), "peer".to_string(), peer.to_string()];
+    if let Some(p) = psk_path {
+        argv.push("preshared-key".into());
+        argv.push(p.to_string());
+    }
+    if let Some((addr, port)) = endpoint {
+        argv.push("endpoint".into());
+        argv.push(format!("{}:{}", addr, port));
+    }
+    if !aips.is_empty() {
+        argv.push("allowed-ips".into());
+        argv.push(aips.join(","));
+    }
+    if let Some(k) = pka {
+        argv.push("persistent-keepalive".into());
+        argv.push(k.to_string());
+    }
+    argv
 }
 
 /// Build route(8) argv for the net/host and iface forms.
@@ -685,42 +727,81 @@ mod tests {
 
     #[test]
     fn wg_key_requests() {
-        assert!(validate(&PrivReq::IfWgKey { iface: "wg0".into(), key: K.into() }).is_ok());
-        assert!(validate(&PrivReq::IfWgKey { iface: "wg0".into(), key: "short".into() }).is_err());
-        assert!(validate(&PrivReq::IfWgKey { iface: "wg0;rm".into(), key: K.into() }).is_err());
-        assert!(validate(&PrivReq::IfWgPort { iface: "wg0".into(), port: 51820 }).is_ok());
-        assert!(validate(&PrivReq::IfWgPort { iface: "wg0".into(), port: 0 }).is_err());
+        // key FILE PATHS now, not key values — argv must never carry secrets
+        assert!(validate(&PrivReq::WgSetKey { iface: "wg0".into(), path: "/var/omnid/tmp/wg-key-t123".into() }).is_ok());
+        assert!(validate(&PrivReq::WgSetKey { iface: "wg0".into(), path: "/etc/wg0.key".into() }).is_err());
+        assert!(validate(&PrivReq::WgSetKey { iface: "wg0".into(), path: "/var/omnid/tmp/../etc/master.passwd".into() }).is_err());
+        assert!(validate(&PrivReq::WgSetKey { iface: "wg0;rm".into(), path: "/var/omnid/tmp/wg-key-t123".into() }).is_err());
+        assert!(validate(&PrivReq::WgSetPort { iface: "wg0".into(), port: 51820 }).is_ok());
+        assert!(validate(&PrivReq::WgSetPort { iface: "wg0".into(), port: 0 }).is_err());
     }
 
     #[test]
     fn wg_peer_requests() {
-        let mk = |psk: bool, ep: Option<(&str, u16)>, aips: Vec<&str>, pka: Option<u32>, descr: Option<&str>| PrivReq::IfWgPeer {
+        let mk = |psk: bool, ep: Option<(&str, u16)>, aips: Vec<&str>, pka: Option<u32>| PrivReq::WgSetPeer {
             iface: "wg0".into(),
             peer: K.into(),
-            psk: if psk { Some(K.into()) } else { None },
+            psk_path: if psk { Some("/var/omnid/tmp/wg-psk-t123".into()) } else { None },
             endpoint: ep.map(|(a, p)| (a.to_string(), p)),
             aips: aips.into_iter().map(|s| s.to_string()).collect(),
             pka,
-            descr: descr.map(|s| s.to_string()),
         };
-        assert!(validate(&mk(true, Some(("203.0.113.9", 51820)), vec!["10.99.0.0/24", "10.99.9.9/32"], Some(25), Some("uplink"))).is_ok());
-        // flag-smuggling description rejected
-        assert!(validate(&mk(true, Some(("203.0.113.9", 51820)), vec!["10.0.0.0/8"], None, Some("-F /etc/passwd"))).is_err());
+        assert!(validate(&mk(true, Some(("203.0.113.9", 51820)), vec!["10.99.0.0/24", "10.99.9.9/32"], Some(25))).is_ok());
+        // psk path must stay under /var/omnid
+        let bad_psk = PrivReq::WgSetPeer {
+            iface: "wg0".into(),
+            peer: K.into(),
+            psk_path: Some("/root/psk".into()),
+            endpoint: None,
+            aips: vec!["10.0.0.0/8".into()],
+            pka: None,
+        };
+        assert!(validate(&bad_psk).is_err());
         // empty aips rejected
-        assert!(validate(&mk(true, None, vec![], None, None)).is_err());
+        assert!(validate(&mk(true, None, vec![], None)).is_err());
         // /32 aips ARE allowed (unlike routes)
-        assert!(validate(&mk(true, None, vec!["10.99.1.1/32"], None, None)).is_ok());
+        assert!(validate(&mk(true, None, vec!["10.99.1.1/32"], None)).is_ok());
         // bad endpoint addr (hostnames not allowed in v0.4)
-        assert!(validate(&mk(true, Some(("vpn.example.com", 51820)), vec!["10.0.0.0/8"], None, None)).is_err());
+        assert!(validate(&mk(true, Some(("vpn.example.com", 51820)), vec!["10.0.0.0/8"], None)).is_err());
         // endpoint port 0
-        assert!(validate(&mk(true, Some(("203.0.113.9", 0)), vec!["10.0.0.0/8"], None, None)).is_err());
-        assert!(validate(&mk(false, None, vec!["10.0.0.0/8"], None, None)).is_ok()); // no psk is fine
+        assert!(validate(&mk(true, Some(("203.0.113.9", 0)), vec!["10.0.0.0/8"], None)).is_err());
+        assert!(validate(&mk(false, None, vec!["10.0.0.0/8"], None)).is_ok()); // no psk is fine
         // keepalive out of range
-        assert!(validate(&mk(true, None, vec!["10.0.0.0/8"], Some(4000), None)).is_err());
+        assert!(validate(&mk(true, None, vec!["10.0.0.0/8"], Some(4000))).is_err());
         // malformed aip
-        assert!(validate(&mk(true, None, vec!["banana/24"], None, None)).is_err());
-        assert!(validate(&PrivReq::IfWgPeerDel { iface: "wg0".into(), peer: K.into() }).is_ok());
-        assert!(validate(&PrivReq::IfWgPeerDel { iface: "wg0".into(), peer: "bogus".into() }).is_err());
+        assert!(validate(&mk(true, None, vec!["banana/24"], None)).is_err());
+        assert!(validate(&PrivReq::WgPeerRemove { iface: "wg0".into(), peer: K.into() }).is_ok());
+        assert!(validate(&PrivReq::WgPeerRemove { iface: "wg0".into(), peer: "bogus".into() }).is_err());
+        // descriptions (ifconfig path): injection-smuggling rejected
+        assert!(validate(&PrivReq::WgSetDescr { iface: "wg0".into(), peer: K.into(), descr: "dc1 uplink".into() }).is_ok());
+        assert!(validate(&PrivReq::WgSetDescr { iface: "wg0".into(), peer: K.into(), descr: "-F /etc/passwd".into() }).is_err());
+        assert!(validate(&PrivReq::WgSetDescr { iface: "wg0".into(), peer: "bogus".into(), descr: "x".into() }).is_err());
+    }
+
+    #[test]
+    fn wg_set_peer_argv_never_carries_secrets() {
+        let aips = vec!["10.99.0.0/24".to_string(), "10.99.9.7/32".to_string()];
+        let argv = wg_set_peer_argv(
+            "wg0",
+            K,
+            Some("/var/omnid/tmp/wg-psk-t123"),
+            Some(("203.0.113.10".to_string(), 51820)),
+            &aips,
+            Some(25),
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "set", "wg0", "peer", K,
+                "preshared-key", "/var/omnid/tmp/wg-psk-t123",
+                "endpoint", "203.0.113.10:51820",
+                "allowed-ips", "10.99.0.0/24,10.99.9.7/32",
+                "persistent-keepalive", "25",
+            ]
+        );
+        // minimal peer: no secret-looking tokens at all
+        let argv = wg_set_peer_argv("wg0", K, None, None, &["10.0.0.0/8".to_string()], None);
+        assert_eq!(argv, vec!["set", "wg0", "peer", K, "allowed-ips", "10.0.0.0/8"]);
     }
 
     #[test]

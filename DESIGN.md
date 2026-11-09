@@ -224,14 +224,27 @@ routes -> pf -> dhcpd** (v0.4).
     renumber converge. Managed-subset: routes previously in the
     committed config but absent now are deleted; foreign routes are
     never touched.
-- **WireGuard** (`[wireguard.<name>]`, v0.4): the wg-specific state of
-  an interface — private key, listen port, peer set — via ifconfig(8)
-  wg verbs (`wgkey`, `wgport`, `wgpeer` + per-peer params, `-wgpeer`).
-  The interface itself (existence, addresses, mtu, link state) is
-  owned by the interfaces adapter; a `[wireguard.X]` section therefore
-  requires an `[interfaces.X]` section (enforced at model check).
-  Managed-subset: live peers absent from the config are removed only
-  if the previous config managed them (or `strict = true`).
+- **WireGuard** (`[wireguard.<name>]`, v0.4; applied via wg(8) since
+  v0.7): the wg-specific state of an interface — private key, listen
+  port, peer set. Since v0.7 all key-bearing operations go through
+  `wg set` (wireguard-tools — omnid's ONE package dependency): the
+  private key and PSKs travel as 0600 FILES under /var/omnid/tmp that
+  the child writes and root wg(8) reads, because OpenBSD exposes any
+  process's argv to every local user via ps(1) and the old ifconfig
+  `wgkey`/`wgpsk` verbs put the secrets there (security-audit H1,
+  empirically confirmed). Per-peer `wg set` (never `setconf`'s
+  full-replace) preserves managed-subset semantics exactly; peer
+  descriptions (OpenBSD ifconfig `wgdescr` extension, not wg(8)) are
+  not secret and stay on ifconfig. The interface itself (existence,
+  addresses, mtu, link state) is owned by the interfaces adapter; a
+  `[wireguard.X]` section therefore requires an `[interfaces.X]`
+  section (enforced at model check, which also rejects self-peers —
+  the kernel silently drops a peer whose public key equals the
+  interface's own). Managed-subset: live peers absent from the config
+  are removed only if the previous config managed them (or
+  `strict = true`). Residual exposure, documented: the wireless
+  `wpakey` has no file-input analog anywhere and remains ifconfig
+  argv — one more reason the box must not host untrusted local users.
 - **DHCP server** (`[dhcpd]`, v0.4): generated `/etc/dhcpd.conf`
   artifact (`/etc/dhcpd.conf` is a symlink, the pf pattern), validated
   by `dhcpd -n -c <artifact>`, converged by service control: dhcpd has
@@ -309,7 +322,9 @@ in the state file so status/audit comparisons reproduce it exactly.
 
 ifconfig(8) never displays a wg interface's private key or a peer's
 PSK value — only the *derived* public key (`wgpubkey`) and PSK
-*presence* (`wgpsk (present)`). So:
+*presence* (`wgpsk (present)`). Verification therefore READS the
+kernel through ifconfig (base system, no secret disclosure) while
+APPLICATION WRITES through wg(8) (secret-bearing, file-based input):
 
 - `private_key` is verified by deriving its X25519 public key
   in-process (src/crypto.rs, RFC 7748, no dependencies — the OpenBSD
@@ -317,10 +332,45 @@ PSK value — only the *derived* public key (`wgpubkey`) and PSK
   kernel's `wgpubkey`. A commit whose verify passes is therefore
   also an end-to-end agreement proof between this X25519 and the
   wg(4) driver's own derivation; the integration suite asserts it
-  against the live kernel.
+  against the live kernel AND cross-checks with `wg show`/`wg pubkey`.
 - `preshared_key` is verified by presence only. A wrong PSK *value*
   is indistinguishable from ifconfig's viewpoint and surfaces as
   failed handshakes at runtime. Documented limitation.
+
+### Secret transport (v0.7, audit H1 fix)
+
+OpenBSD exposes any process's argv to every local user via ps(1)
+(there is no kern.ps_argsopen — that is FreeBSD — and no per-process
+argv hiding). The old apply path (`ifconfig wgX wgkey <key>`) put the
+wg private key, PSKs — and separately the wireless wpakey — in
+ps(1)-readable argv of a root process; a probe user on the target VM
+captured a root process's argv this way. The fix:
+
+- Apply through wg(8): `wg set <if> private-key <file>` and
+  `peer <pub> preshared-key <file>` read secrets from FILES, so argv
+  carries only public keys, paths and numbers (unit-tested:
+  wg_set_peer_argv).
+- The child writes each secret to a 0600 file under /var/omnid/tmp —
+  created 0600 from the first syscall (atomic_write), under a
+  supervisor-wide umask 077 — and deletes it the moment the parent's
+  exec returns; crashes are covered by sweeps at deploy start and in
+  crash recovery.
+- wg(8) does not self-pledge and runs on the parent's inherited
+  promise set (VM-verified under the exact parent pledge+unveil);
+  /usr/local/bin/wg is unveiled "rx".
+- Per-peer `wg set`, not `setconf`: a peer the request does not
+  mention is untouched, preserving managed-subset semantics
+  (setconf is a full peer-list replace and would need live PSK
+  values of unmanaged peers, which no reader discloses).
+- vm-verified quirk: a peer whose public key equals the interface's
+  own public key is silently dropped by the kernel (wg(8) exits 0
+  with no peer installed) — model::check rejects self-peers.
+- Residual: the wireless wpakey has no file-input analog in ANY tool
+  (it is not WireGuard); it remains ifconfig argv. Documented
+  accepted risk — the box must not host untrusted local accounts.
+
+Back to the read-side bullets from the verification model above:
+
 - tx/rx counters and handshake timestamps are excluded from the
   hashed state; peer detail lines are parsed by their two-tab
   indentation (as ifconfig.c wg_status prints them), not keyword

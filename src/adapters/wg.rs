@@ -1,9 +1,29 @@
-//! WireGuard adapter — declarative diff-apply over ifconfig(8) wg verbs
-//! (v0.4).
+//! WireGuard adapter — declarative diff-apply over wg(8) (v0.7).
 //!
-//! OpenBSD has no wg(8) tool: wg(4) interfaces are configured entirely
-//! through ifconfig (`wgkey`, `wgport`, `wgpeer` + per-peer params,
-//! `-wgpeer`). Live state is read back from `ifconfig wgX` output.
+//! WHY wg(8) AND NOT ifconfig(8): OpenBSD exposes any process's argv
+//! to any local user via ps(1), and ifconfig's wgkey/wgpsk verbs take
+//! the PRIVATE KEY and PSKs as argv values — a live secret leak
+//! (security-audit H1, empirically confirmed). wg(8) reads secrets
+//! from FILES (`wg set wgX private-key <file>`, `peer <pub>
+//! preshared-key <file>`), so argv carries only public keys, paths
+//! and numbers. The child writes each secret to a 0600 file under
+//! /var/omnid/tmp (created 0600 from the first syscall; the
+//! supervisor runs under umask 077), the root parent execs wg(8) with
+//! the path, and the file is deleted the moment the call returns.
+//! Peer descriptions are an OpenBSD ifconfig extension wg(8) does
+//! not know — they are not secret and stay on ifconfig
+//! (`wgpeer <pub> wgdescr <text>`).
+//!
+//! Read-back/verification is unchanged: `ifconfig wgX` output (the
+//! kernel never discloses the private key or PSK values there — only
+//! the derived wgpubkey and `wgpsk (present)`).
+//!
+//! OpenBSD has no wg(8) in base: this is the ONE package omnid
+//! depends on (wireguard-tools), a deliberate trade against the
+//! base-only doctrine, made because the alternative was a confirmed
+//! secret exposure. wg(8) does not self-pledge and runs on the
+//! parent's inherited set (VM-verified under the exact parent
+//! pledge/unveil).
 //!
 //! Key facts that shape verification (from ifconfig.c wg_status()):
 //! - the interface PRIVATE key is write-only; ifconfig displays only
@@ -21,7 +41,14 @@
 //! Managed-subset semantics (matching the iface/route adapters):
 //! live peers not in the desired config are removed only if they were
 //! in the previously-committed config (or `strict = true`); peers
-//! omnid never mentioned are left alone.
+//! omnid never mentioned are left alone. Per-peer `wg set` (never
+//! setconf's full-replace) keeps this exact: a peer the request does
+//! not mention is untouched by wg(8).
+//!
+//! VM-verified quirk: a peer whose public key equals the interface's
+//! own public key is SILENTLY DROPPED by the kernel (wg(8) still
+//! exits 0) — model::check rejects self-peers so this surfaces as a
+//! clean load-time error instead of a verify-time mystery.
 //!
 //! Existence, addresses, MTU and link state of the wg interface are
 //! NOT managed here — `[wireguard.X]` requires `[interfaces.X]`
@@ -32,6 +59,7 @@ use crate::model::{parse_endpoint, Config, WgCfg, WgPeer};
 use crate::ops;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 /// Deterministic live state of one wg interface.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -172,16 +200,47 @@ pub fn validate(_cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
+/// One secret-bearing temp file for wg(8) to read: written 0600 by the
+/// child, consumed by the root parent's exec of wg(8), deleted by the
+/// caller the moment the RPC returns. The name is unguessable enough
+/// for the microseconds it exists (timestamp; transactions are
+/// serialized under the store flock, and startup sweeps leftovers).
+fn write_secret(tmp: &Path, tag: &str, content: &str) -> Result<PathBuf, String> {
+    let path = tmp.join(format!("wg-{}-{}", tag, crate::sys::now_ms()));
+    crate::sys::atomic_write(&path, content, 0o600)?;
+    Ok(path)
+}
+
+/// Delete any leftover key/PSK temp files (crash recovery + start of
+/// every deploy — the per-file deletes in apply_one cover the normal
+/// paths; this covers a child that died mid-apply).
+pub fn sweep_secrets(tmp: &Path) {
+    if let Ok(rd) = std::fs::read_dir(tmp) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("wg-key-") || name.starts_with("wg-psk-") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 /// Diff-apply one wg interface's key, port and peer set.
-fn apply_one(name: &str, w: &WgCfg, old_w: Option<&WgCfg>, strict: bool) -> Result<(), String> {
+fn apply_one(name: &str, w: &WgCfg, old_w: Option<&WgCfg>, strict: bool, tmp: &Path) -> Result<(), String> {
     let live = state(name)?;
+    sweep_secrets(tmp);
 
     // Private key: compare the DERIVED public key against the kernel's.
+    // If it differs, hand wg(8) a 0600 FILE — never argv (audit H1:
+    // ifconfig's wgkey put the private key in ps(1)-visible argv).
     let want_pub = expected_pubkey(w)?;
     if live.pubkey.as_deref() != Some(want_pub.as_str()) {
-        let (code, _o, err) = ops::get().wg_key(name, &w.private_key)?;
+        let path = write_secret(tmp, "key", &w.private_key)?;
+        let r = ops::get().wg_key(name, &path.to_string_lossy());
+        let _ = std::fs::remove_file(&path); // even on error: never linger
+        let (code, _o, err) = r?;
         if code != 0 {
-            return Err(format!("ifconfig {}: wgkey: {}", name, err.trim()));
+            return Err(format!("wg set {} private-key: {}", name, err.trim()));
         }
     }
 
@@ -190,37 +249,58 @@ fn apply_one(name: &str, w: &WgCfg, old_w: Option<&WgCfg>, strict: bool) -> Resu
         if live.port != Some(p) {
             let (code, _o, err) = ops::get().wg_port(name, p)?;
             if code != 0 {
-                return Err(format!("ifconfig {}: wgport {}: {}", name, p, err.trim()));
+                return Err(format!("wg set {} listen-port {}: {}", name, p, err.trim()));
             }
         }
     }
 
     // Peers: add missing, replace changed, remove gone (managed-subset).
+    // Replacement = remove + re-add (proven semantics; a bare `wg set
+    // peer` update leaves unspecified fields' behavior to wg(8)
+    // versions, remove+add does not).
     let old_peers: Vec<&WgPeer> = old_w.map(|o| o.peers.iter().collect()).unwrap_or_default();
     for peer in &w.peers {
         let want = peer_plan(peer)?;
         match live.peers.get(&peer.public_key) {
-            None => {}
             Some(cur) if peer_matches(cur, &want) => continue,
             Some(_) => {
-                // changed: remove and re-add with the full parameter set
                 let (code, _o, err) = ops::get().wg_peer_del(name, &peer.public_key)?;
                 if code != 0 {
-                    return Err(format!("ifconfig {}: -wgpeer: {}", name, err.trim()));
+                    return Err(format!("wg set {} peer remove: {}", name, err.trim()));
                 }
             }
+            None => {}
         }
-        let (code, _o, err) = ops::get().wg_peer_add(
+        // PSK travels as a FILE PATH (ps(1) hygiene, like the key).
+        let psk_file = match &peer.preshared_key {
+            Some(psk) => Some(write_secret(tmp, "psk", psk)?),
+            None => None,
+        };
+        let psk_path: Option<String> = psk_file
+            .as_deref()
+            .map(|p| p.to_string_lossy().to_string());
+        let r = ops::get().wg_peer_add(
             name,
             &peer.public_key,
-            want.psk.as_deref(),
+            psk_path.as_deref(),
             want.endpoint.clone(),
             &want.aips,
             want.pka,
-            want.descr.as_deref(),
-        )?;
+        );
+        if let Some(p) = &psk_file {
+            let _ = std::fs::remove_file(p); // even on error: never linger
+        }
+        let (code, _o, err) = r?;
         if code != 0 {
-            return Err(format!("ifconfig {}: wgpeer {}: {}", name, &peer.public_key[..8], err.trim()));
+            return Err(format!("wg set {} peer {}: {}", name, &peer.public_key[..8], err.trim()));
+        }
+        // Description: OpenBSD ifconfig wgdescr extension (not a
+        // secret; wg(8) has no equivalent).
+        if let Some(d) = &peer.description {
+            let (code, _o, err) = ops::get().wg_peer_descr(name, &peer.public_key, d)?;
+            if code != 0 {
+                return Err(format!("ifconfig {}: wgdescr: {}", name, err.trim()));
+            }
         }
     }
     for (pub_key, _cur) in &live.peers {
@@ -231,7 +311,7 @@ fn apply_one(name: &str, w: &WgCfg, old_w: Option<&WgCfg>, strict: bool) -> Resu
         if strict || was_managed {
             let (code, _o, err) = ops::get().wg_peer_del(name, pub_key)?;
             if code != 0 {
-                return Err(format!("ifconfig {}: -wgpeer: {}", name, err.trim()));
+                return Err(format!("wg set {} peer remove: {}", name, err.trim()));
             }
         }
     }
@@ -242,9 +322,9 @@ fn apply_one(name: &str, w: &WgCfg, old_w: Option<&WgCfg>, strict: bool) -> Resu
 /// config keep whatever the interfaces adapter left (a `create = true`
 /// interface is destroyed there); the peers the old config managed are
 /// removed if the interface still exists.
-pub fn apply(cfg: &Config, old: &Config) -> Result<(), String> {
+pub fn apply(cfg: &Config, old: &Config, tmp: &Path) -> Result<(), String> {
     for (name, w) in &cfg.wireguard {
-        apply_one(name, w, old.wireguard.get(name), w.strict)?;
+        apply_one(name, w, old.wireguard.get(name), w.strict, tmp)?;
     }
     for (name, o) in &old.wireguard {
         if cfg.wireguard.contains_key(name) {
@@ -257,7 +337,7 @@ pub fn apply(cfg: &Config, old: &Config) -> Result<(), String> {
                     if live.peers.contains_key(&peer.public_key) {
                         let (code, _o, err) = ops::get().wg_peer_del(name, &peer.public_key)?;
                         if code != 0 {
-                            return Err(format!("ifconfig {}: -wgpeer: {}", name, err.trim()));
+                            return Err(format!("wg set {} peer remove: {}", name, err.trim()));
                         }
                     }
                 }

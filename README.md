@@ -6,12 +6,21 @@ health-verified, and auto-reverted (and the revert itself is verified)
 if anything fails. See `DESIGN.md` for the architecture.
 
 Adapters: **pf** (firewall), **interfaces** (addresses/MTU/link
-state/creation), **static routes** (gateway routes, /32 host routes,
-interface routes), **WireGuard** (keys, listen port, peer set, aips,
-endpoints, PSKs, keepalives), **DHCP server** (dhcpd
-subnets/ranges/options, host reservations, with service control), and
-**DNS forwarder** (unbound: listen ACLs, upstream forwarders, static
-LAN records, with service control).
+state/creation, WAN DHCP via dhcpleased, wireless hostap), **static
+routes** (gateway routes, /32 host routes, interface routes),
+**WireGuard** (keys, listen port, peer set, aips, endpoints, PSKs,
+keepalives), **DHCP server** (dhcpd subnets/ranges/options, host
+reservations, with service control), **DNS forwarder** (unbound:
+listen ACLs, upstream forwarders, static LAN records, with service
+control), **kernel sysctls** (curated router-knob whitelist), and the
+**box resolver** (resolv.conf + dhcpleased.conf, so the router itself
+resolves through its own unbound).
+
+One TOML file turns a fresh OpenBSD box into a fully functional
+router (the OpenBSD FAQ "Building a Router" example in its entirety):
+sysctl forwarding, NAT + port-forward rules, LAN interfaces, DHCP
+with reservations, DNS with LAN records, and the box resolver — all
+in a single verified transaction.
 
 ## Quick start (on the OpenBSD target, as root)
 
@@ -88,6 +97,9 @@ forwarders = ["9.9.9.9", "1.1.1.1"]
 [unbound.records]
 "printer.edge.lan" = "10.10.0.50"
 "nas.edge.lan" = "10.10.0.51"
+
+[sysctl]
+"net.inet.ip.forwarding" = "1"
 EOF
 omnid load /root/edge.toml    # becomes the candidate
 omnid diff                    # see what would change
@@ -138,9 +150,13 @@ or the daemon dies.
 ## Layout
 
 - `/etc/omnid/omnid.conf` — the one canonical config (back this up)
-- `/etc/pf.conf`, `/etc/dhcpd.conf`, `/var/unbound/etc/unbound.conf` —
-  symlinks to managed artifacts (created by install.sh); boot parity
-  is unchanged, and the daemon never writes into `/etc`
+- `/etc/pf.conf`, `/etc/dhcpd.conf`, `/etc/sysctl.conf`,
+  `/etc/dhcpleased.conf`, `/var/unbound/etc/unbound.conf` — symlinks to
+  managed artifacts (created by install.sh); boot parity is unchanged,
+  and the daemon never writes into `/etc`
+- `/etc/resolv.conf` — managed in place by the privileged parent (NOT a
+  symlink; resolvd renames over the path); the operator's original is
+  saved as the restore seed at install time
 - `/var/omnid/` — history, WAL, pending, state, socket, artifacts
 - `/var/db/dhcpd.leases` — dhcpd's lease database (touched at
   install; dhcpd owns it afterwards)
@@ -150,8 +166,9 @@ or the daemon dies.
 - `cargo test` — unit tests (crypto RFC 7748 vectors, model, store,
   adapters, privsep validators)
 - `tests/integration.sh` — root integration suite on a live pf system
-  (133 assertions); independently verifies via `pfctl`, `ifconfig`,
-  `route` and `pgrep` that every claim holds — including end-to-end
-  WireGuard key agreement against the wg(4) driver, interface-route
-  renumber convergence, dhcpd works-or-reverts, and unbound
-  restart-only-on-change semantics
+  (155 assertions); independently verifies via `pfctl`, `ifconfig`,
+  `route`, `sysctl` and `pgrep` that every claim holds — including
+  end-to-end WireGuard key agreement against the wg(4) driver,
+  interface-route renumber convergence, dhcpd works-or-reverts, unbound
+  restart-only-on-change semantics, sysctl forwarding live + artifact,
+  and resolver convergence with restore-on-unmanage

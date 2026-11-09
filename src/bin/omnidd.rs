@@ -5,28 +5,39 @@
 //! pledges):
 //!
 //!   supervisor (root, unpledged)         — forks/respawns, waitpid
-//!   └─ server-parent (root, pledged      — typed imsg dispatch,
-//!        "stdio rpath wpath cpath        execs pfctl/ifconfig/route/
-//!        exec proc inet route unix       dhcpd/pgrep/pkill,
-//!        ps sendfd id getpw",            unveil: /dev/pf, /var/db,
-//!        unveil: those + /var/empty      /var/empty only writable)
-//!      └─ child (_omnid user, pledged    — UDS listener + client
-//!           "stdio rpath wpath cpath      protocol, TOML + tool-output
-//!           unix flock fattr" — NO exec,  parsing, store, watcher,
-//!           NO inet, NO route)            timer; forked from clean
-//!                                         server-parent, then drops
-//!                                         privileges and hardens
+//!   ├─ server-parent (root, pledged      — typed imsg dispatch,
+//!   │    "stdio rpath wpath cpath        execs pfctl/ifconfig/route/
+//!   │    exec proc inet route unix       dhcpd/unbound/pgrep/pkill,
+//!   │    ps sendfd id getpw dns",        unveil: /dev/pf, /var/db,
+//!   │    unveil: those + /var/empty      /var/empty, /var/unbound,
+//!   │    + /var/unbound + resolv.conf    /etc/resolv.conf only
+//!   │                                     writable)
+//!   │   └─ child (_omnid user, pledged   — UDS listener + client
+//!   │        "stdio rpath wpath cpath      protocol, TOML + tool-output
+//!   │        unix flock fattr" — NO exec,  parsing, store, watcher,
+//!   │        NO inet, NO route)            timer; forked from clean
+//!   │                                       server-parent, then drops
+//!   │                                       privileges and hardens
+//!   └─ sysctl-setter (root, unpledged)  — serves ONLY the curated
+//!        router-knob whitelist (src/sys.rs), forked from the clean
+//!        supervisor alongside the server-parent. Unpledged by
+//!        NECESSITY: kern_pledge.c pledge_sysctl() rejects every
+//!        sysctl(2) write and every read outside a few kern/vm mibs,
+//!        so no pledged process can set net.inet.ip.forwarding. Its
+//!        attack surface is bounded to the whitelisted knobs —
+//!        exactly the parent's charter as a router control plane.
 //!
 //! Lifecycle: the child exits when the server-parent dies (liveness
 //! ping), the server-parent exits when the child dies (EOF on the
-//! socketpair), and the supervisor forks a fresh server-parent — which
-//! is unpledged, so the next child gets a clean slate again. Crash-rate
-//! limiting lives in the supervisor. A child crash is survivable
-//! because all transaction state is on disk (pending deadlines, crash
-//! recovery converge the box to known-good automatically).
+//! socketpair), and the setter exits when its peer (the parent) goes
+//! away; the supervisor kills any survivor and forks a fresh
+//! generation. Crash-rate limiting lives in the supervisor. A child
+//! crash is survivable because all transaction state is on disk
+//! (pending deadlines, crash recovery converge the box to known-good
+//! automatically).
 
 use omnid::ops::{self, RpcOps};
-use omnid::privsep::{self, PrivRsp};
+use omnid::privsep::{self, PrivReq, PrivRsp};
 use omnid::proto;
 use omnid::store::Store;
 use omnid::sys;
@@ -93,6 +104,23 @@ fn main() {
             ],
         );
 
+        // The parent<->setter socketpair is created BEFORE either fork
+        // so both ends are born in clean (unpledged) processes.
+        let mut sp_fds: [RawFd; 2] = [0, 0];
+        if unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                sp_fds.as_mut_ptr(),
+            )
+        } != 0
+        {
+            sys::syslog(3, "supervisor: socketpair (setter) failed");
+            exit(1);
+        }
+        let (setter_peer_fd, setter_fd) = (sp_fds[0], sp_fds[1]);
+
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             sys::syslog(3, "supervisor: fork failed");
@@ -101,13 +129,38 @@ fn main() {
         if pid == 0 {
             // server-parent: fresh process from the unpledged supervisor
             // — its own pledge/unveil start clean. Never returns.
-            server_parent_main(uid, gid);
+            unsafe { libc::close(setter_fd) };
+            server_parent_main(uid, gid, setter_peer_fd);
             exit(1);
         }
+        // The sysctl-setter: sibling of the server-parent, also forked
+        // from the clean supervisor, wired to the parent's socket.
+        let setter_pid = unsafe { libc::fork() };
+        if setter_pid < 0 {
+            sys::syslog(3, "supervisor: fork (setter) failed");
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+            exit(1);
+        }
+        if setter_pid == 0 {
+            unsafe { libc::close(setter_peer_fd) };
+            sysctl_setter_main(setter_fd);
+            exit(0);
+        }
         SERVER_PID.store(pid, Ordering::SeqCst);
+        unsafe {
+            libc::close(setter_peer_fd);
+            libc::close(setter_fd);
+        }
         let mut status: i32 = 0;
         unsafe {
             libc::waitpid(pid, &mut status, 0);
+        }
+        // Generation over: tear the setter down with it.
+        unsafe {
+            libc::kill(setter_pid, libc::SIGTERM);
+            libc::waitpid(setter_pid, &mut std::mem::zeroed(), 0);
         }
         SERVER_PID.store(0, Ordering::SeqCst);
 
@@ -129,6 +182,92 @@ fn main() {
     }
 }
 
+/// The sysctl-setter (v0.6): root, unpledged, deaf except for the
+/// curated knob whitelist. Exists because kern_pledge.c
+/// pledge_sysctl() rejects EVERY sysctl(2) write (and every read
+/// outside a few kern/vm mibs) from any pledged process — the
+/// privileged parent cannot set net.inet.ip.forwarding itself, and
+/// exec'ing sysctl(8) is worse: sysctl(8) self-unveils /dev "r",
+/// which would grant the parent raw-device reads.
+///
+/// Protocol: one PrivReq line in, one PrivRsp line out — reusing the
+/// existing typed protocol. ONLY SysctlShow/SysctlSet are honored
+/// (everything else is rejected), and both are re-validated here:
+/// the setter trusts nothing, not even the pledged parent. Values are
+/// limited to the whitelist in src/sys.rs (mibs hardcoded from the
+/// 8.0 kernel headers, cross-verified against sysctl(8)).
+///
+/// Exit: EOF on the socket (the parent is gone) — rcctl stop never
+/// orphans it.
+fn sysctl_setter_main(fd: RawFd) {
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let mut writer = match stream.try_clone() {
+        Ok(w) => w,
+        Err(_) => exit(1),
+    };
+    let reader = BufReader::new(stream);
+    for line in reader.lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => break, // parent died
+        };
+        let rsp: PrivRsp = match serde_json::from_str(line.trim()) {
+            Ok(PrivReq::SysctlShow { name }) => match privsep::validate(&PrivReq::SysctlShow {
+                name: name.clone(),
+            }) {
+                Ok(()) => match sys::sysctl_get(&name) {
+                    Ok(v) => PrivRsp::Output {
+                        code: 0,
+                        stdout: v,
+                        stderr: String::new(),
+                    },
+                    Err(e) => PrivRsp::Output {
+                        code: 1,
+                        stdout: String::new(),
+                        stderr: e,
+                    },
+                },
+                Err(e) => PrivRsp::Error { detail: e },
+            },
+            Ok(PrivReq::SysctlSet { name, value }) => {
+                match privsep::validate(&PrivReq::SysctlSet {
+                    name: name.clone(),
+                    value: value.clone(),
+                }) {
+                    Ok(()) => match sys::sysctl_set(&name, &value) {
+                        Ok(()) => PrivRsp::Output {
+                            code: 0,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        },
+                        Err(e) => PrivRsp::Output {
+                            code: 1,
+                            stdout: String::new(),
+                            stderr: e,
+                        },
+                    },
+                    Err(e) => PrivRsp::Error { detail: e },
+                }
+            }
+            Ok(_) => PrivRsp::Error {
+                detail: "setter: only sysctl requests are served".to_string(),
+            },
+            Err(e) => PrivRsp::Error {
+                detail: format!("setter: bad request: {}", e),
+            },
+        };
+        let wire = match serde_json::to_string(&rsp) {
+            Ok(w) => w,
+            Err(_) => break,
+        };
+        if writer.write_all(format!("{}\n", wire).as_bytes()).is_err() {
+            break;
+        }
+    }
+    // Parent gone: exit so rcctl stop never leaves an orphan.
+    exit(0);
+}
+
 fn lookup_child_creds() -> Option<(u32, u32)> {
     let cname = CString::new(CHILD_USER).ok()?;
     let pw = unsafe { libc::getpwnam(cname.as_ptr()) };
@@ -141,8 +280,10 @@ fn lookup_child_creds() -> Option<(u32, u32)> {
 /// The server-parent (root): fork the child from a CLEAN (this) process
 /// FIRST, then pledge itself, then serve RPC. On child exit, exit(0) —
 /// the supervisor forks a fresh server-parent (which can fork a clean
-/// child again).
-fn server_parent_main(uid: u32, gid: u32) {
+/// child again). `setter_fd` is the privileged sysctl-setter's socket
+/// (v0.6) — inherited from the unpledged supervisor; the CHILD never
+/// sees it (closed in the child branch of the fork below).
+fn server_parent_main(uid: u32, gid: u32, setter_fd: RawFd) {
     let mut fds: [RawFd; 2] = [0, 0];
     if unsafe {
         libc::socketpair(
@@ -163,7 +304,13 @@ fn server_parent_main(uid: u32, gid: u32) {
         exit(1);
     }
     if pid == 0 {
-        unsafe { libc::close(parent_fd) };
+        unsafe {
+            libc::close(parent_fd);
+            // The child must NEVER hold a direct channel to the
+            // privileged setter — it goes through the parent like
+            // every other privileged operation.
+            libc::close(setter_fd);
+        }
         run_child(child_fd);
         exit(0);
     }
@@ -177,7 +324,7 @@ fn server_parent_main(uid: u32, gid: u32) {
         exit(1);
     }
 
-    serve_parent(parent_fd, uid, gid);
+    serve_parent(parent_fd, setter_fd, uid, gid);
     let mut status: i32 = 0;
     unsafe {
         libc::waitpid(pid, &mut status, 0);
@@ -189,24 +336,60 @@ fn server_parent_main(uid: u32, gid: u32) {
 }
 
 /// The privileged server: read one request line, validate, dispatch,
-/// respond. Returns when the child goes away (EOF).
-fn serve_parent(fd: RawFd, uid: u32, gid: u32) {
+/// respond. Returns when the child goes away (EOF). Sysctl requests
+/// are forwarded verbatim to the sysctl-setter over `setter_fd` (the
+/// setter re-validates them — it trusts nothing, not even this
+/// process).
+fn serve_parent(fd: RawFd, setter_fd: RawFd, uid: u32, gid: u32) {
     let stream = unsafe { UnixStream::from_raw_fd(fd) };
     let mut writer = match stream.try_clone() {
         Ok(w) => w,
         Err(_) => return,
     };
     let reader = BufReader::new(stream);
+    let setter = unsafe { UnixStream::from_raw_fd(setter_fd) };
+    let mut setter_writer = match setter.try_clone() {
+        Ok(w) => w,
+        Err(_) => return,
+    };
     for line in reader.lines() {
         let line = match line {
             Ok(l) => l,
             Err(_) => break, // child died
         };
-        let rsp: PrivRsp = match serde_json::from_str(line.trim()) {
-            Ok(req) => privsep::dispatch(req, uid, gid),
-            Err(e) => PrivRsp::Error {
-                detail: format!("bad request: {}", e),
-            },
+        let trimmed = line.trim();
+        let is_sysctl = trimmed.contains("SysctlShow") || trimmed.contains("SysctlSet");
+        let rsp: PrivRsp = if is_sysctl {
+            // Forward to the unpledged setter (it re-validates the
+            // typed request against the whitelist).
+            let fwd = setter_writer
+                .write_all(format!("{}\n", trimmed).as_bytes())
+                .and_then(|_| {
+                    let mut sline = String::new();
+                    match BufReader::new(setter.try_clone()?).read_line(&mut sline) {
+                        Ok(n) if n > 0 && !sline.trim().is_empty() => Ok(sline),
+                        _ => Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "setter closed",
+                        )),
+                    }
+                });
+            match fwd {
+                Ok(sline) => serde_json::from_str(sline.trim()).unwrap_or(PrivRsp::Error {
+                    detail: "setter: undecodable response".to_string(),
+                }),
+                Err(e) => {
+                    sys::syslog(3, &format!("parent: sysctl-setter unreachable: {}", e));
+                    break;
+                }
+            }
+        } else {
+            match serde_json::from_str(trimmed) {
+                Ok(req) => privsep::dispatch(req, uid, gid),
+                Err(e) => PrivRsp::Error {
+                    detail: format!("bad request: {}", e),
+                },
+            }
         };
         let wire = match serde_json::to_string(&rsp) {
             Ok(w) => w,

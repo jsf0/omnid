@@ -85,6 +85,34 @@ pub enum PrivReq {
     /// `unbound -c /var/unbound/etc/unbound.conf` — the symlink to
     /// the managed artifact).
     UnboundStart,
+    // ---- v0.6: sysctl, dhcp ifaces, wireless, resolver ----
+    /// Set a numeric kernel sysctl (done in-process via sysctl(2) in
+    /// the parent — see src/sys.rs for why sysctl(8) is not exec'd).
+    SysctlSet { name: String, value: String },
+    /// Read a numeric sysctl back.
+    SysctlShow { name: String },
+    /// Arm/disarm IPv4 autoconf (dhcpleased) on an interface:
+    /// `ifconfig <if> inet autoconf` / `inet -autoconf`.
+    IfAutoconf { iface: String, on: bool },
+    /// Configure wireless parameters in one ifconfig invocation
+    /// (nwid must precede wpakey; media must precede mode).
+    IfWlan {
+        iface: String,
+        nwid: String,
+        wpakey: String,
+        chan: u16,
+        mode: Option<String>,
+        hostap: bool,
+    },
+    /// Is dhcpleased running? (It is a base daemon started
+    /// unconditionally by rc before the network comes up; omnid
+    /// manages its config artifact but never starts/stops it — that
+    /// would require granting /dev/bpf to the parent.)
+    DhcpLeasedRunning,
+    /// Deploy an artifact's content to /etc/resolv.conf (in place).
+    ResolvDeploy { path: String },
+    /// Read /etc/resolv.conf back.
+    ResolvShow,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +172,25 @@ pub fn valid_wg_b64_key(s: &str) -> Result<(), String> {
     if !crate::crypto::valid_wg_key(s) {
         let head: String = s.chars().take(8).collect();
         return Err(format!("bad wg key (want 44-char base64 of 32 bytes): {:?}...", head));
+    }
+    Ok(())
+}
+
+/// Kernel sysctl names: must be in the curated whitelist (the parent
+/// resolves them to hardcoded mibs — see src/sys.rs).
+pub fn valid_sysctl_name(s: &str) -> Result<(), String> {
+    if !crate::sys::is_supported(s) {
+        return Err(format!(
+            "sysctl {:?} is not in omnid's supported router knob set",
+            s
+        ));
+    }
+    Ok(())
+}
+
+pub fn valid_sysctl_value(s: &str) -> Result<(), String> {
+    if s.is_empty() || s.len() > 20 || !s.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("bad sysctl value {:?}", s));
     }
     Ok(())
 }
@@ -261,6 +308,36 @@ pub fn validate(req: &PrivReq) -> Result<(), String> {
         }
         UnboundTest { path } => valid_path(path),
         UnboundRunning | UnboundStop | UnboundStart => Ok(()),
+        SysctlSet { name, value } => {
+            valid_sysctl_name(name)?;
+            valid_sysctl_value(value)
+        }
+        SysctlShow { name } => valid_sysctl_name(name),
+        IfAutoconf { iface, .. } => valid_iface(iface),
+        IfWlan { iface, nwid, wpakey, chan, mode, hostap: _ } => {
+            valid_iface(iface)?;
+            if nwid.is_empty()
+                || nwid.len() > 32
+                || !nwid.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+            {
+                return Err(format!("bad nwid {:?}", nwid));
+            }
+            if wpakey.len() < 8 || wpakey.len() > 63 || !wpakey.chars().all(|c| c.is_ascii_graphic()) {
+                return Err("bad wpakey (8-63 printable bytes)".to_string());
+            }
+            if *chan == 0 || *chan > 255 {
+                return Err(format!("bad chan {}", chan));
+            }
+            if let Some(m) = mode {
+                if m.is_empty() || m.len() > 8 || !m.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    return Err(format!("bad mode {:?}", m));
+                }
+            }
+            Ok(())
+        }
+        DhcpLeasedRunning => Ok(()),
+        ResolvDeploy { path } => valid_path(path),
+        ResolvShow => Ok(()),
     }
 }
 
@@ -359,6 +436,53 @@ pub fn dispatch(req: PrivReq, uid: u32, gid: u32) -> PrivRsp {
             UNBOUND,
             vec!["-c".into(), "/var/unbound/etc/unbound.conf".into()],
         ),
+        SysctlShow { .. } | SysctlSet { .. } => PrivRsp::Error {
+            detail: "sysctl requests are served by the sysctl-setter, not this dispatch".to_string(),
+        },
+        IfAutoconf { iface, on } => run(
+            IFCONFIG,
+            vec![iface, "inet".into(), if on { "autoconf" } else { "-autoconf" }.into()],
+        ),
+        IfWlan { iface, nwid, wpakey, chan, mode, hostap } => {
+            // ifconfig(8) argument order constraints (verified against
+            // the keyword table): nwid must be set before wpakey
+            // (wpakey hashes against the nwid); `media` must precede
+            // `mode`; all are top-level keywords in one invocation.
+            let mut argv = vec![iface, "nwid".into(), nwid, "wpakey".into(), wpakey];
+            argv.push("chan".into());
+            argv.push(chan.to_string());
+            argv.push("media".into());
+            argv.push("autoselect".into());
+            if let Some(m) = mode {
+                argv.push("mode".into());
+                argv.push(m);
+            }
+            if hostap {
+                argv.push("mediaopt".into());
+                argv.push("hostap".into());
+            }
+            argv.push("up".into());
+            run(IFCONFIG, argv)
+        }
+        DhcpLeasedRunning => run(PGREP, vec!["-x".into(), "dhcpleased".into()]),
+        ResolvDeploy { path } => {
+            // Read the artifact (validated under /var/omnid) and write
+            // its content to /etc/resolv.conf in place.
+            let content = match std::fs::read_to_string(&path) {
+                Ok(c) => c,
+                Err(e) => {
+                    return PrivRsp::Error { detail: format!("read {}: {}", path, e) };
+                }
+            };
+            match sys::resolv_write(&content) {
+                Ok(()) => PrivRsp::Output { code: 0, stdout: String::new(), stderr: String::new() },
+                Err(e) => PrivRsp::Output { code: 1, stdout: String::new(), stderr: e },
+            }
+        }
+        ResolvShow => match sys::resolv_read() {
+            Ok(c) => PrivRsp::Output { code: 0, stdout: c, stderr: String::new() },
+            Err(e) => PrivRsp::Output { code: 1, stdout: String::new(), stderr: e },
+        },
     }
 }
 
@@ -587,5 +711,35 @@ mod tests {
         assert!(validate(&PrivReq::UnboundRunning).is_ok());
         assert!(validate(&PrivReq::UnboundStop).is_ok());
         assert!(validate(&PrivReq::UnboundStart).is_ok());
+    }
+
+    #[test]
+    fn v06_requests() {
+        // sysctl
+        assert!(validate(&PrivReq::SysctlSet { name: "net.inet.ip.forwarding".into(), value: "1".into() }).is_ok());
+        assert!(validate(&PrivReq::SysctlSet { name: "net.inet.ip.forwarding;reboot".into(), value: "1".into() }).is_err());
+        assert!(validate(&PrivReq::SysctlSet { name: "net.inet.ip.forwarding".into(), value: "yes".into() }).is_err());
+        assert!(validate(&PrivReq::SysctlSet { name: "kern".into(), value: "1".into() }).is_err());
+        assert!(validate(&PrivReq::SysctlShow { name: "net.inet.icmp.rediraccept".into() }).is_ok());
+        // autoconf
+        assert!(validate(&PrivReq::IfAutoconf { iface: "em0".into(), on: true }).is_ok());
+        assert!(validate(&PrivReq::IfAutoconf { iface: "em0;rm".into(), on: true }).is_err());
+        // wireless
+        let mk = |wpakey: &str, chan: u16| PrivReq::IfWlan {
+            iface: "athn0".into(),
+            nwid: "AccessPointName".into(),
+            wpakey: wpakey.into(),
+            chan,
+            mode: Some("11n".into()),
+            hostap: true,
+        };
+        assert!(validate(&mk("VeryLongPassword", 1)).is_ok());
+        assert!(validate(&mk("short", 1)).is_err()); // wpakey too short
+        assert!(validate(&mk("VeryLongPassword", 0)).is_err()); // bad chan
+        // resolver
+        assert!(validate(&PrivReq::DhcpLeasedRunning).is_ok());
+        assert!(validate(&PrivReq::ResolvDeploy { path: "/var/omnid/artifacts/resolv.conf".into() }).is_ok());
+        assert!(validate(&PrivReq::ResolvDeploy { path: "/etc/resolv.conf".into() }).is_err());
+        assert!(validate(&PrivReq::ResolvShow).is_ok());
     }
 }

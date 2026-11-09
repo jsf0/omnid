@@ -62,6 +62,25 @@ pub trait PrivOps: Send + Sync {
     fn unbound_running(&self) -> Result<bool, String>;
     fn unbound_stop(&self) -> Result<(i32, String, String), String>;
     fn unbound_start(&self) -> Result<(i32, String, String), String>;
+    // ---- v0.6 ----
+    fn sysctl_set(&self, name: &str, value: &str) -> Result<(i32, String, String), String>;
+    /// Ok(Some(v)) = sysctl value read back; Ok(None) = no such knob.
+    fn sysctl_show(&self, name: &str) -> Result<Option<String>, String>;
+    fn if_autoconf(&self, iface: &str, on: bool) -> Result<(i32, String, String), String>;
+    #[allow(clippy::too_many_arguments)]
+    fn if_wlan(
+        &self,
+        iface: &str,
+        nwid: &str,
+        wpakey: &str,
+        chan: u16,
+        mode: Option<&str>,
+        hostap: bool,
+    ) -> Result<(i32, String, String), String>;
+    /// Ok(true) = dhcpleased process exists.
+    fn dhcpleased_running(&self) -> Result<bool, String>;
+    fn resolv_deploy(&self, artifact: &str) -> Result<(i32, String, String), String>;
+    fn resolv_show(&self) -> Result<Option<String>, String>;
     fn ping(&self) -> Result<(), String>;
 }
 
@@ -215,6 +234,70 @@ impl PrivOps for DirectOps {
     }
     fn unbound_start(&self) -> Result<(i32, String, String), String> {
         sys::run(UNBOUND, &["-c", "/var/unbound/etc/unbound.conf"])
+    }
+    fn sysctl_set(&self, name: &str, value: &str) -> Result<(i32, String, String), String> {
+        match sys::sysctl_set(name, value) {
+            Ok(()) => Ok((0, String::new(), String::new())),
+            Err(e) => Ok((1, String::new(), e)),
+        }
+    }
+    fn sysctl_show(&self, name: &str) -> Result<Option<String>, String> {
+        match sys::sysctl_get(name) {
+            Ok(v) => Ok(Some(v)),
+            Err(_) => Ok(None),
+        }
+    }
+    fn if_autoconf(&self, iface: &str, on: bool) -> Result<(i32, String, String), String> {
+        sys::run(IFCONFIG, &[iface, "inet", if on { "autoconf" } else { "-autoconf" }])
+    }
+    fn if_wlan(
+        &self,
+        iface: &str,
+        nwid: &str,
+        wpakey: &str,
+        chan: u16,
+        mode: Option<&str>,
+        hostap: bool,
+    ) -> Result<(i32, String, String), String> {
+        let mut argv: Vec<String> = vec![
+            iface.into(),
+            "nwid".into(),
+            nwid.into(),
+            "wpakey".into(),
+            wpakey.into(),
+            "chan".into(),
+            chan.to_string(),
+            "media".into(),
+            "autoselect".into(),
+        ];
+        if let Some(m) = mode {
+            argv.push("mode".into());
+            argv.push(m.into());
+        }
+        if hostap {
+            argv.push("mediaopt".into());
+            argv.push("hostap".into());
+        }
+        argv.push("up".into());
+        let argv: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+        sys::run(IFCONFIG, &argv)
+    }
+    fn dhcpleased_running(&self) -> Result<bool, String> {
+        let (code, _out, _err) = sys::run(PGREP, &["-x", "dhcpleased"])?;
+        Ok(code == 0)
+    }
+    fn resolv_deploy(&self, artifact: &str) -> Result<(i32, String, String), String> {
+        let content = match std::fs::read_to_string(artifact) {
+            Ok(c) => c,
+            Err(e) => return Ok((1, String::new(), e.to_string())),
+        };
+        match sys::resolv_write(&content) {
+            Ok(()) => Ok((0, String::new(), String::new())),
+            Err(e) => Ok((1, String::new(), e)),
+        }
+    }
+    fn resolv_show(&self) -> Result<Option<String>, String> {
+        sys::resolv_read().map(Some).or_else(|_| Ok(None))
     }
     fn ping(&self) -> Result<(), String> {
         Ok(())
@@ -403,6 +486,51 @@ impl PrivOps for RpcOps {
     }
     fn unbound_start(&self) -> Result<(i32, String, String), String> {
         self.exec_rsp(PrivReq::UnboundStart)
+    }
+    fn sysctl_set(&self, name: &str, value: &str) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::SysctlSet {
+            name: name.to_string(),
+            value: value.to_string(),
+        })
+    }
+    fn sysctl_show(&self, name: &str) -> Result<Option<String>, String> {
+        let (code, out, _err) = self.exec_rsp(PrivReq::SysctlShow { name: name.to_string() })?;
+        Ok(if code == 0 { Some(out) } else { None })
+    }
+    fn if_autoconf(&self, iface: &str, on: bool) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::IfAutoconf {
+            iface: iface.to_string(),
+            on,
+        })
+    }
+    fn if_wlan(
+        &self,
+        iface: &str,
+        nwid: &str,
+        wpakey: &str,
+        chan: u16,
+        mode: Option<&str>,
+        hostap: bool,
+    ) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::IfWlan {
+            iface: iface.to_string(),
+            nwid: nwid.to_string(),
+            wpakey: wpakey.to_string(),
+            chan,
+            mode: mode.map(|s| s.to_string()),
+            hostap,
+        })
+    }
+    fn dhcpleased_running(&self) -> Result<bool, String> {
+        let (code, _out, _err) = self.exec_rsp(PrivReq::DhcpLeasedRunning)?;
+        Ok(code == 0)
+    }
+    fn resolv_deploy(&self, artifact: &str) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::ResolvDeploy { path: artifact.to_string() })
+    }
+    fn resolv_show(&self) -> Result<Option<String>, String> {
+        let (code, out, _err) = self.exec_rsp(PrivReq::ResolvShow)?;
+        Ok(if code == 0 { Some(out) } else { None })
     }
     fn ping(&self) -> Result<(), String> {
         match self.call(PrivReq::Ping)? {

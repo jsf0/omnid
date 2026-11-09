@@ -35,6 +35,14 @@ pub struct Config {
     /// = artifact managed, daemon kept stopped.
     #[serde(default)]
     pub unbound: Option<UnboundCfg>,
+    /// Kernel sysctls (v0.6), keyed by name ("net.inet.ip.forwarding").
+    /// Values are numeric (decimal). Empty/absent = the section is
+    /// unmanaged and the artifact (the installer-seeded
+    /// /etc/sysctl.conf) is left alone. Knobs removed from the config
+    /// keep their runtime value until reboot (the regenerated
+    /// artifact restores the kernel default at next boot).
+    #[serde(default)]
+    pub sysctl: BTreeMap<String, String>,
 }
 
 /// Management-plane protection. When `protect` is true the pf adapter
@@ -107,6 +115,38 @@ pub struct InterfaceCfg {
     /// disappears from the config.
     #[serde(default)]
     pub create: bool,
+    /// WAN-style interface: get the IPv4 address from dhcpleased(8)
+    /// via `ifconfig <if> inet autoconf` (v0.6). Requires `ips` to be
+    /// empty (the DHCP address is volatile and must not be managed).
+    /// Verification arms the autoconf flag only — delivering the
+    /// lease is dhcpleased's job. Removed from the config ⇒ autoconf
+    /// is disarmed.
+    #[serde(default)]
+    pub dhcp: bool,
+    /// Wireless (ieee80211) parameters (v0.6): `ifconfig` nwid/
+    /// wpakey/chan/mode/mediaopt verbs, applied in one invocation.
+    /// The wpakey is a secret like a wg private key; the kernel never
+    /// reports it back, so verification checks presence only.
+    #[serde(default)]
+    pub wireless: Option<WirelessCfg>,
+}
+
+/// Wireless parameters for `[interfaces.<name>.wireless]`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WirelessCfg {
+    /// Access point name (nwid), 1-32 bytes printable ASCII.
+    pub nwid: String,
+    /// WPA passphrase (wpakey), 8-63 bytes printable ASCII.
+    pub wpakey: String,
+    /// Channel number.
+    pub chan: u16,
+    /// e.g. "11n" (`ifconfig ... mode 11n`); omit for the card default.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Set mediaopt hostap (access point mode). Default true — this
+    /// section exists to run an AP.
+    #[serde(default = "yes")]
+    pub hostap: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -359,6 +399,32 @@ impl Config {
             if name.is_empty() || name.len() > 15 || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
                 return Err(format!("invalid interface name {:?}", name));
             }
+            if icfg.dhcp && !icfg.ips.is_empty() {
+                return Err(format!(
+                    "interfaces.{}: dhcp = true requires empty ips (the DHCP address is volatile and owned by dhcpleased)",
+                    name
+                ));
+            }
+            if let Some(w) = &icfg.wireless {
+                let nwid_ok = !w.nwid.is_empty()
+                    && w.nwid.len() <= 32
+                    && w.nwid.chars().all(|c| c.is_ascii_graphic() || c == ' ');
+                if !nwid_ok {
+                    return Err(format!("interfaces.{}.wireless: bad nwid (1-32 printable bytes)", name));
+                }
+                let key_ok = w.wpakey.len() >= 8 && w.wpakey.len() <= 63 && w.wpakey.chars().all(|c| c.is_ascii_graphic());
+                if !key_ok {
+                    return Err(format!("interfaces.{}.wireless: bad wpakey (8-63 printable bytes)", name));
+                }
+                if w.chan == 0 || w.chan > 255 {
+                    return Err(format!("interfaces.{}.wireless: bad chan {}", name, w.chan));
+                }
+                if let Some(m) = &w.mode {
+                    if m.is_empty() || m.len() > 8 || !m.chars().all(|c| c.is_ascii_alphanumeric()) {
+                        return Err(format!("interfaces.{}.wireless: bad mode {:?}", name, m));
+                    }
+                }
+            }
             for ip in &icfg.ips {
                 if parse_addr_prefix(ip).is_none() {
                     return Err(format!("interfaces.{}: bad address {:?}", name, ip));
@@ -607,6 +673,22 @@ impl Config {
                 }
             }
         }
+        if !self.sysctl.is_empty() {
+            for (name, value) in &self.sysctl {
+                // The adapter resolves names to mibs from a curated
+                // whitelist (see src/sys.rs sysctl_ffi::SUPPORTED for
+                // the rationale: OpenBSD has no sysctlnametomib(3)).
+                if !crate::sys::is_supported(name) {
+                    return Err(format!(
+                        "sysctl: {:?} is not in omnid's supported router knob set (see DESIGN.md)",
+                        name
+                    ));
+                }
+                if value.is_empty() || value.len() > 20 || !value.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(format!("sysctl {}: bad numeric value {:?}", name, value));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -625,6 +707,7 @@ impl Config {
             wireguard: BTreeMap::new(),
             dhcpd: None,
             unbound: None,
+            sysctl: BTreeMap::new(),
         }
     }
 }
@@ -758,6 +841,62 @@ mod tests {
         // disabled + empty is fine
         let c = Config::parse("[unbound]\nenabled = false\n").unwrap();
         c.check().unwrap();
+    }
+
+    // ---- v0.6: sysctl, dhcp ifaces, wireless ----
+
+    #[test]
+    fn sysctl_validation() {
+        let c = Config::parse("[sysctl]\n\"net.inet.ip.forwarding\" = \"1\"\n").unwrap();
+        c.check().unwrap();
+        assert_eq!(c.sysctl["net.inet.ip.forwarding"], "1");
+        // injection-shaped name
+        let c = Config::parse("[sysctl]\n\"net.inet.ip.forwarding;reboot\" = \"1\"\n").unwrap();
+        assert!(c.check().is_err());
+        // non-numeric value
+        let c = Config::parse("[sysctl]\n\"net.inet.ip.forwarding\" = \"yes\"\n").unwrap();
+        assert!(c.check().is_err());
+        // single label
+        let c = Config::parse("[sysctl]\n\"kern\" = \"1\"\n").unwrap();
+        assert!(c.check().is_err());
+        // empty label
+        let c = Config::parse("[sysctl]\n\"net..forwarding\" = \"1\"\n").unwrap();
+        assert!(c.check().is_err());
+    }
+
+    #[test]
+    fn dhcp_iface_validation() {
+        let c = Config::parse("[interfaces.em0]\ndhcp = true\nup = true\n").unwrap();
+        c.check().unwrap();
+        assert!(c.interfaces["em0"].dhcp);
+        // dhcp with static ips is contradictory
+        let c = Config::parse("[interfaces.em0]\ndhcp = true\nips = [\"10.0.0.1/24\"]\n").unwrap();
+        assert!(c.check().is_err());
+    }
+
+    #[test]
+    fn wireless_validation() {
+        let c = Config::parse(
+            "[interfaces.athn0]\nips = [\"192.168.2.1/24\"]\nup = true\n\n[interfaces.athn0.wireless]\nnwid = \"AccessPointName\"\nwpakey = \"VeryLongPassword\"\nchan = 1\nmode = \"11n\"\n",
+        )
+        .unwrap();
+        c.check().unwrap();
+        let w = c.interfaces["athn0"].wireless.as_ref().unwrap();
+        assert_eq!(w.nwid, "AccessPointName");
+        assert!(w.hostap); // default
+        assert_eq!(w.chan, 1);
+        // short wpakey
+        let t = "[interfaces.athn0]\n[interfaces.athn0.wireless]\nnwid = \"x\"\nwpakey = \"short\"\nchan = 1\n";
+        assert!(Config::parse(t).unwrap().check().is_err());
+        // bad chan
+        let t = "[interfaces.athn0]\n[interfaces.athn0.wireless]\nnwid = \"x\"\nwpakey = \"longenough\"\nchan = 0\n";
+        assert!(Config::parse(t).unwrap().check().is_err());
+        // injection-y mode
+        let t = "[interfaces.athn0]\n[interfaces.athn0.wireless]\nnwid = \"x\"\nwpakey = \"longenough\"\nchan = 1\nmode = \"11n mediaopt\"\n";
+        assert!(Config::parse(t).unwrap().check().is_err());
+        // hostap can be turned off explicitly
+        let t = "[interfaces.athn0]\n[interfaces.athn0.wireless]\nnwid = \"x\"\nwpakey = \"longenough\"\nchan = 1\nhostap = false\n";
+        Config::parse(t).unwrap().check().unwrap();
     }
 
     #[test]

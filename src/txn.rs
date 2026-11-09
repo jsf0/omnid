@@ -64,12 +64,32 @@ pub fn unbound_boot_artifact(store: &Store) -> std::path::PathBuf {
     store.artifacts.join(adapters::unbound::ARTIFACT_NAME)
 }
 
+pub fn sysctl_boot_artifact(store: &Store) -> std::path::PathBuf {
+    store.artifacts.join(adapters::sysctl::ARTIFACT_NAME)
+}
+
+pub fn dhcpleased_artifact(store: &Store) -> std::path::PathBuf {
+    store.artifacts.join(adapters::resolver::DHCPLEASED_ARTIFACT_NAME)
+}
+
+pub fn resolv_artifact(store: &Store) -> std::path::PathBuf {
+    store.artifacts.join(adapters::resolver::RESOLV_ARTIFACT_NAME)
+}
+
+pub fn resolv_seed(store: &Store) -> std::path::PathBuf {
+    store.artifacts.join(adapters::resolver::RESOLV_SEED_NAME)
+}
+
 fn store_paths(store: &Store) -> adapters::StorePaths {
     adapters::StorePaths {
         artifacts: store.artifacts.clone(),
         boot_artifact: boot_artifact(store),
         dhcpd_boot_artifact: dhcpd_boot_artifact(store),
         unbound_boot_artifact: unbound_boot_artifact(store),
+        sysctl_boot_artifact: sysctl_boot_artifact(store),
+        dhcpleased_artifact: dhcpleased_artifact(store),
+        resolv_artifact: resolv_artifact(store),
+        resolv_seed: resolv_seed(store),
     }
 }
 
@@ -526,8 +546,10 @@ pub fn status(store: &Store) -> Value {
                 arr_nonempty("interfaces"),
                 arr_nonempty("wireguard"),
                 arr_nonempty("routes"),
+                arr_nonempty("sysctl"),
                 arr_nonempty("dhcpd"),
                 arr_nonempty("unbound"),
+                arr_nonempty("resolver"),
             )
         });
     json!({
@@ -542,11 +564,13 @@ pub fn status(store: &Store) -> Value {
             _ => true,
         },
         "state_matches_live": matches,
-        "iface_drift": drift.as_ref().map(|(i, _, _, _, _)| *i).unwrap_or(false),
-        "wg_drift": drift.as_ref().map(|(_, w, _, _, _)| *w).unwrap_or(false),
-        "route_drift": drift.as_ref().map(|(_, _, r, _, _)| *r).unwrap_or(false),
-        "dhcpd_drift": drift.as_ref().map(|(_, _, _, d, _)| *d).unwrap_or(false),
-        "unbound_drift": drift.as_ref().map(|(_, _, _, _, u)| *u).unwrap_or(false),
+        "iface_drift": drift.as_ref().map(|(i, _, _, _, _, _, _)| *i).unwrap_or(false),
+        "wg_drift": drift.as_ref().map(|(_, w, _, _, _, _, _)| *w).unwrap_or(false),
+        "route_drift": drift.as_ref().map(|(_, _, r, _, _, _, _)| *r).unwrap_or(false),
+        "sysctl_drift": drift.as_ref().map(|(_, _, _, s, _, _, _)| *s).unwrap_or(false),
+        "dhcpd_drift": drift.as_ref().map(|(_, _, _, _, d, _, _)| *d).unwrap_or(false),
+        "unbound_drift": drift.as_ref().map(|(_, _, _, _, _, u, _)| *u).unwrap_or(false),
+        "resolver_drift": drift.as_ref().map(|(_, _, _, _, _, _, r)| *r).unwrap_or(false),
         "pending": pending.map(|p| json!({
             "txn_id": p.txn_id,
             "deadline": p.deadline,
@@ -618,31 +642,37 @@ pub fn audit(store: &Store, fix: bool) -> Value {
         let iface_drift = drift_flag("interfaces");
         let wg_drift = drift_flag("wireguard");
         let route_drift = drift_flag("routes");
+        let sysctl_drift = drift_flag("sysctl");
         let dhcpd_drift = drift_flag("dhcpd");
         let unbound_drift = drift_flag("unbound");
+        let resolver_drift = drift_flag("resolver");
 
         let any_drift = file_drift
             || running_drift
             || iface_drift
             || wg_drift
             || route_drift
+            || sysctl_drift
             || dhcpd_drift
-            || unbound_drift;
+            || unbound_drift
+            || resolver_drift;
         if fix && any_drift {
             sys::syslog(5, "audit --fix: re-deploying committed config");
             return match repair_locked(store) {
                 Ok(v) => json!({"ok": true, "file_drift": file_drift, "running_drift": running_drift,
                                 "iface_drift": iface_drift, "wg_drift": wg_drift,
-                                "route_drift": route_drift, "dhcpd_drift": dhcpd_drift,
-                                "unbound_drift": unbound_drift,
+                                "route_drift": route_drift, "sysctl_drift": sysctl_drift,
+                                "dhcpd_drift": dhcpd_drift, "unbound_drift": unbound_drift,
+                                "resolver_drift": resolver_drift,
                                 "adapters": adapter_drift, "fixed": v}),
                 Err(e) => errv("repair", &e),
             };
         }
         json!({"ok": true, "file_drift": file_drift, "running_drift": running_drift,
                "iface_drift": iface_drift, "wg_drift": wg_drift,
-               "route_drift": route_drift, "dhcpd_drift": dhcpd_drift,
-               "unbound_drift": unbound_drift,
+               "route_drift": route_drift, "sysctl_drift": sysctl_drift,
+               "dhcpd_drift": dhcpd_drift, "unbound_drift": unbound_drift,
+               "resolver_drift": resolver_drift,
                "adapters": adapter_drift, "fixed": false})
     });
     match inner {

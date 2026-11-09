@@ -15,27 +15,35 @@ use serde_json::{json, Value};
 
 pub mod dhcpd;
 pub mod iface;
+pub mod resolver;
 pub mod route;
+pub mod sysctl;
 pub mod unbound;
 pub mod wg;
 
 // pf stays in src/pf.rs (v0.1 layout) and is treated as the fourth adapter.
 
-/// Dependency-ordered apply: interfaces -> wireguard -> routes -> pf
-/// -> dhcpd -> unbound. WireGuard parameters go on interfaces the
-/// interfaces adapter just ensured; dhcpd and unbound go last because
-/// they need their listen interfaces to exist and carry the
-/// least-critical failure domains (brief LAN service outages are
-/// survivable; a missing route or firewall hole may not be).
-/// `old` is the config the system most recently reflected (committed
-/// config for a commit; the failed candidate when reverting a failure).
+/// Dependency-ordered apply: sysctl -> interfaces -> wireguard ->
+/// routes -> pf -> dhcpd -> unbound -> resolver (v0.6). Sysctls (like
+/// ip forwarding) go first so the router is a router before anything
+/// else lands; the resolver goes last because it points the box at
+/// unbound, which must already be running.
 pub fn apply(cfg: &Config, old: &Config, txn_id: &str, store_paths: &StorePaths) -> Result<(), String> {
+    sysctl::apply(cfg, old, &store_paths.sysctl_boot_artifact)?;
     iface::apply(cfg, old)?;
     wg::apply(cfg, old)?;
     route::apply(cfg, old)?;
     crate::pf::apply_cfg(cfg, txn_id, &store_paths.artifacts, &store_paths.boot_artifact)?;
     dhcpd::apply(cfg, old, txn_id, &store_paths.artifacts, &store_paths.dhcpd_boot_artifact)?;
     unbound::apply(cfg, old, txn_id, &store_paths.artifacts, &store_paths.unbound_boot_artifact)?;
+    resolver::apply(
+        cfg,
+        old,
+        &store_paths.artifacts,
+        &store_paths.dhcpleased_artifact,
+        &store_paths.resolv_artifact,
+        &store_paths.resolv_seed,
+    )?;
     Ok(())
 }
 
@@ -44,6 +52,8 @@ pub fn validate(cfg: &Config, tmp_dir: &std::path::Path) -> Result<(), String> {
     iface::validate(cfg)?;
     wg::validate(cfg)?;
     route::validate(cfg)?;
+    sysctl::validate(cfg)?;
+    resolver::validate(cfg)?;
     let text = crate::pf::generate(cfg, "validate00");
     crate::pf::validate(&text, tmp_dir)?;
     dhcpd::validate(cfg, tmp_dir)?;
@@ -56,9 +66,11 @@ pub fn verify(cfg: &Config, txn_id: &str, store_paths: &StorePaths) -> Result<()
     iface::verify(cfg)?;
     wg::verify(cfg)?;
     route::verify(cfg)?;
+    sysctl::verify(cfg, &store_paths.sysctl_boot_artifact)?;
     crate::pf::verify(txn_id)?;
     dhcpd::verify(cfg, &store_paths.dhcpd_boot_artifact)?;
     unbound::verify(cfg, &store_paths.unbound_boot_artifact)?;
+    resolver::verify(cfg, &store_paths.dhcpleased_artifact, &store_paths.resolv_seed)?;
     Ok(())
 }
 
@@ -122,6 +134,12 @@ pub fn combined_hash_universe(
         "unbound",
         unbound::state_line(&store_paths.unbound_boot_artifact)?
     ));
+    s.push_str(&format!(
+        "{}={}\n",
+        "sysctl",
+        sysctl::state_line(&store_paths.sysctl_boot_artifact)?
+    ));
+    s.push_str(&format!("{}={}\n", "resolver", resolver::state_line()?));
     Ok(crate::sys::sha256_hex(&s))
 }
 
@@ -136,8 +154,10 @@ pub fn drift_report(cfg: &Config, old: &Config, store_paths: &StorePaths) -> Val
         "interfaces": iface::drift(cfg, old),
         "wireguard": wg::drift(cfg, old),
         "routes": route::drift(cfg, old),
+        "sysctl": sysctl::drift(cfg, &store_paths.sysctl_boot_artifact),
         "dhcpd": dhcpd::drift(cfg, old, &store_paths.dhcpd_boot_artifact),
         "unbound": unbound::drift(cfg, old, &store_paths.unbound_boot_artifact),
+        "resolver": resolver::drift(cfg, &store_paths.dhcpleased_artifact, &store_paths.resolv_seed),
     })
 }
 
@@ -147,4 +167,8 @@ pub struct StorePaths {
     pub boot_artifact: std::path::PathBuf,
     pub dhcpd_boot_artifact: std::path::PathBuf,
     pub unbound_boot_artifact: std::path::PathBuf,
+    pub sysctl_boot_artifact: std::path::PathBuf,
+    pub dhcpleased_artifact: std::path::PathBuf,
+    pub resolv_artifact: std::path::PathBuf,
+    pub resolv_seed: std::path::PathBuf,
 }

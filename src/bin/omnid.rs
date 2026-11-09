@@ -178,8 +178,10 @@ fn print_ok(op: &str, resp: &Value) {
             println!("iface drift   : {}", resp.get("iface_drift").and_then(|v| v.as_bool()).unwrap_or(false));
             println!("wg drift      : {}", resp.get("wg_drift").and_then(|v| v.as_bool()).unwrap_or(false));
             println!("route drift   : {}", resp.get("route_drift").and_then(|v| v.as_bool()).unwrap_or(false));
-            println!("dhcpd drift   : {}", resp.get("dhcpd_drift").and_then(|v| v.as_bool()).unwrap_or(false));
-            println!("unbound drift : {}", resp.get("unbound_drift").and_then(|v| v.as_bool()).unwrap_or(false));
+            println!("sysctl drift : {}", resp.get("sysctl_drift").and_then(|v| v.as_bool()).unwrap_or(false));
+            println!("dhcpd drift  : {}", resp.get("dhcpd_drift").and_then(|v| v.as_bool()).unwrap_or(false));
+            println!("unbound drift: {}", resp.get("unbound_drift").and_then(|v| v.as_bool()).unwrap_or(false));
+            println!("resolv drift : {}", resp.get("resolver_drift").and_then(|v| v.as_bool()).unwrap_or(false));
             if let Some(a) = resp.get("adapters") {
                 if let Some(arr) = a.get("interfaces").and_then(|v| v.as_array()) {
                     for e in arr {

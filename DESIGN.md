@@ -1,12 +1,12 @@
-# omnid — design (v0.5)
+# omnid — design (v0.6)
 
 A transactional, unified control plane for OpenBSD: one canonical config
 file, atomic works-or-reverts commits, health-verified applies, verified
 rollback with an escalation ladder, continuous drift enforcement
 (kqueue watcher + audit), adapters for pf, interfaces, static
-routes, WireGuard, the DHCP server and the DNS forwarder, and
-OpenSSH-style privilege separation. `mgd`-shaped, built on OpenBSD
-primitives.
+routes, WireGuard, the DHCP server, the DNS forwarder, kernel sysctls,
+and the box resolver, and OpenSSH-style privilege separation.
+`mgd`-shaped, built on OpenBSD primitives.
 
 ## The five requirements (from the product discussion, Nov 2026)
 
@@ -96,18 +96,37 @@ Three processes, arranged around the key OpenBSD semantics that **pledge
 and unveil are inherited across `fork()` and can only be tightened**:
 
 ```
-supervisor (root, unpledged; only fork/waitpid/reap)
-└─ server-parent (root; forked from clean supervisor, THEN pledged)
-    pledged: stdio rpath wpath cpath exec proc inet route unix
-             ps sendfd id getpw dns
-    unveil:  /dev/pf, /dev/null, /var/db (rwc), /var/empty,
-             /var/unbound are the writable/create-reachable paths;
-             artifacts are read-only
-└─ child (_omnid user; forked from clean server-parent, THEN hardened)
-    pledged: stdio rpath wpath cpath unix flock fattr
-             — NO exec, NO inet, NO route
-    unveil:  only /etc/omnid and /var/omnid (plus /dev/null, /dev/log)
+supervisor (root, unpledged; forks, waits, tears down)
+├─ server-parent (root; forked from clean supervisor, THEN pledged)
+│   pledged: stdio rpath wpath cpath exec proc inet route unix
+│            ps sendfd id getpw dns
+│   unveil:  /dev/pf, /dev/null, /var/db (rwc), /var/empty,
+│            /var/unbound, /etc/resolv.conf are the only
+│            writable/create-reachable paths; artifacts read-only
+│   ├─ child (_omnid user; forked from clean server-parent, THEN hardened)
+│   │   pledged: stdio rpath wpath cpath unix flock fattr
+│   │            — NO exec, NO inet, NO route
+│   │   unveil:  only /etc/omnid and /var/omnid (plus /dev/null, /dev/log)
+│   └─ (socketpair to child; the CHILD's fd to the sysctl-setter is
+│       closed in the child branch of the fork — it must never have a
+│       direct channel past the parent)
+└─ sysctl-setter (root, unpledged; forked from clean supervisor)
+    serves ONLY the curated knob whitelist over its own socketpair
+    with the server-parent, re-validating every request (it trusts
+    nothing, not even the pledged parent)
 ```
+
+**Why the setter exists (v0.6):** kern_pledge.c `pledge_sysctl()`
+rejects **every** sysctl(2) write (and every read outside a few
+kern/vm mibs) from any pledged process, so the pledged parent cannot
+set `net.inet.ip.forwarding` in-process. The alternatives are worse:
+exec'ing sysctl(8) would force granting the parent `/dev` "r"
+(sysctl(8) self-unveils /dev, and exec'd children inherit the parent's
+veil) — raw-device reads, a real capability escalation. The setter's
+attack surface is bounded to the six whitelisted knobs with numeric
+values — exactly the parent's charter as a router control plane. It
+exits on socket EOF (parent death), so rcctl stop never orphans it,
+and the supervisor tears it down with each generation.
 
 **Why the tree is shaped this way:** the child is forked from the
 server-parent *before* the parent pledges/unveils — a child forked from
@@ -233,6 +252,34 @@ routes -> pf -> dhcpd** (v0.4).
   `local-zone ... static` + `local-data` A records with the zone
   derived from each record's last two labels. Same absent/false/
   removed semantics as dhcpd.
+- **Kernel sysctls** (`[sysctl]`, v0.6): curated router-knob whitelist
+  (`net.inet.ip.forwarding`, `net.inet.ip.redirect`,
+  `net.inet.icmp.{bmcastecho,errppslimit,rediraccept,tstamprepl}`).
+  Values are set by the unpledged sysctl-setter (below) and verified
+  by read-back (which also feeds the combined hash). Boot persistence
+  via the `/etc/sysctl.conf` symlink artifact (rc applies it before
+  netstart). Managed-subset: an empty section never touches the
+  installer-seeded artifact; knobs removed from the config keep their
+  runtime value until reboot, but the regenerated artifact restores
+  the kernel default at the next boot.
+- **Resolver** (v0.6): `/etc/dhcpleased.conf` artifact (symlink, the
+  pf pattern) gains `interface <if> { ignore dns }` for every
+  `dhcp = true` interface, so WAN leases never propose upstream
+  resolvers to resolvd. `/etc/resolv.conf` is managed IN PLACE by the
+  parent (not a symlink — resolvd(8) renames over the path, which
+  would destroy a symlink; the parent's file-level unveil matches by
+  terminal NAME in kern_unveil.c, so reads/writes survive resolvd's
+  renames): while `[unbound]` is enabled it leads with
+  `nameserver 127.0.0.1`, and verification requires the desired
+  content as a PREFIX (resolvd may legitimately keep learned entries
+  below user-managed lines on boxes whose WAN is not omnid-managed);
+  when unbound is unmanaged/disabled, the installer-saved operator
+  copy is restored. dhcpleased's lifecycle belongs to rc (it is started
+  unconditionally before the network; omnid never starts/stops it —
+  exec'ing dhcpleased from the parent would require granting
+  /dev/bpf, a raw-packet-capture device, which is deliberately not
+  done). A dhcpleased.conf change therefore applies at the next
+  dhcpleased restart — normally a boot.
 
 **Combined state hash**: the snapshot used for verified reverts hashes
 the pf ruleset dump (marker-filtered) plus the parsed state of every
@@ -337,7 +384,7 @@ recorded so later versions do not rediscover them:
   and content-check every cycle; content comparison (not events) is
   the real drift detector, and the daemon's own writes compare equal.
 
-## Deliberately NOT in v0.5
+## Deliberately NOT in v0.6
 
 - rdomain management
 - wg endpoint hostnames (IPv4 literal endpoints only for now —
@@ -347,6 +394,10 @@ recorded so later versions do not rediscover them:
   upstreams — both need files/keys outside the chroot that the
   generated config currently omits; the operator's own artifact
   extension or a later version can add them
+- sysctl knobs outside the curated whitelist (adding one = adding a
+  mib constant to sysctl_ffi::SUPPORTED with kernel-header provenance;
+  arbitrary-name sysctl writes are impossible under pledge)
+- wireless MAC-based interface renaming / hostap bridges
 - bgpd/iked adapters (imsg/`*ctl` live push for minimal-action applies)
 - YANG/OpenConfig, gNMI northbound, HA config sync
 - supervisor is unpledged (documented compromise: it only forks, reaps,
@@ -384,6 +435,29 @@ they are never rediscovered)
   names via getaddrinfo, which makes it a better validator than
   expected — but means configtest variants must omit interfaces that
   only later apply steps will create.
+- **pledge_sysctl() rejects EVERY sysctl(2) write** (kern_pledge.c:
+  `if (new) return pledge_fail(...)`) and every read outside a small
+  kern/vm/ps mib allowlist — [SYS_sysctl] = PLEDGE_STDIO is only the
+  syscall gate; the mib filter is separate and stricter. No pledged
+  process can set net.inet.* knobs. sysctl(8) is not exec'able from a
+  pledged parent either: it self-unveils `/dev` "r" (raw-device reads)
+  and /var/run/dev.db. Solution: the unpledged sysctl-setter process
+  (see the process tree above).
+- **resolv.conf cannot be a symlink**: resolvd(8) regenerates it by
+  writing resolv.conf.new and RENAMING over the path — rename replaces
+  the symlink with a regular file. But it replays all user-managed
+  lines (anything without its `# resolvd:` markers) on every regen.
+  Manage resolv.conf in place with a file-level unveil —
+  kern_unveil.c matches the terminal component BY NAME within the
+  parent directory (unveil_namelookup), so the permission survives
+  resolvd's renames. (A file-level unveil on a SYMLINK path resolves
+  to the TARGET — do not combine the two.)
+- **dhcpleased lifecycle belongs to rc**: it starts unconditionally
+  before the network (`start_daemon slaacd dhcpleased resolvd`) and
+  needs /dev/bpf — exec'ing it from the parent would grant raw packet
+  capture. Manage its config artifact (symlink — nothing renames over
+  it), require it to be running, and let a config change apply at the
+  next boot.
 - The rc script carries `# BEFORE: dhcpd unbound` so rcorder(8)
   converges the committed config (including service restarts)
   before the base daemons start at boot.

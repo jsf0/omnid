@@ -86,10 +86,11 @@ pub enum PrivReq {
     /// the managed artifact).
     UnboundStart,
     // ---- v0.6: sysctl, dhcp ifaces, wireless, resolver ----
-    /// Set a numeric kernel sysctl (done in-process via sysctl(2) in
-    /// the parent — see src/sys.rs for why sysctl(8) is not exec'd).
+    /// Set a kernel sysctl. Served by the unpledged sysctl-setter,
+    /// which execs sysctl(8) with a single `name=value` argv — see
+    /// src/sys.rs for why no pledged or veiled process may do this.
     SysctlSet { name: String, value: String },
-    /// Read a numeric sysctl back.
+    /// Read a kernel sysctl back (`sysctl -n <name>`).
     SysctlShow { name: String },
     /// Arm/disarm IPv4 autoconf (dhcpleased) on an interface:
     /// `ifconfig <if> inet autoconf` / `inet -autoconf`.
@@ -176,21 +177,52 @@ pub fn valid_wg_b64_key(s: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Kernel sysctl names: must be in the curated whitelist (the parent
-/// resolves them to hardcoded mibs — see src/sys.rs).
+/// Kernel sysctl names (v0.6.1: arbitrary entries). Since the setter
+/// execs sysctl(8) as the authoritative name resolver, there is no
+/// name whitelist — but the lexical rules are strict so a name can
+/// only ever be ONE argv element of a `name=value` pair:
+/// [a-z0-9._], at least two non-empty dot-separated labels, 1..=64
+/// chars. Existence is checked live at commit time (adapter
+/// validate() reads the knob back through the setter).
 pub fn valid_sysctl_name(s: &str) -> Result<(), String> {
-    if !crate::sys::is_supported(s) {
-        return Err(format!(
-            "sysctl {:?} is not in omnid's supported router knob set",
-            s
-        ));
+    let bad = || format!("bad sysctl name {:?}", s);
+    if s.is_empty() || s.len() > 64 {
+        return Err(bad());
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_'))
+    {
+        return Err(bad());
+    }
+    let labels: Vec<&str> = s.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|l| l.is_empty()) {
+        return Err(bad());
     }
     Ok(())
 }
 
+/// Kernel sysctl values (v0.6.1: validated value strings, no longer
+/// numeric-only — sysctl(8) applies the kernel's own type parsing).
+/// Same argv-injection discipline as descriptions, plus two sysctl-
+/// specific rules: no '=' (so the `name=value` split is unambiguous)
+/// and no spaces (the /etc/sysctl.conf artifact must apply IDENTICALLY
+/// via `sysctl -f` at boot and via `sysctl name=value` live — a value
+/// that survives one path but not the other would break the boot-
+/// parity contract).
 pub fn valid_sysctl_value(s: &str) -> Result<(), String> {
-    if s.is_empty() || s.len() > 20 || !s.chars().all(|c| c.is_ascii_digit()) {
-        return Err(format!("bad sysctl value {:?}", s));
+    let bad = |why: &str| format!("bad sysctl value {:?} ({})", s, why);
+    if s.is_empty() || s.len() > 128 {
+        return Err(bad("want 1..=128 bytes"));
+    }
+    if s.starts_with('-') {
+        return Err(bad("no leading dash"));
+    }
+    if s.contains('=') {
+        return Err(bad("no '=' inside values"));
+    }
+    if !s.chars().all(|c| c.is_ascii_graphic()) {
+        return Err(bad("printable ASCII only, no spaces"));
     }
     Ok(())
 }
@@ -715,12 +747,22 @@ mod tests {
 
     #[test]
     fn v06_requests() {
-        // sysctl
+        // sysctl (v0.6.1: arbitrary lexically-valid knobs and value
+        // strings — existence is checked live, not structurally)
         assert!(validate(&PrivReq::SysctlSet { name: "net.inet.ip.forwarding".into(), value: "1".into() }).is_ok());
+        assert!(validate(&PrivReq::SysctlSet { name: "kern.somaxconn".into(), value: "512".into() }).is_ok());
+        assert!(validate(&PrivReq::SysctlSet { name: "kern.hostname".into(), value: "r1.example.com".into() }).is_ok());
+        assert!(validate(&PrivReq::SysctlSet { name: "net.inet.ip.forwarding".into(), value: "yes".into() }).is_ok());
+        // injection-shaped name / value
         assert!(validate(&PrivReq::SysctlSet { name: "net.inet.ip.forwarding;reboot".into(), value: "1".into() }).is_err());
-        assert!(validate(&PrivReq::SysctlSet { name: "net.inet.ip.forwarding".into(), value: "yes".into() }).is_err());
+        assert!(validate(&PrivReq::SysctlSet { name: "net.inet.ip.forwarding".into(), value: "-1".into() }).is_err());
+        assert!(validate(&PrivReq::SysctlSet { name: "net.inet.ip.forwarding".into(), value: "a=b".into() }).is_err());
+        assert!(validate(&PrivReq::SysctlSet { name: "net.inet.ip.forwarding".into(), value: "a b".into() }).is_err());
+        // structure: single label, empty label
         assert!(validate(&PrivReq::SysctlSet { name: "kern".into(), value: "1".into() }).is_err());
+        assert!(validate(&PrivReq::SysctlSet { name: "net.inet..forwarding".into(), value: "1".into() }).is_err());
         assert!(validate(&PrivReq::SysctlShow { name: "net.inet.icmp.rediraccept".into() }).is_ok());
+        assert!(validate(&PrivReq::SysctlShow { name: "hw.setperf".into() }).is_ok());
         // autoconf
         assert!(validate(&PrivReq::IfAutoconf { iface: "em0".into(), on: true }).is_ok());
         assert!(validate(&PrivReq::IfAutoconf { iface: "em0;rm".into(), on: true }).is_err());

@@ -572,7 +572,7 @@ if pgrep -x unbound >/dev/null; then bad "unbound running after section removal"
 if ifconfig vether0 >/dev/null 2>&1; then bad "vether0 not destroyed"; else ok "vether0 destroyed"; fi
 
 echo
-echo "== T21: sysctl adapter (v0.6) =="
+echo "== T21: sysctl adapter (v0.6.1: arbitrary entries) =="
 cat > $TDIR/csys1.toml <<EOF
 [firewall]
 rules = ["block all", "pass out keep state"]
@@ -586,33 +586,100 @@ $OMNID load $TDIR/csys1.toml >/dev/null && $OMNID commit --comment "T21 sysctl f
 grep -q "^net.inet.ip.forwarding=1$" /etc/sysctl.conf && ok "/etc/sysctl.conf symlink serves the artifact" || bad "sysctl.conf artifact wrong"
 AUD=$($OMNID audit)
 echo "$AUD" | grep -q "sysctl drift : false" && ok "audit clean for sysctl" || bad "sysctl drift dirty ($AUD)"
-# out-of-whitelist knob rejected at LOAD (structural: no mib mapping)
+
+# v0.6.1: a NON-curated knob (no hardcoded mib anywhere in omnid) —
+# the setter execs sysctl(8), which resolves the name itself.
+SOMAXCONN_ORIG=$(sysctl -n kern.somaxconn)
+cat > $TDIR/csys1b.toml <<EOF
+[firewall]
+rules = ["block all", "pass out keep state"]
+
+[sysctl]
+"net.inet.ip.forwarding" = "1"
+"kern.somaxconn" = "512"
+EOF
+$OMNID load $TDIR/csys1b.toml >/dev/null && $OMNID commit --comment "T21b arbitrary knob kern.somaxconn" >/dev/null \
+    && ok "commit with arbitrary (non-curated) knob ok" || bad "commit with arbitrary knob failed"
+[ "$(sysctl -n kern.somaxconn)" = "512" ] && ok "kern.somaxconn = 512 live (setter exec'd sysctl(8))" || bad "kern.somaxconn not set"
+grep -q "^kern.somaxconn=512$" /etc/sysctl.conf && ok "artifact carries the arbitrary knob (boot parity)" || bad "artifact missing arbitrary knob"
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "sysctl drift : false" && ok "audit clean with arbitrary knob" || bad "sysctl drift dirty after arbitrary knob ($AUD)"
+
+# unknown knob: lexically valid, so it passes load — but the live
+# existence check at commit time rejects it before anything is set.
 cat > $TDIR/csys2.toml <<EOF
 [firewall]
 rules = ["block all", "pass out keep state"]
 
 [sysctl]
+"net.inet.ip.forwarding" = "1"
 "net.inet.ip.bogus.knob" = "1"
 EOF
 if $OMNID load $TDIR/csys2.toml >/dev/null 2>&1; then
-    bad "load with non-whitelisted sysctl should fail"
+    ok "load with unknown sysctl passes (lexical check only; existence is live)"
 else
-    ok "non-whitelisted sysctl rejected at load (no mib mapping)"
+    bad "load with lexically-valid unknown sysctl should pass"
 fi
-# After a rejected load the candidate is unchanged (still csys1), so a
-# commit re-applies the LAST VALID candidate — success is correct; the
-# point is that the bogus knob never reaches the system.
-if $OMNID commit --comment "T21b after rejected load" >/dev/null 2>&1; then
-    ok "commit after rejected load re-applies the previous valid candidate"
+if $OMNID commit --comment "T21c bogus knob" >/dev/null 2>&1; then
+    bad "commit with unknown sysctl should fail (no such knob)"
 else
-    bad "commit after rejected load failed unexpectedly"
+    ok "unknown sysctl rejected at commit (live existence check)"
 fi
-[ "$(sysctl -n net.inet.ip.forwarding)" = "1" ] && ok "live value unchanged by rejected config" || bad "rejected config changed live sysctl"
+[ "$(sysctl -n net.inet.ip.forwarding)" = "1" ] && ok "live value unchanged by rejected commit" || bad "rejected commit changed live sysctl"
 if sysctl net.inet.ip.bogus.knob 2>/dev/null | grep -q "bogus"; then
     bad "bogus knob somehow exists"
 else
     ok "bogus knob was never created"
 fi
+
+# lexical garbage IS structural: rejected at load time
+cat > $TDIR/csys3.toml <<EOF
+[firewall]
+rules = ["block all", "pass out keep state"]
+
+[sysctl]
+"net.inet..bogus" = "1"
+EOF
+if $OMNID load $TDIR/csys3.toml >/dev/null 2>&1; then
+    bad "load with lexically-invalid sysctl name should fail"
+else
+    ok "lexically-invalid sysctl name rejected at load"
+fi
+cat > $TDIR/csys4.toml <<EOF
+[firewall]
+rules = ["block all", "pass out keep state"]
+
+[sysctl]
+"kern.hostname" = "a=b"
+EOF
+if $OMNID load $TDIR/csys4.toml >/dev/null 2>&1; then
+    bad "load with '=' inside a sysctl value should fail"
+else
+    ok "'=' inside sysctl value rejected at load (unambiguous name=value)"
+fi
+cat > $TDIR/csys5.toml <<EOF
+[firewall]
+rules = ["block all", "pass out keep state"]
+
+[sysctl]
+"net.inet.ip.forwarding" = "-1"
+EOF
+if $OMNID load $TDIR/csys5.toml >/dev/null 2>&1; then
+    bad "load with leading-dash sysctl value should fail"
+else
+    ok "leading-dash sysctl value rejected at load (argv discipline)"
+fi
+
+# teardown: drop the arbitrary knob. Managed-subset contract: the
+# runtime value would keep until reboot, so restore it by hand (as
+# root, via raw sysctl(8) — the same tool the setter would exec) and
+# verify the audit is clean again.
+$OMNID load $TDIR/csys1.toml >/dev/null && $OMNID commit --comment "T21 teardown drop somaxconn" >/dev/null \
+    && ok "teardown commit (drop arbitrary knob) ok" || bad "teardown commit failed"
+grep -q "^kern.somaxconn=" /etc/sysctl.conf && bad "artifact still sets somaxconn after removal" || ok "artifact regenerated without the removed knob"
+sysctl kern.somaxconn=$SOMAXCONN_ORIG >/dev/null
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "sysctl drift : false" && ok "audit clean after teardown" || bad "sysctl drift dirty after teardown ($AUD)"
 
 echo
 echo "== T22: dhcp interface + dhcpleased.conf (v0.6) =="

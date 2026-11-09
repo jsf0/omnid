@@ -1,15 +1,18 @@
-//! Kernel sysctl adapter (v0.6).
+//! Kernel sysctl adapter (v0.6; arbitrary entries since v0.6.1).
 //!
 //! Managed knobs, keyed by dotted name. The runtime values are set
-//! via the parent (in-process sysctl(2) — see src/sys.rs for why
-//! sysctl(8) is never exec'd) and verified by reading them back,
-//! which also feeds the combined state hash.
+//! by the unpledged sysctl-setter, which execs sysctl(8) — the
+//! authoritative name resolver and type parser (see src/sys.rs for
+//! why no pledged or veiled process may do this) — and verified by
+//! reading them back, which also feeds the combined state hash.
 //!
 //! Boot persistence follows the pf pattern: /etc/sysctl.conf is a
 //! symlink to the managed artifact (/var/omnid/artifacts/sysctl.conf),
 //! seeded at install time from the operator's existing file. rc runs
 //! `sysctl -f /etc/sysctl.conf` before netstart, so boot parity holds
-//! from the very first boot after install.
+//! from the very first boot after install — and because BOTH paths
+//! go through sysctl(8), live and boot accept exactly the same set
+//! of knobs.
 //!
 //! Managed-subset semantics: an EMPTY `[sysctl]` section means the
 //! adapter is inactive and the artifact (the installer seed) is left
@@ -48,12 +51,14 @@ pub fn get(name: &str) -> Result<Option<String>, String> {
     ops::get().sysctl_show(name)
 }
 
-/// Validate: every configured knob must exist (live check through the
-/// parent) and hold a value omnid can write (integer widths only).
+/// Validate: every configured knob must exist and read back through
+/// the RPC surface (live check; the setter applies sysctl(8)'s own
+/// unknown-name errors). This is the commit-time existence gate —
+/// the structural model check only enforces the lexical rules.
 pub fn validate(cfg: &Config) -> Result<(), String> {
     for name in cfg.sysctl.keys() {
         if get(name)?.is_none() {
-            return Err(format!("sysctl {}: no such knob", name));
+            return Err(format!("sysctl {}: no such knob (or not readable)", name));
         }
     }
     Ok(())
@@ -127,14 +132,15 @@ pub fn state_line(boot_artifact: &Path) -> Result<String, String> {
             Some((n, _)) => n,
             None => continue,
         };
-        // The installer seed may contain knobs outside omnid's curated
-        // whitelist (operator's pre-existing sysctl.conf). They are
-        // not omnid's to read through the RPC surface — hash them as
-        // opaque markers so commits never fail on them.
-        let v = if crate::sys::is_supported(name) {
-            get(name)?.unwrap_or_else(|| "<missing>".to_string())
-        } else {
-            "<unmanaged>".to_string()
+        // The artifact may be the INSTALLER SEED (before the section
+        // is ever managed), which can contain names outside omnid's
+        // lexical rules or knobs the RPC surface refuses. Hash those
+        // as opaque markers so commits never die on operator seed
+        // content; every omnid-managed knob is read back for real.
+        let v = match get(name) {
+            Ok(Some(v)) => v,
+            Ok(None) => "<missing>".to_string(),
+            Err(_) => "<unmanaged>".to_string(),
         };
         parts.push(format!("{}={}", name, v));
     }
@@ -188,14 +194,21 @@ mod tests {
     }
 
     #[test]
-    fn whitelist_enforced_by_model_check() {
-        // whitelisted knobs pass
-        let c = Config::parse("[sysctl]\n\"net.inet.icmp.rediraccept\" = \"0\"\n").unwrap();
+    fn lexical_rules_enforced_by_model_check() {
+        // arbitrary (non-curated) knobs pass — v0.6.1
+        let c = Config::parse("[sysctl]\n\"kern.somaxconn\" = \"512\"\n").unwrap();
         c.check().unwrap();
-        // arbitrary well-formed names are rejected (no mib mapping)
-        let c = Config::parse("[sysctl]\n\"kern.rndtest.signatures\" = \"0\"\n").unwrap();
+        let c = Config::parse("[sysctl]\n\"hw.setperf\" = \"99\"\n").unwrap();
+        c.check().unwrap();
+        // string values pass
+        let c = Config::parse("[sysctl]\n\"kern.hostname\" = \"r1.example.com\"\n").unwrap();
+        c.check().unwrap();
+        // lexical garbage is still rejected (structure + charset)
+        let c = Config::parse("[sysctl]\n\"kern.rndtest.signatures;reboot\" = \"0\"\n").unwrap();
         assert!(c.check().is_err());
-        let c = Config::parse("[sysctl]\n\"net.inet.tcp.baddynamic\" = \"0\"\n").unwrap();
+        let c = Config::parse("[sysctl]\n\"net.inet.tcp.baddynamic\" = \"-1\"\n").unwrap();
+        assert!(c.check().is_err());
+        let c = Config::parse("[sysctl]\n\"kern\" = \"1\"\n").unwrap();
         assert!(c.check().is_err());
     }
 }

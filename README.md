@@ -12,9 +12,11 @@ routes** (gateway routes, /32 host routes, interface routes),
 keepalives), **DHCP server** (dhcpd subnets/ranges/options, host
 reservations, with service control), **DNS forwarder** (unbound:
 listen ACLs, upstream forwarders, static LAN records, with service
-control), **kernel sysctls** (curated router-knob whitelist), and the
-**box resolver** (resolv.conf + dhcpleased.conf, so the router itself
-resolves through its own unbound).
+control), **kernel sysctls** (arbitrary entries — any knob sysctl(8)
+can resolve, applied live by the unpledged setter and at boot via the
+managed artifact), and the **box resolver** (resolv.conf +
+dhcpleased.conf, so the router itself resolves through its own
+unbound).
 
 One TOML file turns a fresh OpenBSD box into a fully functional
 router (the OpenBSD FAQ "Building a Router" example in its entirety):
@@ -100,6 +102,7 @@ forwarders = ["9.9.9.9", "1.1.1.1"]
 
 [sysctl]
 "net.inet.ip.forwarding" = "1"
+"kern.somaxconn" = "512"
 EOF
 omnid load /root/edge.toml    # becomes the candidate
 omnid diff                    # see what would change
@@ -170,5 +173,6 @@ or the daemon dies.
   `route`, `sysctl` and `pgrep` that every claim holds — including
   end-to-end WireGuard key agreement against the wg(4) driver,
   interface-route renumber convergence, dhcpd works-or-reverts, unbound
-  restart-only-on-change semantics, sysctl forwarding live + artifact,
-  and resolver convergence with restore-on-unmanage
+  restart-only-on-change semantics, sysctl live + artifact parity
+  (including non-curated knobs like `kern.somaxconn`), and resolver
+  convergence with restore-on-unmanage

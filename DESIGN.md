@@ -111,22 +111,32 @@ supervisor (root, unpledged; forks, waits, tears down)
 │       closed in the child branch of the fork — it must never have a
 │       direct channel past the parent)
 └─ sysctl-setter (root, unpledged; forked from clean supervisor)
-    serves ONLY the curated knob whitelist over its own socketpair
-    with the server-parent, re-validating every request (it trusts
-    nothing, not even the pledged parent)
+    serves sysctl get/set for ANY lexically-valid knob (v0.6.1) over
+    its own socketpair with the server-parent, re-validating every
+    request (it trusts nothing, not even the pledged parent)
 ```
 
 **Why the setter exists (v0.6):** kern_pledge.c `pledge_sysctl()`
 rejects **every** sysctl(2) write (and every read outside a few
 kern/vm mibs) from any pledged process, so the pledged parent cannot
-set `net.inet.ip.forwarding` in-process. The alternatives are worse:
-exec'ing sysctl(8) would force granting the parent `/dev` "r"
-(sysctl(8) self-unveils /dev, and exec'd children inherit the parent's
-veil) — raw-device reads, a real capability escalation. The setter's
-attack surface is bounded to the six whitelisted knobs with numeric
-values — exactly the parent's charter as a router control plane. It
-exits on socket EOF (parent death), so rcctl stop never orphans it,
-and the supervisor tears it down with each generation.
+set `net.inet.ip.forwarding` in-process. Exec'ing sysctl(8) from the
+parent is no better: sysctl(8) self-unveils /dev "r" (and reads
+/var/run/dev.db), and exec'd children inherit the parent's veil —
+raw-device reads, a real capability escalation. The setter is
+unpledged, so v0.6.1 has it exec `/sbin/sysctl` with a single
+`name=value` argv — the authoritative name resolver (OpenBSD has no
+sysctlnametomib(3); sysctl(8)'s name tables are compiled in from the
+kernel headers) and type parser. Its attack surface is bounded by
+the LEXICAL rules (privsep::valid_sysctl_name/value, shared with the
+model and the parent's validator): a name is one argv element of
+`[a-z0-9._]` with ≥2 non-empty labels; a value is printable-ASCII,
+no leading dash, no '=' — the argv-injection discipline, not a knob
+whitelist. Honest threat-model note: this is a marginal expansion of
+power for a compromised parent, which already execs pfctl/ifconfig/
+route; the value is the auditable setter surface, not a hard security
+boundary. The setter exits on socket EOF (parent death), so rcctl
+stop never orphans it, and the supervisor tears it down with each
+generation.
 
 **Why the tree is shaped this way:** the child is forked from the
 server-parent *before* the parent pledges/unveils — a child forked from
@@ -252,13 +262,18 @@ routes -> pf -> dhcpd** (v0.4).
   `local-zone ... static` + `local-data` A records with the zone
   derived from each record's last two labels. Same absent/false/
   removed semantics as dhcpd.
-- **Kernel sysctls** (`[sysctl]`, v0.6): curated router-knob whitelist
-  (`net.inet.ip.forwarding`, `net.inet.ip.redirect`,
-  `net.inet.icmp.{bmcastecho,errppslimit,rediraccept,tstamprepl}`).
-  Values are set by the unpledged sysctl-setter (below) and verified
-  by read-back (which also feeds the combined hash). Boot persistence
-  via the `/etc/sysctl.conf` symlink artifact (rc applies it before
-  netstart). Managed-subset: an empty section never touches the
+- **Kernel sysctls** (`[sysctl]`, v0.6; arbitrary entries since
+  v0.6.1): any knob sysctl(8) can resolve — `hw.setperf`,
+  `kern.somaxconn`, `net.inet.tcp.keepidle`, string knobs like
+  `kern.hostname`, etc. Names/values pass strict lexical rules
+  (structure + charset + argv discipline), and existence is verified
+  live: every knob must read back through the setter at commit time.
+  Values are applied by the unpledged sysctl-setter (below), which
+  execs sysctl(8), and verified by read-back (which also feeds the
+  combined hash). Boot persistence via the `/etc/sysctl.conf` symlink
+  artifact (rc applies it before netstart) — and since BOTH paths go
+  through sysctl(8), live and boot accept exactly the same set of
+  knobs. Managed-subset: an empty section never touches the
   installer-seeded artifact; knobs removed from the config keep their
   runtime value until reboot, but the regenerated artifact restores
   the kernel default at the next boot.
@@ -394,9 +409,8 @@ recorded so later versions do not rediscover them:
   upstreams — both need files/keys outside the chroot that the
   generated config currently omits; the operator's own artifact
   extension or a later version can add them
-- sysctl knobs outside the curated whitelist (adding one = adding a
-  mib constant to sysctl_ffi::SUPPORTED with kernel-header provenance;
-  arbitrary-name sysctl writes are impossible under pledge)
+- sysctl knobs that are not readable back (write-only knobs cannot
+  pass the verified read-back at commit time)
 - wireless MAC-based interface renaming / hostap bridges
 - bgpd/iked adapters (imsg/`*ctl` live push for minimal-action applies)
 - YANG/OpenConfig, gNMI northbound, HA config sync
@@ -442,7 +456,12 @@ they are never rediscovered)
   process can set net.inet.* knobs. sysctl(8) is not exec'able from a
   pledged parent either: it self-unveils `/dev` "r" (raw-device reads)
   and /var/run/dev.db. Solution: the unpledged sysctl-setter process
-  (see the process tree above).
+  (see the process tree above). v0.6.1: the setter execs sysctl(8)
+  itself, which is also the only authoritative name resolver (no
+  sysctlnametomib(3) on OpenBSD — that is a FreeBSD-ism). Exit-code
+  semantics worth remembering: sysctl(8) exits 0 even for UNKNOWN
+  names (the error goes to stderr), so existence/success is judged
+  from stderr, never the exit code.
 - **resolv.conf cannot be a symlink**: resolvd(8) regenerates it by
   writing resolv.conf.new and RENAMING over the path — rename replaces
   the symlink with a regular file. But it replays all user-managed

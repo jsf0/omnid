@@ -675,17 +675,18 @@ impl Config {
         }
         if !self.sysctl.is_empty() {
             for (name, value) in &self.sysctl {
-                // The adapter resolves names to mibs from a curated
-                // whitelist (see src/sys.rs sysctl_ffi::SUPPORTED for
-                // the rationale: OpenBSD has no sysctlnametomib(3)).
-                if !crate::sys::is_supported(name) {
-                    return Err(format!(
-                        "sysctl: {:?} is not in omnid's supported router knob set (see DESIGN.md)",
-                        name
-                    ));
+                // v0.6.1: arbitrary sysctl entries. Names and values
+                // are validated by the SAME lexical rules the parent's
+                // request validator and the unpledged setter enforce
+                // (privsep::valid_sysctl_name/value — one
+                // implementation). Existence is NOT structural: the
+                // adapter validate() reads every knob back live
+                // through the setter at commit time.
+                if let Err(e) = crate::privsep::valid_sysctl_name(name) {
+                    return Err(format!("sysctl: {}", e));
                 }
-                if value.is_empty() || value.len() > 20 || !value.chars().all(|c| c.is_ascii_digit()) {
-                    return Err(format!("sysctl {}: bad numeric value {:?}", name, value));
+                if let Err(e) = crate::privsep::valid_sysctl_value(value) {
+                    return Err(format!("sysctl {}: {}", name, e));
                 }
             }
         }
@@ -850,11 +851,25 @@ mod tests {
         let c = Config::parse("[sysctl]\n\"net.inet.ip.forwarding\" = \"1\"\n").unwrap();
         c.check().unwrap();
         assert_eq!(c.sysctl["net.inet.ip.forwarding"], "1");
+        // v0.6.1: arbitrary (non-curated) knobs pass the structural
+        // check — existence is verified live at commit time
+        let c = Config::parse("[sysctl]\n\"kern.somaxconn\" = \"512\"\n").unwrap();
+        c.check().unwrap();
+        // string values pass (sysctl(8) applies the kernel's own type
+        // parsing; read-back verification is live)
+        let c = Config::parse("[sysctl]\n\"kern.hostname\" = \"r1.example.com\"\n").unwrap();
+        c.check().unwrap();
         // injection-shaped name
         let c = Config::parse("[sysctl]\n\"net.inet.ip.forwarding;reboot\" = \"1\"\n").unwrap();
         assert!(c.check().is_err());
-        // non-numeric value
-        let c = Config::parse("[sysctl]\n\"net.inet.ip.forwarding\" = \"yes\"\n").unwrap();
+        // leading-dash value (argv discipline)
+        let c = Config::parse("[sysctl]\n\"net.inet.ip.forwarding\" = \"-1\"\n").unwrap();
+        assert!(c.check().is_err());
+        // '=' inside a value would make the name=value split ambiguous
+        let c = Config::parse("[sysctl]\n\"kern.hostname\" = \"a=b\"\n").unwrap();
+        assert!(c.check().is_err());
+        // space inside a value would not survive the sysctl -f boot path
+        let c = Config::parse("[sysctl]\n\"kern.hostname\" = \"a b\"\n").unwrap();
         assert!(c.check().is_err());
         // single label
         let c = Config::parse("[sysctl]\n\"kern\" = \"1\"\n").unwrap();

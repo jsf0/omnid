@@ -242,10 +242,7 @@ impl PrivOps for DirectOps {
         }
     }
     fn sysctl_show(&self, name: &str) -> Result<Option<String>, String> {
-        match sys::sysctl_get(name) {
-            Ok(v) => Ok(Some(v)),
-            Err(_) => Ok(None),
-        }
+        sys::sysctl_get(name)
     }
     fn if_autoconf(&self, iface: &str, on: bool) -> Result<(i32, String, String), String> {
         sys::run(IFCONFIG, &[iface, "inet", if on { "autoconf" } else { "-autoconf" }])

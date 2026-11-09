@@ -18,14 +18,18 @@
 //!   │        NO inet, NO route)            timer; forked from clean
 //!   │                                       server-parent, then drops
 //!   │                                       privileges and hardens
-//!   └─ sysctl-setter (root, unpledged)  — serves ONLY the curated
-//!        router-knob whitelist (src/sys.rs), forked from the clean
+//!   └─ sysctl-setter (root, unpledged)  — serves sysctl get/set for
+//!        ANY lexically-valid knob (v0.6.1), forked from the clean
 //!        supervisor alongside the server-parent. Unpledged by
 //!        NECESSITY: kern_pledge.c pledge_sysctl() rejects every
 //!        sysctl(2) write and every read outside a few kern/vm mibs,
-//!        so no pledged process can set net.inet.ip.forwarding. Its
-//!        attack surface is bounded to the whitelisted knobs —
-//!        exactly the parent's charter as a router control plane.
+//!        and sysctl(8) cannot be exec'd from the veiled parent (it
+//!        self-unveils /dev "r"). The setter re-validates every
+//!        request with the SAME lexical rules as the model and the
+//!        parent, then execs sysctl(8) — the authoritative name
+//!        resolver and type parser — with a single `name=value`
+//!        argv. Its surface is bounded by those lexical rules, which
+//!        is the argv-injection discipline, not a knob whitelist.
 //!
 //! Lifecycle: the child exits when the server-parent dies (liveness
 //! ping), the server-parent exits when the child dies (EOF on the
@@ -182,20 +186,24 @@ fn main() {
     }
 }
 
-/// The sysctl-setter (v0.6): root, unpledged, deaf except for the
-/// curated knob whitelist. Exists because kern_pledge.c
-/// pledge_sysctl() rejects EVERY sysctl(2) write (and every read
-/// outside a few kern/vm mibs) from any pledged process — the
-/// privileged parent cannot set net.inet.ip.forwarding itself, and
-/// exec'ing sysctl(8) is worse: sysctl(8) self-unveils /dev "r",
+/// The sysctl-setter (v0.6): root, unpledged, deaf except for
+/// sysctl requests. Exists because kern_pledge.c pledge_sysctl()
+/// rejects EVERY sysctl(2) write (and every read outside a few
+/// kern/vm mibs) from any pledged process — the privileged parent
+/// cannot set net.inet.ip.forwarding itself — and exec'ing sysctl(8)
+/// from the parent is no better: sysctl(8) self-unveils /dev "r",
 /// which would grant the parent raw-device reads.
 ///
 /// Protocol: one PrivReq line in, one PrivRsp line out — reusing the
 /// existing typed protocol. ONLY SysctlShow/SysctlSet are honored
 /// (everything else is rejected), and both are re-validated here:
-/// the setter trusts nothing, not even the pledged parent. Values are
-/// limited to the whitelist in src/sys.rs (mibs hardcoded from the
-/// 8.0 kernel headers, cross-verified against sysctl(8)).
+/// the setter trusts nothing, not even the pledged parent. v0.6.1:
+/// names and values are checked against the LEXICAL rules
+/// (privsep::valid_sysctl_name/value — shared with the model and
+/// the parent's validator), then applied by exec'ing sysctl(8),
+/// which resolves any knob name and parses every value type
+/// authoritatively; existence is judged from stderr (sysctl(8)
+/// exits 0 even on unknown names).
 ///
 /// Exit: EOF on the socket (the parent is gone) — rcctl stop never
 /// orphans it.
@@ -216,10 +224,15 @@ fn sysctl_setter_main(fd: RawFd) {
                 name: name.clone(),
             }) {
                 Ok(()) => match sys::sysctl_get(&name) {
-                    Ok(v) => PrivRsp::Output {
+                    Ok(Some(v)) => PrivRsp::Output {
                         code: 0,
                         stdout: v,
                         stderr: String::new(),
+                    },
+                    Ok(None) => PrivRsp::Output {
+                        code: 1,
+                        stdout: String::new(),
+                        stderr: format!("sysctl: {}: no such knob (or not readable)", name),
                     },
                     Err(e) => PrivRsp::Output {
                         code: 1,

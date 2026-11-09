@@ -149,9 +149,12 @@ or the daemon dies.
   `ps(1)`, so the old `ifconfig wgX wgkey <key>` path was a live
   secret leak; `wg set <if> private-key <file>` is not. Peer
   descriptions stay on ifconfig (not secret). The wireless `wpakey`
-  has no file-based analog in any tool and remains an accepted,
-  documented residual — one reason an omnid box should not host
-  untrusted local accounts.
+  was the same class of leak and is closed the same way by a
+  different route (v0.7.2): wireless config is applied at BOOT via
+  the managed `/etc/hostname.<if>` artifact (netstart consumes it),
+  so the wpakey never crosses the runtime RPC surface or any argv
+  while the system is up. The only remaining window is
+  netstart's boot-time ifconfig argv, milliseconds once per boot.
 - **dhcpd has no reload**: a config change means a stop+start through
   the privileged parent (bounded wait, SIGKILL fallback). An unchanged
   config re-deploy (audit --fix, watcher, boot) never bounces the
@@ -182,7 +185,7 @@ or the daemon dies.
 - `cargo test` — unit tests (crypto RFC 7748 vectors, model, store,
   adapters, privsep validators)
 - `tests/integration.sh` — root integration suite on a live pf system
-  (176 assertions); independently verifies via `pfctl`, `ifconfig`,
+  (190 assertions); independently verifies via `pfctl`, `ifconfig`,
   `route`, `sysctl` and `pgrep` that every claim holds — including
   end-to-end WireGuard key agreement against the wg(4) driver,
   interface-route renumber convergence, dhcpd works-or-reverts, unbound

@@ -75,16 +75,6 @@ pub trait PrivOps: Send + Sync {
     /// Ok(Some(v)) = sysctl value read back; Ok(None) = no such knob.
     fn sysctl_show(&self, name: &str) -> Result<Option<String>, String>;
     fn if_autoconf(&self, iface: &str, on: bool) -> Result<(i32, String, String), String>;
-    #[allow(clippy::too_many_arguments)]
-    fn if_wlan(
-        &self,
-        iface: &str,
-        nwid: &str,
-        wpakey: &str,
-        chan: u16,
-        mode: Option<&str>,
-        hostap: bool,
-    ) -> Result<(i32, String, String), String>;
     /// Ok(true) = dhcpleased process exists.
     fn dhcpleased_running(&self) -> Result<bool, String>;
     fn resolv_deploy(&self, artifact: &str) -> Result<(i32, String, String), String>;
@@ -235,38 +225,6 @@ impl PrivOps for DirectOps {
     }
     fn if_autoconf(&self, iface: &str, on: bool) -> Result<(i32, String, String), String> {
         sys::run(IFCONFIG, &[iface, "inet", if on { "autoconf" } else { "-autoconf" }])
-    }
-    fn if_wlan(
-        &self,
-        iface: &str,
-        nwid: &str,
-        wpakey: &str,
-        chan: u16,
-        mode: Option<&str>,
-        hostap: bool,
-    ) -> Result<(i32, String, String), String> {
-        let mut argv: Vec<String> = vec![
-            iface.into(),
-            "nwid".into(),
-            nwid.into(),
-            "wpakey".into(),
-            wpakey.into(),
-            "chan".into(),
-            chan.to_string(),
-            "media".into(),
-            "autoselect".into(),
-        ];
-        if let Some(m) = mode {
-            argv.push("mode".into());
-            argv.push(m.into());
-        }
-        if hostap {
-            argv.push("mediaopt".into());
-            argv.push("hostap".into());
-        }
-        argv.push("up".into());
-        let argv: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
-        sys::run(IFCONFIG, &argv)
     }
     fn dhcpleased_running(&self) -> Result<bool, String> {
         let (code, _out, _err) = sys::run(PGREP, &["-x", "dhcpleased"])?;
@@ -493,24 +451,6 @@ impl PrivOps for RpcOps {
         self.exec_rsp(PrivReq::IfAutoconf {
             iface: iface.to_string(),
             on,
-        })
-    }
-    fn if_wlan(
-        &self,
-        iface: &str,
-        nwid: &str,
-        wpakey: &str,
-        chan: u16,
-        mode: Option<&str>,
-        hostap: bool,
-    ) -> Result<(i32, String, String), String> {
-        self.exec_rsp(PrivReq::IfWlan {
-            iface: iface.to_string(),
-            nwid: nwid.to_string(),
-            wpakey: wpakey.to_string(),
-            chan,
-            mode: mode.map(|s| s.to_string()),
-            hostap,
         })
     }
     fn dhcpleased_running(&self) -> Result<bool, String> {

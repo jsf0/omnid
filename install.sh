@@ -149,6 +149,30 @@ if [ ! -f /var/omnid/artifacts/resolv.conf ]; then
     cp /var/omnid/artifacts/resolv.conf.seed /var/omnid/artifacts/resolv.conf
 fi
 
+# v0.7.2: wireless interfaces. /etc/hostname.<if> for every
+# wireless-capable interface becomes a symlink to the managed
+# artifact (the pf/dhcpd pattern). omnid writes the artifact
+# ([interfaces.<if>.wireless]); netstart(8) applies it at boot --
+# so the wpakey NEVER crosses omnid's runtime RPC surface or any
+# process argv while the system is up (OpenBSD exposes argv to
+# every local user via ps(1)). The operator's existing file seeds
+# the artifact so a fresh install never changes behavior.
+ifconfig -a 2>/dev/null | grep -o '^[a-z][a-z0-9]*:' | tr -d ':' | sort -u | while read -r _wif; do
+    ifconfig "$_wif" 2>/dev/null | grep -q 'ieee80211:' || continue
+    if [ ! -f /var/omnid/artifacts/hostname."$_wif" ]; then
+        if [ -f /etc/hostname."$_wif" ] && [ ! -L /etc/hostname."$_wif" ]; then
+            cp /etc/hostname."$_wif" /var/omnid/artifacts/hostname."$_wif"
+            echo "seeded wireless artifact from existing /etc/hostname.$_wif"
+        else
+            : > /var/omnid/artifacts/hostname."$_wif"
+        fi
+        chmod 0600 /var/omnid/artifacts/hostname."$_wif"
+        rm -f /etc/hostname."$_wif"
+        ln -s /var/omnid/artifacts/hostname."$_wif" /etc/hostname."$_wif"
+        echo "/etc/hostname.$_wif -> /var/omnid/artifacts/hostname.$_wif (wireless, boot-applied)"
+    fi
+done
+
 rcctl enable omnid
 rcctl restart omnid 2>/dev/null || true
 echo "installed: omnidd daemon + omnid client"

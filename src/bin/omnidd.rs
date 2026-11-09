@@ -49,7 +49,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -434,7 +434,6 @@ fn serve_parent(fd: RawFd, setter_fd: RawFd, uid: u32, gid: u32) {
                 let fwd = setter_writer
                     .write_all(format!("{}\n", wire).as_bytes())
                     .and_then(|_| {
-                        let mut sline = String::new();
                         let mut sr = BufReader::new(setter.try_clone()?);
                         match sys::read_line_capped(&mut sr, MAX_PRIV_LINE) {
                             Ok(n) if !n.trim().is_empty() => Ok(n),

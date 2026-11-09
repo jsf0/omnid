@@ -123,10 +123,13 @@ pub struct InterfaceCfg {
     /// is disarmed.
     #[serde(default)]
     pub dhcp: bool,
-    /// Wireless (ieee80211) parameters (v0.6): `ifconfig` nwid/
-    /// wpakey/chan/mode/mediaopt verbs, applied in one invocation.
-    /// The wpakey is a secret like a wg private key; the kernel never
-    /// reports it back, so verification checks presence only.
+    /// Wireless (ieee80211) parameters (v0.6; boot-applied via the
+    /// managed /etc/hostname.<if> artifact since v0.7.2). The wpakey
+    /// is a secret: it is written ONLY into the 0600 artifact that
+    /// netstart consumes at boot, and never crosses the runtime RPC
+    /// surface or any process argv (OpenBSD exposes argv to all local
+    /// users via ps(1) — audit H1). The nwid may not contain spaces:
+    /// netstart splits hostname.if lines on raw whitespace.
     #[serde(default)]
     pub wireless: Option<WirelessCfg>,
 }
@@ -455,11 +458,17 @@ impl Config {
                 ));
             }
             if let Some(w) = &icfg.wireless {
+                // v0.7.2: wireless is applied at BOOT via the managed
+                // /etc/hostname.<if> artifact (netstart) — the wpakey
+                // never crosses the runtime RPC or any argv. netstart
+                // tokenizes hostname.if lines on raw whitespace (no
+                // quote processing — parse_hn_line $_line), so an nwid
+                // may NOT contain spaces; wpakey never could.
                 let nwid_ok = !w.nwid.is_empty()
                     && w.nwid.len() <= 32
-                    && w.nwid.chars().all(|c| c.is_ascii_graphic() || c == ' ');
+                    && w.nwid.chars().all(|c| c.is_ascii_graphic());
                 if !nwid_ok {
-                    return Err(format!("interfaces.{}.wireless: bad nwid (1-32 printable bytes)", name));
+                    return Err(format!("interfaces.{}.wireless: bad nwid (1-32 printable bytes, no spaces)", name));
                 }
                 let key_ok = w.wpakey.len() >= 8 && w.wpakey.len() <= 63 && w.wpakey.chars().all(|c| c.is_ascii_graphic());
                 if !key_ok {
@@ -971,6 +980,10 @@ mod tests {
         assert!(Config::parse(t).unwrap().check().is_err());
         // injection-y mode
         let t = "[interfaces.athn0]\n[interfaces.athn0.wireless]\nnwid = \"x\"\nwpakey = \"longenough\"\nchan = 1\nmode = \"11n mediaopt\"\n";
+        assert!(Config::parse(t).unwrap().check().is_err());
+        // v0.7.2: nwid with a space is rejected — netstart splits
+        // hostname.if lines on raw whitespace (no quote processing).
+        let t = "[interfaces.athn0]\n[interfaces.athn0.wireless]\nnwid = \"my net\"\nwpakey = \"longenough\"\nchan = 1\n";
         assert!(Config::parse(t).unwrap().check().is_err());
         // hostap can be turned off explicitly
         let t = "[interfaces.athn0]\n[interfaces.athn0.wireless]\nnwid = \"x\"\nwpakey = \"longenough\"\nchan = 1\nhostap = false\n";

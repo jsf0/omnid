@@ -30,7 +30,7 @@ pub mod wg;
 /// unbound, which must already be running.
 pub fn apply(cfg: &Config, old: &Config, txn_id: &str, store_paths: &StorePaths) -> Result<(), String> {
     sysctl::apply(cfg, old, &store_paths.sysctl_boot_artifact)?;
-    iface::apply(cfg, old)?;
+    iface::apply(cfg, old, &store_paths.artifacts)?;
     wg::apply(cfg, old, &store_paths.tmp)?;
     route::apply(cfg, old)?;
     crate::pf::apply_cfg(cfg, txn_id, &store_paths.boot_artifact)?;
@@ -94,7 +94,7 @@ pub fn validate(cfg: &Config, tmp_dir: &std::path::Path) -> Result<(), String> {
 
 /// Verify live state matches desired for every adapter.
 pub fn verify(cfg: &Config, txn_id: &str, store_paths: &StorePaths) -> Result<(), String> {
-    iface::verify(cfg)?;
+    iface::verify(cfg, &store_paths.artifacts)?;
     wg::verify(cfg)?;
     route::verify(cfg)?;
     sysctl::verify(cfg, &store_paths.sysctl_boot_artifact)?;
@@ -147,7 +147,8 @@ pub fn combined_hash_universe(
     let mut s = String::new();
     s.push_str(&format!("pf={}\n", crate::pf::state_hash()?));
     for name in ifaces {
-        s.push_str(&format!("if:{}={}\n", name, iface::state_line(name)?));
+        let line = iface::state_line(name, &store_paths.artifacts)?;
+        s.push_str(&format!("if:{}={}\n", name, line));
     }
     for name in wgs {
         s.push_str(&format!("wg:{}={}\n", name, wg::state_line(name)?));
@@ -182,7 +183,7 @@ pub fn combined_hash(cfg: &Config, old: &Config, store_paths: &StorePaths) -> Re
 /// Human/JSON drift report for status and audit.
 pub fn drift_report(cfg: &Config, old: &Config, store_paths: &StorePaths) -> Value {
     json!({
-        "interfaces": iface::drift(cfg, old),
+        "interfaces": iface::drift(cfg, old, &store_paths.artifacts),
         "wireguard": wg::drift(cfg, old),
         "routes": route::drift(cfg, old),
         "sysctl": sysctl::drift(cfg, &store_paths.sysctl_boot_artifact),

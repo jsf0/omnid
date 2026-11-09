@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -100,6 +101,21 @@ impl Store {
         // v0.9.0: secret store. umask 0o077 (set by the supervisor
         // before any fork) makes this 0700.
         let _ = fs::create_dir_all(&self.secrets);
+        // Audit v0.9.1 I-4: tighten directory modes. /var/omnid,
+        // artifacts and the /etc/omnid mirror dir drop from 0755 to
+        // 0750 so local users can no longer LIST filenames (interface
+        // and peer names) — every consumer (netstart, pfctl, dhcpd,
+        // unbound, the parent) opens as root or is the owner, and root
+        // bypasses DAC, so 0750 changes nothing for function. Best
+        // effort and idempotent.
+        for d in [
+            self.conf.parent().unwrap().to_path_buf(),
+            self.secrets.parent().unwrap().to_path_buf(),
+            self.artifacts.clone(),
+        ] {
+            let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o750));
+        }
+        let _ = fs::set_permissions(&self.secrets, fs::Permissions::from_mode(0o700));
     }
 
     /// Path of one secret file by name (validated).

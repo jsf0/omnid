@@ -70,6 +70,13 @@ rc_cmd "$1"
 EOF
 chmod 0555 /etc/rc.d/omnid
 
+# Audit v0.9.1 I-4: 0750 on /var/omnid, artifacts and /etc/omnid so
+# local users cannot list filenames (interface/peer names); every
+# consumer opens as root or the owner. The daemon re-asserts these
+# modes at startup (Store::ensure) — this covers first boot.
+mkdir -p /var/omnid/artifacts /etc/omnid
+chmod 0750 /var/omnid /var/omnid/artifacts /etc/omnid 2>/dev/null
+
 # /etc/pf.conf becomes a symlink to the managed artifact: the daemon
 # writes only inside /var/omnid (unveil-tight), and boot parity is
 # preserved because rc loads /etc/pf.conf which follows the symlink.

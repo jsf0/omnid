@@ -1171,6 +1171,60 @@ $OMNID secret rm wg9.key >/dev/null && $OMNID secret rm wg9-peer.psk >/dev/null 
 [ -f /var/omnid/secrets/wg9.key ] && bad "secret rm failed" || ok "secrets removed"
 
 echo
+echo "== T29: v0.9.1 review fixes (diff redaction, stdin cap, tmp sweep, perms) =="
+# 1. diff redaction (I-2): embedded secret values never reach the terminal
+cat > $TDIR/cred1.toml <<EOF
+[firewall]
+rules = ["pass out keep state"]
+
+[interfaces.vether5]
+create = true
+up = true
+
+[interfaces.vether5.wireless]
+nwid = "RedactTest"
+wpakey = "SuperSecretWpa123"
+chan = 6
+EOF
+$OMNID load $TDIR/cred1.toml >/dev/null
+DIFFOUT=$($OMNID diff)
+if echo "$DIFFOUT" | grep -q -- "SuperSecretWpa123"; then
+    bad "diff printed the embedded wpakey"
+else
+    ok "diff does not print embedded secret values"
+fi
+if echo "$DIFFOUT" | grep -q 'wpakey = "<redacted>"'; then
+    ok "diff shows the redacted marker"
+else
+    bad "diff missing the redacted marker"
+fi
+# reset the candidate (never committed)
+cat > $TDIR/c29clean.toml <<'EOF'
+[firewall]
+rules = ["pass out keep state"]
+EOF
+$OMNID load $TDIR/c29clean.toml >/dev/null
+# 2. stdin cap (I-3): >4096 bytes errors and nothing is stored
+head -c 5000 /dev/zero | tr '\0' 'A' | $OMNID secret set big.key >/dev/null 2>&1 \
+    && bad "oversized secret accepted" || ok "oversized secret rejected with an error"
+[ -f /var/omnid/secrets/big.key ] && bad "oversized secret stored anyway" || ok "nothing stored for oversized input"
+# 3. stale-tmp sweep + mode re-assert at daemon start (I-1/I-4)
+printf stale > /var/omnid/secrets/stale.tmpnew-999-1
+printf stale > /var/omnid/artifacts/stale.tmpnew-999-1
+rcctl restart omnid
+sleep 3
+[ -f /var/omnid/secrets/stale.tmpnew-999-1 ] && bad "stale tmp in secrets not swept" || ok "stale secret tmp swept at startup"
+[ -f /var/omnid/artifacts/stale.tmpnew-999-1 ] && bad "stale tmp in artifacts not swept" || ok "stale artifact tmp swept at startup"
+[ "$(stat -f '%Lp' /var/omnid)" = "750" ] && ok "/var/omnid is 0750" || bad "/var/omnid mode $(stat -f '%Lp' /var/omnid)"
+[ "$(stat -f '%Lp' /var/omnid/artifacts)" = "750" ] && ok "artifacts dir is 0750" || bad "artifacts mode $(stat -f '%Lp' /var/omnid/artifacts)"
+[ "$(stat -f '%Lp' /etc/omnid)" = "750" ] && ok "/etc/omnid is 0750" || bad "/etc/omnid mode $(stat -f '%Lp' /etc/omnid)"
+[ "$(stat -f '%Lp' /var/omnid/secrets)" = "700" ] && ok "secrets dir is 0700" || bad "secrets mode wrong"
+$OMNID status >/dev/null 2>&1 && ok "daemon healthy after restart" || bad "daemon not answering after restart"
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "file drift    : false" && echo "$AUD" | grep -q "running drift : false" \
+    && ok "audit clean after restart" || bad "drift after restart ($AUD)"
+
+echo
 echo "== summary =="
 echo "PASS: $PASS  FAIL: $FAIL"
 echo

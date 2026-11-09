@@ -516,22 +516,28 @@ pub fn dispatch(req: PrivReq, uid: u32, gid: u32) -> PrivRsp {
             // managed artifact (already valid_path-checked), re-validate
             // every token, exec ifconfig directly. No shell, no /etc
             // reads beyond the omnid-owned artifact.
-            match std::fs::read_to_string(&path) {
+            // Audit v0.9.1 M-1: CAP the read — a compromised child can
+            // plant an arbitrarily large file in its own tree; the
+            // parent must never allocate unbounded for it.
+            match sys::read_file_capped(std::path::Path::new(&path), 64 * 1024) {
                 Ok(text) => match wlan_apply_argv(&text, &iface) {
                     Ok(argv) => run(IFCONFIG, argv),
                     Err(e) => PrivRsp::Error { detail: e },
                 },
-                Err(e) => PrivRsp::Error { detail: format!("read {}: {}", path, e) },
+                Err(e) => PrivRsp::Error { detail: e },
             }
         }
         DhcpLeasedRunning => run(PGREP, vec!["-x".into(), "dhcpleased".into()]),
         ResolvDeploy { path } => {
             // Read the artifact (validated under /var/omnid) and write
             // its content to /etc/resolv.conf in place.
-            let content = match std::fs::read_to_string(&path) {
+            // Audit v0.9.1 M-1: capped read, same rationale as
+            // IfWlanApply — never allocate unbounded for a
+            // child-supplied file.
+            let content = match sys::read_file_capped(std::path::Path::new(&path), 64 * 1024) {
                 Ok(c) => c,
                 Err(e) => {
-                    return PrivRsp::Error { detail: format!("read {}: {}", path, e) };
+                    return PrivRsp::Error { detail: e };
                 }
             };
             match sys::resolv_write(&content) {

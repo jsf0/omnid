@@ -439,6 +439,50 @@ captured a root process's argv this way. The fix:
   steady-state operation. The box should not host untrusted local
   accounts.
 
+### v0.9.1 hardening (security review findings)
+
+- **Capped parent file reads (M-1)**: the parent's only two
+  child-supplied file reads (IfWlanApply's wireless artifact,
+  ResolvDeploy's resolv seed) are capped at 64 KiB — a compromised
+  child planting an arbitrarily large file in its own /var/omnid tree
+  can no longer OOM the root parent. Same allocation-point discipline
+  as the v0.7.1 protocol caps.
+- **atomic_write (L-1/L-2)**: tmp names are unique per process and
+  call (`<name>.tmpnew-<pid>-<n>`), so same-stem targets (a.key /
+  a.conf — the old `with_extension("tmp.new")` mapped both to
+  a.tmp.new) and concurrent writers can never share a tmp file; and
+  `create_new` (O_EXCL) refuses a pre-existing or planted file at the
+  tmp path — the create mode is always enforced and a symlink plant
+  can never be followed (a stale tmp is unlinked and retried once).
+  Failures remove their tmp; startup sweeps `*.tmpnew-*` leftovers
+  (I-1).
+- **`omnid diff` redaction (I-2)**: embedded secret VALUES
+  (private_key / preshared_key / wpakey) are replaced with
+  `<redacted>` in diff output; the `_file` reference forms are paths
+  and are not redacted. The changed flag is computed before
+  redaction, so rotations still surface as changes.
+- **stdin overflow (I-3)**: `omnid secret set` errors on input over
+  4096 bytes instead of silently truncating.
+- **Directory modes (I-4)**: /var/omnid, artifacts/ and /etc/omnid
+  are 0750 (re-asserted at every daemon start) so local users cannot
+  list filenames; every consumer opens as root or the owner.
+- **Documented, inherent (I-5)**: the parent holds the `dns` pledge
+  and a compromised child can already make it resolve names it
+  chooses (pf table hostnames predate v0.8.0; wg endpoint hostnames
+  and unbound-checkconf interface names add to the class) — a
+  low-bandwidth resolve-success oracle. Bounded by the child already
+  holding full network configuration authority; accepted.
+- **Documented, by design (I-6)**: rollback restores secret
+  REFERENCES — the CURRENT secret file content applies. Rotation is
+  deliberately not rolled back (rolling back to an old key would
+  resurrect a possibly-compromised secret).
+- **Documented procedure (I-7)**: operators who used embedded secrets
+  before v0.9.0 have old values in history/ blobs. One-time purge
+  after migrating to the store: stop the daemon, remove
+  /var/omnid/history/*.json (history is advisory; the committed
+  config and audit state survive), restart. Rollback depth is the
+  price of the purge.
+
 ### Control-plane client authentication & DoS bounds (v0.7.1, audit fixes)
 
 - **Two-gate client auth (H2)**: the socket is 0600 `_omnid` (outer

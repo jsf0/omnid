@@ -498,7 +498,37 @@ pub fn check(store: &Store) -> Value {
     }
 }
 
-/// Unified diff of candidate vs committed over normalized TOML.
+/// Redact EMBEDDED secret values from a config diff (audit v0.9.1
+/// I-2): `private_key`, `preshared_key` and `wpakey` lines get their
+/// value replaced with `<redacted>`. The `_file` reference forms are
+/// NOT redacted (they are paths, not secrets). The `changed` flag is
+/// computed by the caller BEFORE redaction, so a key rotation still
+/// shows as a change — the value just never reaches the terminal.
+fn redact_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        // Diff markers (+/-) and TOML indentation must survive.
+        let core = line.trim_start_matches(['+', '-', ' ', '\t']);
+        let is_secret = core.starts_with("private_key ")
+            || core.starts_with("preshared_key ")
+            || core.starts_with("wpakey ");
+        if is_secret {
+            if let Some(eq) = line.find('=') {
+                out.push_str(&line[..eq + 1]);
+                out.push_str(" \"<redacted>\"");
+            } else {
+                out.push_str(line);
+            }
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Unified diff of candidate vs committed over normalized TOML,
+/// with embedded secret values redacted.
 pub fn diff(store: &Store) -> Value {
     let cand = match store.read_candidate() {
         Ok(c) => c,
@@ -517,6 +547,9 @@ pub fn diff(store: &Store) -> Value {
     };
     let d = diff::unified(&committed_norm, &cand_norm);
     let changed = !d.contains("(no changes)");
+    // Redact AFTER computing `changed` so the value never reaches any
+    // terminal or log, while rotations still surface as changes.
+    let d = redact_secrets(&d);
     json!({"ok": true, "changed": changed, "detail": d})
 }
 
@@ -859,6 +892,31 @@ pub fn load(store: &Store, content: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redact_secrets_hides_embedded_values_only() {
+        // audit v0.9.1 I-2: embedded secret VALUES never reach a
+        // terminal; the _file reference forms are paths and stay.
+        let d = "\
+-private_key = \"dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=\"
++private_key = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"
+ preshared_key = \"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\"
++private_key_file = \"/var/omnid/secrets/wg0.key\"
+ wpakey = \"OldSecretValue1\"
++wpakey = \"NewSecretValue2\"
+";
+        let r = redact_secrets(d);
+        assert!(r.contains("-private_key = \"<redacted>\""));
+        assert!(r.contains("+private_key = \"<redacted>\""));
+        assert!(r.contains("preshared_key = \"<redacted>\""));
+        assert!(r.contains("wpakey = \"<redacted>\""));
+        // the _file reference (a path, not a secret) survives intact
+        assert!(r.contains("private_key_file = \"/var/omnid/secrets/wg0.key\""));
+        // and no actual value leaked
+        assert!(!r.contains("dwdtCnMYpX08"));
+        assert!(!r.contains("OldSecretValue1"));
+        assert!(!r.contains("NewSecretValue2"));
+    }
 
     #[test]
     fn rescue_blob_is_default_deny_with_mgmt() {

@@ -501,6 +501,15 @@ fn run_child(fd: RawFd) {
     let store = Store::new();
     store.ensure();
 
+    // Audit v0.9.1 I-1: sweep stale atomic-write tmp files left by a
+    // crash mid-write (they are 0600, so this is hygiene; run before
+    // any writer exists). The wg secret handoff sweep runs at deploy.
+    sys::sweep_tmpnew(&store.secrets);
+    sys::sweep_tmpnew(&store.artifacts);
+    sys::sweep_tmpnew(&store.wal);
+    sys::sweep_tmpnew(&store.tmp);
+    sys::sweep_tmpnew(&store.conf.parent().unwrap());
+
     // Refuse to double-start.
     if store.sock.exists() {
         if UnixStream::connect(&store.sock).is_ok() {

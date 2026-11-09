@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::{BufRead, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -118,26 +118,108 @@ pub fn peer_is_root(_stream: &std::os::unix::net::UnixStream) -> bool {
 /// private keys / wpakeys) is never observable world-readable in the
 /// create→chmod window — the audit's H3 race.
 ///
+/// Audit v0.9.1 M-1: the parent must never allocate unbounded memory
+/// for a child-supplied file (a compromised child can plant an
+/// arbitrarily large file in its own /var/omnid tree). Read at most
+/// `cap` bytes, refusing the file if it is even one byte larger —
+/// real artifacts and resolv.conf seeds are under 1 KiB.
+pub fn read_file_capped(path: &Path, cap: usize) -> Result<String, String> {
+    let mut f = fs::File::open(path).map_err(|e| format!("read {}: {}", path.display(), e))?;
+    let mut buf = Vec::new();
+    let mut limited = std::io::Read::take(&mut f, cap as u64 + 1);
+    std::io::Read::read_to_end(&mut limited, &mut buf)
+        .map_err(|e| format!("read {}: {}", path.display(), e))?;
+    if buf.len() > cap {
+        return Err(format!("read {}: file exceeds the {} byte cap", path.display(), cap));
+    }
+    String::from_utf8(buf).map_err(|e| format!("read {}: not UTF-8: {}", path.display(), e))
+}
+
+/// One-time tmp counter for atomic_write: names must be unique per
+/// PROCESS so two same-stem targets (a.key / a.conf — the old
+/// with_extension("tmp.new") mapped both to a.tmp.new) and any
+/// concurrent writers can never share a tmp file (audit v0.9.1 L-1).
+static TMPNEW_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Sweep stale atomic-write tmp files (`*.tmpnew-*`) left by a crash
+/// mid-write (audit v0.9.1 I-1). Called at child startup, before any
+/// concurrent writer exists; files are 0600 so this is hygiene, not a
+/// leak fix.
+pub fn sweep_tmpnew(dir: &Path) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.contains(".tmpnew-") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+/// Atomically replace `path` with `content` created at `mode`
+/// (audits H3 + v0.9.1 L-1/L-2):
+/// - tmp name is UNIQUE per process and call (`<name>.tmpnew-<pid>-<n>`)
+///   — same-stem targets can never collide, concurrent writers never
+///   share a tmp file;
+/// - `create_new` (O_EXCL): a pre-existing or planted file at the tmp
+///   path is REFUSED, not truncated — so the mode is always enforced
+///   at creation and a symlink plant can never be followed. A stale
+///   tmp from a crashed writer is unlinked and retried once;
+/// - on any failure the tmp is removed (crash leftovers are covered
+///   by sweep_tmpnew at startup).
+///
 /// NOTE: parent directories are NOT created here — all runtime parents
 /// are pre-created by Store::ensure() (before pledge/unveil are applied).
 /// Under a tight unveil set, mkdir of pre-existing system dirs is a
 /// spurious EPERM, and we never need it at runtime anyway.
 pub fn atomic_write(path: &Path, content: &str, mode: u32) -> Result<(), String> {
-    let tmp = path.with_extension("tmp.new");
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(&tmp)
-        .map_err(|e| format!("create {}: {}", tmp.display(), e))?;
+    use std::sync::atomic::Ordering;
+    let fname = path
+        .file_name()
+        .ok_or_else(|| format!("bad path {}", path.display()))?
+        .to_string_lossy()
+        .to_string();
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("bad path {}", path.display()))?
+        .to_path_buf();
+    let tmp = dir.join(format!(
+        "{}.tmpnew-{}-{}",
+        fname,
+        std::process::id(),
+        TMPNEW_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    match atomic_write_inner(&tmp, content, mode).and_then(|()| {
+        fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {}", path.display(), e))
+    }) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+fn atomic_write_inner(tmp: &Path, content: &str, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true).mode(mode);
+    let mut f = match opts.open(tmp) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // A stale tmp from a crashed writer (sweep usually removes
+            // these at startup; this covers the rare live collision).
+            let _ = fs::remove_file(tmp);
+            opts.open(tmp).map_err(|e| format!("create {}: {}", tmp.display(), e))?
+        }
+        Err(e) => return Err(format!("create {}: {}", tmp.display(), e)),
+    };
     f.write_all(content.as_bytes())
         .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
     f.sync_all()
         .map_err(|e| format!("fsync {}: {}", tmp.display(), e))?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
+    fs::set_permissions(tmp, fs::Permissions::from_mode(mode))
         .map_err(|e| format!("chmod {}: {}", tmp.display(), e))?;
-    fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {}", path.display(), e))?;
     Ok(())
 }
 
@@ -413,7 +495,71 @@ mod tests {
         atomic_write(&p, "first", 0o600).unwrap();
         atomic_write(&p, "second", 0o600).unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "second");
-        let _ = fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_file_capped_bounds() {
+        // audit v0.9.1 M-1: the read must refuse a file even one byte
+        // over the cap, and never allocate beyond cap+1.
+        let dir = std::env::temp_dir().join(format!("omnid-cap-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("big");
+        fs::write(&p, "x".repeat(100)).unwrap();
+        assert_eq!(read_file_capped(&p, 100).unwrap(), "x".repeat(100));
+        assert!(read_file_capped(&p, 99).is_err());
+        assert!(read_file_capped(&p, 10).is_err());
+        let small = dir.join("small");
+        fs::write(&small, "hi").unwrap();
+        assert_eq!(read_file_capped(&small, 64 * 1024).unwrap(), "hi");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_same_stem_targets_never_collide() {
+        // audit v0.9.1 L-1: a.key and a.conf used to share one tmp
+        // name (with_extension) — unique tmp names + threads must keep
+        // both files intact under concurrent writes.
+        let dir = std::env::temp_dir().join(format!("omnid-coll-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("a.key");
+        let conf = dir.join("a.conf");
+        let k2 = key.clone();
+        let c2 = conf.clone();
+        let h1 = std::thread::spawn(move || {
+            for i in 0..50 {
+                atomic_write(&k2, &format!("key{}", i), 0o600).unwrap();
+            }
+        });
+        let h2 = std::thread::spawn(move || {
+            for i in 0..50 {
+                atomic_write(&c2, &format!("conf{}", i), 0o600).unwrap();
+            }
+        });
+        h1.join().unwrap();
+        h2.join().unwrap();
+        assert!(fs::read_to_string(&key).unwrap().starts_with("key"));
+        assert!(fs::read_to_string(&conf).unwrap().starts_with("conf"));
+        // and no tmp leftovers after successful writes
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmpnew-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{} tmp leftovers", leftovers.len());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sweep_tmpnew_removes_only_stale_tmps() {
+        let dir = std::env::temp_dir().join(format!("omnid-sweep-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("stale.tmpnew-123-4"), "x").unwrap();
+        fs::write(dir.join("real.key"), "k").unwrap();
+        sweep_tmpnew(&dir);
+        assert!(!dir.join("stale.tmpnew-123-4").exists());
+        assert!(dir.join("real.key").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

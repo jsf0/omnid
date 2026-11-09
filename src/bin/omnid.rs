@@ -108,14 +108,27 @@ fn main() {
                             exit(2);
                         }
                     };
-                    let mut content = String::new();
-                    // UFCS: Read::take (the trait is not in scope here,
-                    // and method syntax would resolve to Iterator::take).
-                    let mut stdin_cap = std::io::Read::take(std::io::stdin(), 4096);
-                    if let Err(e) = std::io::Read::read_to_string(&mut stdin_cap, &mut content) {
+                    let mut buf = Vec::new();
+                    // Audit v0.9.1 I-3: read at most cap+1 bytes and
+                    // ERROR on overflow — a silent take() truncation
+                    // would store a truncated secret (apply fails
+                    // closed later, but confusingly).
+                    let mut stdin_cap = std::io::Read::take(std::io::stdin(), 4097);
+                    if let Err(e) = std::io::Read::read_to_end(&mut stdin_cap, &mut buf) {
                         eprintln!("omnid: read stdin: {}", e);
                         exit(2);
                     }
+                    if buf.len() > 4096 {
+                        eprintln!("omnid: secret too large ({} bytes; max 4096)", buf.len());
+                        exit(2);
+                    }
+                    let content = match String::from_utf8(buf) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            eprintln!("omnid: secret must be valid UTF-8");
+                            exit(2);
+                        }
+                    };
                     req = json!({"op": "secret_set", "name": name, "content": content});
                 }
                 "ls" | "list" => {

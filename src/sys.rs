@@ -146,7 +146,12 @@ pub fn harden_child() -> Result<(), String> {
 ///   O_CREAT (ktrace-verified kill without it). Unveil confines
 ///   what can be created to /var/db only, so the extra promise is
 ///   contained; the parent itself never creates anything.
-/// - /usr/sbin/dhcpd, /usr/bin/pgrep, /usr/bin/pkill rx: the helpers.
+/// - `dns`: unbound-checkconf(8) self-pledges "stdio rpath dns
+///   getpw" — and pledge can only tighten, so an exec'd checkconf
+///   dies at its own pledge call without it (the unbound daemon
+///   itself does not self-pledge; it runs on this set directly).
+/// - /usr/sbin/dhcpd, /usr/bin/pgrep, /usr/bin/pkill,
+///   /usr/sbin/unbound, /usr/sbin/unbound-checkconf rx: the helpers.
 /// - /var/db rwc: dhcpd's lease database, created/rewritten by dhcpd
 ///   itself before its chroot to /var/empty.
 /// - /var/empty r: dhcpd chroots to _dhcp's home; the chroot(2) path
@@ -164,11 +169,14 @@ pub fn harden_parent() -> Result<(), String> {
             ("/sbin/ifconfig", "rx"),
             ("/sbin/route", "rx"),
             ("/usr/sbin/dhcpd", "rx"),
+            ("/usr/sbin/unbound", "rx"),
+            ("/usr/sbin/unbound-checkconf", "rx"),
             ("/usr/bin/pgrep", "rx"),
             ("/usr/bin/pkill", "rx"),
             ("/var/omnid", "r"), // helpers read artifacts; parent never writes them
             ("/var/db", "rwc"),  // dhcpd lease database
             ("/var/empty", "r"), // dhcpd chroot target
+            ("/var/unbound", "r"), // unbound chroot target + config symlink dir
             ("/dev/pf", "rw"),
             ("/dev/null", "rw"),
             ("/dev/log", "rw"),
@@ -185,7 +193,7 @@ pub fn harden_parent() -> Result<(), String> {
         libc::unveil(std::ptr::null(), std::ptr::null());
         // "unix" is needed by the parent's own socketpair on respawn;
         // the v0.4 additions are documented above.
-        let promises = CString::new("stdio rpath wpath cpath exec proc inet route unix ps sendfd id getpw").unwrap();
+        let promises = CString::new("stdio rpath wpath cpath exec proc inet route unix ps sendfd id getpw dns").unwrap();
         if libc::pledge(promises.as_ptr(), std::ptr::null()) != 0 {
             return Err("pledge failed".into());
         }

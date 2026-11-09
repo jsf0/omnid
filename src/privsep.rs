@@ -21,6 +21,8 @@ pub const ROUTE: &str = "/sbin/route";
 pub const DHCPD: &str = "/usr/sbin/dhcpd";
 pub const PGREP: &str = "/usr/bin/pgrep";
 pub const PKILL: &str = "/usr/bin/pkill";
+pub const UNBOUND: &str = "/usr/sbin/unbound";
+pub const UNBOUNDCHECKCONF: &str = "/usr/sbin/unbound-checkconf";
 
 /// Privileged operations the child may request. Typed, closed set —
 /// adding privileged surface requires adding a variant here, which is
@@ -70,6 +72,19 @@ pub enum PrivReq {
     DhcpdStop,
     /// Start dhcpd listening on the given interfaces (it daemonizes).
     DhcpdStart { ifaces: Vec<String> },
+    // ---- v0.5: DNS forwarder (unbound(8)) ----
+    /// Configtest an artifact: `unbound-checkconf <path>`. checkconf
+    /// even resolves `interface:` names (getaddrinfo), so a
+    /// nonexistent listen interface fails validate, pre-commit.
+    UnboundTest { path: String },
+    /// Is an unbound process running? (pgrep -x unbound)
+    UnboundRunning,
+    /// Stop any running unbound and wait for it to die.
+    UnboundStop,
+    /// Start unbound on the system config (fixed argv, like rc.d:
+    /// `unbound -c /var/unbound/etc/unbound.conf` — the symlink to
+    /// the managed artifact).
+    UnboundStart,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,6 +259,8 @@ pub fn validate(req: &PrivReq) -> Result<(), String> {
             }
             Ok(())
         }
+        UnboundTest { path } => valid_path(path),
+        UnboundRunning | UnboundStop | UnboundStart => Ok(()),
     }
 }
 
@@ -326,7 +343,7 @@ pub fn dispatch(req: PrivReq, uid: u32, gid: u32) -> PrivRsp {
         IfWgPeerDel { iface, peer } => run(IFCONFIG, vec![iface, "-wgpeer".into(), peer]),
         DhcpdTest { path } => run(DHCPD, vec!["-n".into(), "-c".into(), path]),
         DhcpdRunning => run(PGREP, vec!["-x".into(), "dhcpd".into()]),
-        DhcpdStop => dhcpd_stop(),
+        DhcpdStop => stop_service("dhcpd"),
         DhcpdStart { ifaces } => {
             // dhcpd(8) creates the lease database itself (db_startup:
             // open(path, O_WRONLY|O_CREAT) — the `cpath` promise it
@@ -335,6 +352,57 @@ pub fn dispatch(req: PrivReq, uid: u32, gid: u32) -> PrivRsp {
             let argv: Vec<String> = ifaces.clone();
             run(DHCPD, argv)
         }
+        UnboundTest { path } => run(UNBOUNDCHECKCONF, vec![path]),
+        UnboundRunning => run(PGREP, vec!["-x".into(), "unbound".into()]),
+        UnboundStop => stop_service("unbound"),
+        UnboundStart => run(
+            UNBOUND,
+            vec!["-c".into(), "/var/unbound/etc/unbound.conf".into()],
+        ),
+    }
+}
+
+/// Stop a named service: SIGTERM all its processes, then wait
+/// (bounded) for them to die; SIGKILL as a last resort. `name` is a
+/// parent-chosen constant ("dhcpd", "unbound"), never child input.
+/// Runs in the parent, which can block for up to ~7s — acceptable
+/// because the child serializes transactions anyway and its liveness
+/// ping queues behind this call rather than failing.
+fn stop_service(name: &str) -> PrivRsp {
+    let name = name.to_string();
+    // pkill exit 1 = "no processes matched" — the desired state.
+    match sys::run(PKILL, &["-x", &name]) {
+        Ok((0, _, _)) | Ok((1, _, _)) => {}
+        Ok((code, out, err)) => {
+            return PrivRsp::Output { code, stdout: out, stderr: err };
+        }
+        Err(e) => return PrivRsp::Error { detail: e },
+    }
+    // Wait up to 5s for a clean exit.
+    for _ in 0..20 {
+        match sys::run(PGREP, &["-x", &name]) {
+            Ok((1, _, _)) => return PrivRsp::Output { code: 0, stdout: String::new(), stderr: String::new() },
+            Ok((0, _, _)) => {
+                // still alive; keep waiting
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Ok((code, out, err)) => return PrivRsp::Output { code, stdout: out, stderr: err },
+            Err(e) => return PrivRsp::Error { detail: e },
+        }
+    }
+    // Escalate.
+    let _ = sys::run(PKILL, &["-9", "-x", &name]);
+    for _ in 0..8 {
+        match sys::run(PGREP, &["-x", &name]) {
+            Ok((1, _, _)) => return PrivRsp::Output { code: 0, stdout: String::new(), stderr: String::new() },
+            Ok(_) => std::thread::sleep(std::time::Duration::from_millis(250)),
+            Err(e) => return PrivRsp::Error { detail: e },
+        }
+    }
+    PrivRsp::Output {
+        code: 1,
+        stdout: String::new(),
+        stderr: format!("{} did not exit after SIGKILL", name),
     }
 }
 
@@ -364,48 +432,6 @@ pub fn route_argv(cmd: &str, prefix: &str, gw: Option<&str>, iface: bool) -> Vec
         argv.push(g.to_string());
     }
     argv
-}
-
-/// dhcpd_stop: SIGTERM all dhcpd processes, then wait (bounded) for
-/// them to die; SIGKILL as a last resort. Runs in the parent, which
-/// can block for up to ~7s — acceptable because the child serializes
-/// transactions anyway and its liveness ping queues behind this call
-/// rather than failing.
-fn dhcpd_stop() -> PrivRsp {
-    // pkill exit 1 = "no processes matched" — the desired state.
-    match sys::run(PKILL, &["-x", "dhcpd"]) {
-        Ok((0, _, _)) | Ok((1, _, _)) => {}
-        Ok((code, out, err)) => {
-            return PrivRsp::Output { code, stdout: out, stderr: err };
-        }
-        Err(e) => return PrivRsp::Error { detail: e },
-    }
-    // Wait up to 5s for a clean exit.
-    for _ in 0..20 {
-        match sys::run(PGREP, &["-x", "dhcpd"]) {
-            Ok((1, _, _)) => return PrivRsp::Output { code: 0, stdout: String::new(), stderr: String::new() },
-            Ok((0, _, _)) => {
-                // still alive; keep waiting
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
-            Ok((code, out, err)) => return PrivRsp::Output { code, stdout: out, stderr: err },
-            Err(e) => return PrivRsp::Error { detail: e },
-        }
-    }
-    // Escalate.
-    let _ = sys::run(PKILL, &["-9", "-x", "dhcpd"]);
-    for _ in 0..8 {
-        match sys::run(PGREP, &["-x", "dhcpd"]) {
-            Ok((1, _, _)) => return PrivRsp::Output { code: 0, stdout: String::new(), stderr: String::new() },
-            Ok(_) => std::thread::sleep(std::time::Duration::from_millis(250)),
-            Err(e) => return PrivRsp::Error { detail: e },
-        }
-    }
-    PrivRsp::Output {
-        code: 1,
-        stdout: String::new(),
-        stderr: "dhcpd did not exit after SIGKILL".to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -551,5 +577,15 @@ mod tests {
         assert!(validate(&PrivReq::DhcpdStart { ifaces: vec![] }).is_err());
         assert!(validate(&PrivReq::DhcpdStart { ifaces: vec!["vether0".into(), "vether0".into()] }).is_err());
         assert!(validate(&PrivReq::DhcpdStart { ifaces: vec!["x;rm".into()] }).is_err());
+    }
+
+    #[test]
+    fn unbound_requests() {
+        assert!(validate(&PrivReq::UnboundTest { path: "/var/omnid/tmp/v.conf".into() }).is_ok());
+        assert!(validate(&PrivReq::UnboundTest { path: "/var/unbound/etc/unbound.conf".into() }).is_err());
+        assert!(validate(&PrivReq::UnboundTest { path: "/etc/unbound.conf".into() }).is_err());
+        assert!(validate(&PrivReq::UnboundRunning).is_ok());
+        assert!(validate(&PrivReq::UnboundStop).is_ok());
+        assert!(validate(&PrivReq::UnboundStart).is_ok());
     }
 }

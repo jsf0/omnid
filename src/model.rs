@@ -30,6 +30,11 @@ pub struct Config {
     /// manage it but keep it stopped.
     #[serde(default)]
     pub dhcpd: Option<DhcpdCfg>,
+    /// The DNS forwarder (unbound(8), v0.5). Same managed-subset
+    /// semantics as dhcpd: absent = never touched; `enabled = false`
+    /// = artifact managed, daemon kept stopped.
+    #[serde(default)]
+    pub unbound: Option<UnboundCfg>,
 }
 
 /// Management-plane protection. When `protect` is true the pf adapter
@@ -207,6 +212,35 @@ pub struct DhcpdCfg {
     /// ("printer"). v0.4.1.
     #[serde(default)]
     pub hosts: BTreeMap<String, DhcpdHost>,
+}
+
+/// The DNS forwarder section (`[unbound]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UnboundCfg {
+    /// Start (and keep running) unbound when true; manage the config
+    /// artifact but keep the daemon stopped when false.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Interfaces unbound listens on (`interface:` lines). unbound
+    /// accepts interface NAMES and binds their addresses at (re)start
+    /// — renumbering an interface therefore needs a service restart
+    /// (any listen change triggers one). The loopback listener
+    /// (127.0.0.1) is always present. Empty = localhost-only.
+    #[serde(default)]
+    pub listen: Vec<String>,
+    /// Client networks allowed to query (`access-control: ... allow`).
+    /// Anything not listed (and not localhost) is refused.
+    #[serde(default)]
+    pub access: Vec<String>,
+    /// Upstream recursive servers, forwarded for all zones
+    /// (`forward-zone: name "."`). Required when enabled.
+    #[serde(default)]
+    pub forwarders: Vec<String>,
+    /// Static A records, keyed by FQDN ("printer.edge.lan"). The
+    /// record's zone (last two labels) becomes a `local-zone ...
+    /// static` so the LAN namespace is fully authoritative here.
+    #[serde(default)]
+    pub records: BTreeMap<String, String>,
 }
 
 /// One DHCP subnet (`[dhcpd.subnets."<prefix>"]`).
@@ -524,6 +558,55 @@ impl Config {
                 }
             }
         }
+        if let Some(d) = &self.unbound {
+            if d.enabled {
+                if d.forwarders.is_empty() {
+                    return Err("unbound: enabled but no forwarders configured".into());
+                }
+            }
+            for ifn in &d.listen {
+                if ifn.is_empty() || ifn.len() > 15 || !ifn.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
+                    return Err(format!("unbound: bad listen interface {:?}", ifn));
+                }
+                if ifn == "lo" {
+                    return Err("unbound: listen interface 'lo' is not addressable; use the always-present loopback listener".into());
+                }
+            }
+            for net in &d.access {
+                if parse_addr_prefix(net).is_none() {
+                    return Err(format!("unbound: bad access net {:?}", net));
+                }
+            }
+            for fw in &d.forwarders {
+                if parse_ipv4(fw).is_none() {
+                    return Err(format!("unbound: bad forwarder {:?}", fw));
+                }
+            }
+            let mut zones: Vec<String> = Vec::new();
+            for (name, addr) in &d.records {
+                let ok = !name.is_empty()
+                    && name.len() <= 255
+                    && !name.starts_with('.')
+                    && !name.ends_with('.')
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+                    && !name.contains("..")
+                    && name.split('.').count() >= 2;
+                if !ok {
+                    return Err(format!("unbound.records: bad FQDN {:?}", name));
+                }
+                if parse_ipv4(addr).is_none() {
+                    return Err(format!("unbound.records {}: bad address {:?}", name, addr));
+                }
+                // zone = last two labels
+                let labels: Vec<&str> = name.split('.').collect();
+                let zone = labels[labels.len() - 2..].join(".");
+                if !zones.contains(&zone) {
+                    zones.push(zone);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -541,6 +624,7 @@ impl Config {
             routing: Routing::default(),
             wireguard: BTreeMap::new(),
             dhcpd: None,
+            unbound: None,
         }
     }
 }
@@ -629,6 +713,51 @@ mod tests {
         assert!(valid_mac("aa:bb:cc:dd:ee:gg").is_none()); // non-hex
         assert!(valid_mac("aabbccddeeff").is_none()); // no colons
         assert!(valid_mac("aa-bb-cc-dd-ee-ff").is_none()); // dashes
+    }
+
+    // ---- v0.5: unbound model tests ----
+
+    #[test]
+    fn parse_unbound() {
+        let c = Config::parse(
+            "[unbound]\nenabled = true\nlisten = [\"vether0\"]\naccess = [\"10.10.0.0/24\"]\nforwarders = [\"9.9.9.9\", \"1.1.1.1\"]\n\n[unbound.records]\n\"printer.edge.lan\" = \"10.10.0.50\"\n",
+        )
+        .unwrap();
+        let u = c.unbound.as_ref().unwrap();
+        assert!(u.enabled);
+        assert_eq!(u.listen, vec!["vether0"]);
+        assert_eq!(u.access, vec!["10.10.0.0/24"]);
+        assert_eq!(u.forwarders, vec!["9.9.9.9", "1.1.1.1"]);
+        assert_eq!(u.records["printer.edge.lan"], "10.10.0.50");
+        c.check().unwrap();
+    }
+
+    #[test]
+    fn unbound_validation_rejections() {
+        // enabled but no forwarders
+        let c = Config::parse("[unbound]\nenabled = true\nlisten = [\"vether0\"]\n").unwrap();
+        assert!(c.check().is_err());
+        // bad listen interface
+        let c = Config::parse("[unbound]\nenabled = false\nlisten = [\"veth;rm\"]\n").unwrap();
+        assert!(c.check().is_err());
+        // bad access net
+        let c = Config::parse("[unbound]\nenabled = false\naccess = [\"10.0.0.0/99\"]\n").unwrap();
+        assert!(c.check().is_err());
+        // bad forwarder
+        let c = Config::parse("[unbound]\nenabled = false\nforwarders = [\"dns.example.com\"]\n").unwrap();
+        assert!(c.check().is_err());
+        // record with a single label (no zone derivable)
+        let c = Config::parse("[unbound]\nenabled = false\n[unbound.records]\n\"printer\" = \"10.10.0.50\"\n").unwrap();
+        assert!(c.check().is_err());
+        // record FQDN with trailing dot
+        let c = Config::parse("[unbound]\nenabled = false\n[unbound.records]\n\"printer.edge.lan.\" = \"10.10.0.50\"\n").unwrap();
+        assert!(c.check().is_err());
+        // injection-y record name
+        let c = Config::parse("[unbound]\nenabled = false\n[unbound.records]\n\"x { junk\" = \"10.10.0.50\"\n").unwrap();
+        assert!(c.check().is_err());
+        // disabled + empty is fine
+        let c = Config::parse("[unbound]\nenabled = false\n").unwrap();
+        c.check().unwrap();
     }
 
     #[test]

@@ -1,11 +1,12 @@
-# omnid — design (v0.4.1)
+# omnid — design (v0.5)
 
 A transactional, unified control plane for OpenBSD: one canonical config
 file, atomic works-or-reverts commits, health-verified applies, verified
 rollback with an escalation ladder, continuous drift enforcement
 (kqueue watcher + audit), adapters for pf, interfaces, static
-routes, WireGuard and the DHCP server, and OpenSSH-style privilege
-separation. `mgd`-shaped, built on OpenBSD primitives.
+routes, WireGuard, the DHCP server and the DNS forwarder, and
+OpenSSH-style privilege separation. `mgd`-shaped, built on OpenBSD
+primitives.
 
 ## The five requirements (from the product discussion, Nov 2026)
 
@@ -98,9 +99,10 @@ and unveil are inherited across `fork()` and can only be tightened**:
 supervisor (root, unpledged; only fork/waitpid/reap)
 └─ server-parent (root; forked from clean supervisor, THEN pledged)
     pledged: stdio rpath wpath cpath exec proc inet route unix
-             ps sendfd id getpw
-    unveil:  /dev/pf, /dev/null, /var/db, /var/empty are the only
-             writable/create paths; artifacts are read-only
+             ps sendfd id getpw dns
+    unveil:  /dev/pf, /dev/null, /var/db (rwc), /var/empty,
+             /var/unbound are the writable/create-reachable paths;
+             artifacts are read-only
 └─ child (_omnid user; forked from clean server-parent, THEN hardened)
     pledged: stdio rpath wpath cpath unix flock fattr
              — NO exec, NO inet, NO route
@@ -212,15 +214,34 @@ routes -> pf -> dhcpd** (v0.4).
   as `host <name> { hardware ethernet ...; fixed-address ...; }`).
   Absent section = never touched; `enabled = false` = managed but
   stopped; section removed after being managed = stopped.
+- **DNS forwarder** (`[unbound]`, v0.5): generated
+  `/var/unbound/etc/unbound.conf` artifact (symlink to
+  `/var/omnid/artifacts/unbound.conf`; unbound reads it pre-chroot, so
+  the pf symlink pattern works unchanged), validated by
+  `unbound-checkconf <artifact>` — which even resolves `interface:`
+  names via getaddrinfo, so a nonexistent listen interface fails
+  validate pre-commit (and validate must omit interfaces the
+  interfaces adapter will create later in the same commit, checking
+  them itself instead). unbound's SIGHUP is NOT a config reload
+  (VM-verified: a port change survives SIGHUP), so changes are stop +
+  start; unchanged re-deploys never bounce DNS. `listen` entries are
+  emitted as interface NAMES (unbound binds their addresses at
+  start — renumbering an interface therefore needs a restart, which
+  any `listen` change triggers). Access is default-refuse with
+  localhost always allowed; `forwarders` become a catch-all
+  forward-zone (required when enabled); `records` become
+  `local-zone ... static` + `local-data` A records with the zone
+  derived from each record's last two labels. Same absent/false/
+  removed semantics as dhcpd.
 
 **Combined state hash**: the snapshot used for verified reverts hashes
 the pf ruleset dump (marker-filtered) plus the parsed state of every
 interface, wg interface and route get in the **universe** (union of
 desired+old — symmetric, so a commit's pre-hash and its expiry-revert
-post-hash cover identical universes), plus a dhcpd line (service
-running + installed artifact hash — deterministic; dhcpd is a singleton
-so it needs no universe entry). The universe is persisted in the state
-file so status/audit comparisons reproduce it exactly.
+post-hash cover identical universes), plus dhcpd and unbound lines
+(service running + installed artifact hash — deterministic; both are
+singletons so they need no universe entries). The universe is persisted
+in the state file so status/audit comparisons reproduce it exactly.
 
 ## WireGuard verification: deriving the public key (v0.4)
 
@@ -316,12 +337,16 @@ recorded so later versions do not rediscover them:
   and content-check every cycle; content comparison (not events) is
   the real drift detector, and the daemon's own writes compare equal.
 
-## Deliberately NOT in v0.4.1
+## Deliberately NOT in v0.5
 
 - rdomain management
 - wg endpoint hostnames (IPv4 literal endpoints only for now —
   resolution in the parent would need a resolver story)
 - dhcpd shared networks / dynamic-DNS reservations
+- unbound DNSSEC validation (auto-trust-anchor) and DNS-over-TLS
+  upstreams — both need files/keys outside the chroot that the
+  generated config currently omits; the operator's own artifact
+  extension or a later version can add them
 - bgpd/iked adapters (imsg/`*ctl` live push for minimal-action applies)
 - YANG/OpenConfig, gNMI northbound, HA config sync
 - supervisor is unpledged (documented compromise: it only forks, reaps,
@@ -349,9 +374,19 @@ they are never rediscovered)
   pgrep/pkill service control, `route`/`inet` for getifaddrs and
   sockets; chroot(2) itself carries NO promise in 8.0 but its path
   lookup must survive unveil (/var/empty r).
-- The rc script carries `# BEFORE: dhcpd` so rcorder(8) converges the
-  committed config (including a dhcpd restart) before the base dhcpd
-  starts at boot.
+- unbound-checkconf(8) self-pledges "stdio rpath dns getpw", so the
+  exec'd checkconf needs the parent to hold **`dns`** (v0.5). The
+  unbound DAEMON does not self-pledge — it runs directly on the
+  parent's set, chrooted to /var/unbound (unveil r), dropped to
+  `_unbound` (id/getpw), like dhcpd. Its SIGHUP is NOT a config
+  reload (VM-verified: a port change survives SIGHUP) — config
+  changes need stop + start. checkconf even resolves `interface:`
+  names via getaddrinfo, which makes it a better validator than
+  expected — but means configtest variants must omit interfaces that
+  only later apply steps will create.
+- The rc script carries `# BEFORE: dhcpd unbound` so rcorder(8)
+  converges the committed config (including service restarts)
+  before the base daemons start at boot.
 
 ## route(8) traps (all ktrace/VM-verified, v0.4.1)
 

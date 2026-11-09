@@ -9,7 +9,7 @@
 //! A process-global registry keeps the adapter call sites clean; the
 //! daemon initializes it once (before pledge, before any request).
 
-use crate::privsep::{PrivReq, PrivRsp, DHCPD, IFCONFIG, PFCTL, PGREP, PKILL, ROUTE};
+use crate::privsep::{PrivReq, PrivRsp, DHCPD, IFCONFIG, PFCTL, PGREP, PKILL, ROUTE, UNBOUND, UNBOUNDCHECKCONF};
 use crate::sys;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::FromRawFd;
@@ -56,6 +56,12 @@ pub trait PrivOps: Send + Sync {
     fn dhcpd_running(&self) -> Result<bool, String>;
     fn dhcpd_stop(&self) -> Result<(i32, String, String), String>;
     fn dhcpd_start(&self, ifaces: &[String]) -> Result<(i32, String, String), String>;
+    // ---- v0.5: DNS forwarder ----
+    fn unbound_test(&self, path: &str) -> Result<(i32, String, String), String>;
+    /// Ok(true) = an unbound process exists.
+    fn unbound_running(&self) -> Result<bool, String>;
+    fn unbound_stop(&self) -> Result<(i32, String, String), String>;
+    fn unbound_start(&self) -> Result<(i32, String, String), String>;
     fn ping(&self) -> Result<(), String>;
 }
 
@@ -196,6 +202,19 @@ impl PrivOps for DirectOps {
     fn dhcpd_start(&self, ifaces: &[String]) -> Result<(i32, String, String), String> {
         let argv: Vec<&str> = ifaces.iter().map(|s| s.as_str()).collect();
         sys::run(DHCPD, &argv)
+    }
+    fn unbound_test(&self, path: &str) -> Result<(i32, String, String), String> {
+        sys::run(UNBOUNDCHECKCONF, &[path])
+    }
+    fn unbound_running(&self) -> Result<bool, String> {
+        let (code, _out, _err) = sys::run(PGREP, &["-x", "unbound"])?;
+        Ok(code == 0)
+    }
+    fn unbound_stop(&self) -> Result<(i32, String, String), String> {
+        sys::run(PKILL, &["-x", "unbound"])
+    }
+    fn unbound_start(&self) -> Result<(i32, String, String), String> {
+        sys::run(UNBOUND, &["-c", "/var/unbound/etc/unbound.conf"])
     }
     fn ping(&self) -> Result<(), String> {
         Ok(())
@@ -371,6 +390,19 @@ impl PrivOps for RpcOps {
     }
     fn dhcpd_start(&self, ifaces: &[String]) -> Result<(i32, String, String), String> {
         self.exec_rsp(PrivReq::DhcpdStart { ifaces: ifaces.to_vec() })
+    }
+    fn unbound_test(&self, path: &str) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::UnboundTest { path: path.to_string() })
+    }
+    fn unbound_running(&self) -> Result<bool, String> {
+        let (code, _out, _err) = self.exec_rsp(PrivReq::UnboundRunning)?;
+        Ok(code == 0)
+    }
+    fn unbound_stop(&self) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::UnboundStop)
+    }
+    fn unbound_start(&self) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::UnboundStart)
     }
     fn ping(&self) -> Result<(), String> {
         match self.call(PrivReq::Ping)? {

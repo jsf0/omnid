@@ -21,12 +21,13 @@ mkdir -p /var/db
 touch /var/db/dhcpd.leases
 
 # rc ordering: omnidd must converge the committed config BEFORE the
-# base dhcpd starts, so a boot never runs dhcpd against a stale
-# artifact (BEFORE is honored by rcorder(8) even for base scripts).
+# base dhcpd and unbound start, so a boot never runs them against a
+# stale artifact (BEFORE is honored by rcorder(8) even for base
+# scripts).
 cat > /etc/rc.d/omnid <<'EOF'
 #!/bin/ksh
 
-# BEFORE: dhcpd
+# BEFORE: dhcpd unbound
 
 daemon="/usr/local/sbin/omnidd"
 
@@ -66,6 +67,23 @@ if [ ! -f /var/omnid/artifacts/dhcpd.conf ]; then
     rm -f /etc/dhcpd.conf
     ln -s /var/omnid/artifacts/dhcpd.conf /etc/dhcpd.conf
     echo "/etc/dhcpd.conf -> /var/omnid/artifacts/dhcpd.conf"
+fi
+
+# Same pattern for unbound: /var/unbound/etc/unbound.conf symlinks to
+# the managed artifact (the OpenBSD config path, inside unbound's
+# chroot; unbound reads it pre-chroot, so the symlink works exactly
+# like the pf one). The stock config seeds the artifact.
+if [ ! -f /var/omnid/artifacts/unbound.conf ]; then
+    if [ -f /var/unbound/etc/unbound.conf ] && [ ! -L /var/unbound/etc/unbound.conf ]; then
+        cp /var/unbound/etc/unbound.conf /var/omnid/artifacts/unbound.conf
+        echo "seeded unbound artifact from stock /var/unbound/etc/unbound.conf"
+    else
+        printf 'server:\n\tinterface: 127.0.0.1\n' > /var/omnid/artifacts/unbound.conf
+    fi
+    chmod 0600 /var/omnid/artifacts/unbound.conf
+    rm -f /var/unbound/etc/unbound.conf
+    ln -s /var/omnid/artifacts/unbound.conf /var/unbound/etc/unbound.conf
+    echo "/var/unbound/etc/unbound.conf -> /var/omnid/artifacts/unbound.conf"
 fi
 
 rcctl enable omnid

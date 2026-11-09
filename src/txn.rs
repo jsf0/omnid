@@ -60,11 +60,16 @@ pub fn dhcpd_boot_artifact(store: &Store) -> std::path::PathBuf {
     store.artifacts.join(adapters::dhcpd::ARTIFACT_NAME)
 }
 
+pub fn unbound_boot_artifact(store: &Store) -> std::path::PathBuf {
+    store.artifacts.join(adapters::unbound::ARTIFACT_NAME)
+}
+
 fn store_paths(store: &Store) -> adapters::StorePaths {
     adapters::StorePaths {
         artifacts: store.artifacts.clone(),
         boot_artifact: boot_artifact(store),
         dhcpd_boot_artifact: dhcpd_boot_artifact(store),
+        unbound_boot_artifact: unbound_boot_artifact(store),
     }
 }
 
@@ -517,7 +522,13 @@ pub fn status(store: &Store) -> Value {
             let old = parse_cfg(&committed.clone().unwrap_or_default()).unwrap_or_else(|_| Config::empty());
             let d = adapters::drift_report(&cfg, &old, &sp);
             let arr_nonempty = |k: &str| d.get(k).and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
-            (arr_nonempty("interfaces"), arr_nonempty("wireguard"), arr_nonempty("routes"), arr_nonempty("dhcpd"))
+            (
+                arr_nonempty("interfaces"),
+                arr_nonempty("wireguard"),
+                arr_nonempty("routes"),
+                arr_nonempty("dhcpd"),
+                arr_nonempty("unbound"),
+            )
         });
     json!({
         "ok": true,
@@ -531,10 +542,11 @@ pub fn status(store: &Store) -> Value {
             _ => true,
         },
         "state_matches_live": matches,
-        "iface_drift": drift.as_ref().map(|(i, _, _, _)| *i).unwrap_or(false),
-        "wg_drift": drift.as_ref().map(|(_, w, _, _)| *w).unwrap_or(false),
-        "route_drift": drift.as_ref().map(|(_, _, r, _)| *r).unwrap_or(false),
-        "dhcpd_drift": drift.as_ref().map(|(_, _, _, d)| *d).unwrap_or(false),
+        "iface_drift": drift.as_ref().map(|(i, _, _, _, _)| *i).unwrap_or(false),
+        "wg_drift": drift.as_ref().map(|(_, w, _, _, _)| *w).unwrap_or(false),
+        "route_drift": drift.as_ref().map(|(_, _, r, _, _)| *r).unwrap_or(false),
+        "dhcpd_drift": drift.as_ref().map(|(_, _, _, d, _)| *d).unwrap_or(false),
+        "unbound_drift": drift.as_ref().map(|(_, _, _, _, u)| *u).unwrap_or(false),
         "pending": pending.map(|p| json!({
             "txn_id": p.txn_id,
             "deadline": p.deadline,
@@ -563,6 +575,7 @@ pub fn history(store: &Store) -> Value {
 ///  - wireguard drift (key/port/peer set vs parsed live state)
 ///  - route drift (desired gateways vs route gets)
 ///  - dhcpd drift (service state + artifact vs config)
+///  - unbound drift (service state + artifact vs config)
 /// `--fix` re-deploys the committed config (diff-apply = no-op where
 /// state is already correct).
 pub fn audit(store: &Store, fix: bool) -> Value {
@@ -606,14 +619,22 @@ pub fn audit(store: &Store, fix: bool) -> Value {
         let wg_drift = drift_flag("wireguard");
         let route_drift = drift_flag("routes");
         let dhcpd_drift = drift_flag("dhcpd");
+        let unbound_drift = drift_flag("unbound");
 
-        let any_drift = file_drift || running_drift || iface_drift || wg_drift || route_drift || dhcpd_drift;
+        let any_drift = file_drift
+            || running_drift
+            || iface_drift
+            || wg_drift
+            || route_drift
+            || dhcpd_drift
+            || unbound_drift;
         if fix && any_drift {
             sys::syslog(5, "audit --fix: re-deploying committed config");
             return match repair_locked(store) {
                 Ok(v) => json!({"ok": true, "file_drift": file_drift, "running_drift": running_drift,
                                 "iface_drift": iface_drift, "wg_drift": wg_drift,
                                 "route_drift": route_drift, "dhcpd_drift": dhcpd_drift,
+                                "unbound_drift": unbound_drift,
                                 "adapters": adapter_drift, "fixed": v}),
                 Err(e) => errv("repair", &e),
             };
@@ -621,6 +642,7 @@ pub fn audit(store: &Store, fix: bool) -> Value {
         json!({"ok": true, "file_drift": file_drift, "running_drift": running_drift,
                "iface_drift": iface_drift, "wg_drift": wg_drift,
                "route_drift": route_drift, "dhcpd_drift": dhcpd_drift,
+               "unbound_drift": unbound_drift,
                "adapters": adapter_drift, "fixed": false})
     });
     match inner {
@@ -698,22 +720,39 @@ pub fn repair_if_drift(store: &Store) -> Value {
         // Read the artifact directly (child cannot read /etc).
         let actual = fs::read_to_string(boot_artifact(store)).unwrap_or_default();
         if actual == expected {
-            // v0.4: the dhcpd artifact is equally a managed, watched
-            // artifact — but only while [dhcpd] is actually managed.
-            // An unmanaged dhcpd's /etc/dhcpd.conf (seeded at install
-            // time from the operator's file) must NOT be clobbered by
-            // regeneration of a config that doesn't own it.
-            if let Some(_d) = &cfg.dhcpd {
-                let dhcpd_expected = match adapters::dhcpd::generate(&cfg) {
-                    Ok(t) => t,
-                    Err(e) => return errv("store", &format!("dhcpd regeneration failed: {}", e)),
+            // The dhcpd and unbound artifacts are equally managed,
+            // watched artifacts — but only while their sections are
+            // actually managed. An unmanaged daemon's config (seeded
+            // at install time from the operator's file) must NOT be
+            // clobbered by regeneration of a config that doesn't
+            // own it.
+            let artifacts_match =
+                |managed: bool, expected: Result<String, String>, actual_path: &std::path::Path| -> Result<bool, String> {
+                    if !managed {
+                        return Ok(true); // not ours to watch
+                    }
+                    let e = expected?;
+                    let a = fs::read_to_string(actual_path).unwrap_or_default();
+                    Ok(a == e)
                 };
-                let dhcpd_actual = fs::read_to_string(dhcpd_boot_artifact(store)).unwrap_or_default();
-                if dhcpd_actual == dhcpd_expected {
-                    return json!({"ok": true, "action": "none"});
-                }
-            } else {
+            let dhcpd_ok = artifacts_match(
+                cfg.dhcpd.is_some(),
+                adapters::dhcpd::generate(&cfg),
+                &dhcpd_boot_artifact(store),
+            );
+            let unbound_ok = artifacts_match(
+                cfg.unbound.is_some(),
+                adapters::unbound::generate(&cfg),
+                &unbound_boot_artifact(store),
+            );
+            if dhcpd_ok == Ok(true) && unbound_ok == Ok(true) {
                 return json!({"ok": true, "action": "none"});
+            }
+            if let Err(e) = dhcpd_ok {
+                return errv("store", &format!("dhcpd regeneration failed: {}", e));
+            }
+            if let Err(e) = unbound_ok {
+                return errv("store", &format!("unbound regeneration failed: {}", e));
             }
         }
         sys::syslog(4, "watcher: a managed artifact drifted from committed config; auto-repairing");

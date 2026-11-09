@@ -18,6 +18,20 @@ if ! [ -x /usr/local/bin/wg ]; then
     }
 fi
 
+# v0.8.0: DNSSEC root KSK trust anchor for [unbound] dnssec = true.
+# unbound-anchor(8) fetches the current root anchor; if it is absent,
+# unbound-checkconf fails the commit cleanly. Root KSK rollovers are
+# rare — re-run this installer to refresh the anchor.
+if [ ! -f /var/unbound/db/root.key ]; then
+    mkdir -p /var/unbound/db
+    if unbound-anchor -a /var/unbound/db/root.key; then
+        echo "seeded DNSSEC root anchor (/var/unbound/db/root.key)"
+    else
+        echo "WARNING: unbound-anchor failed (offline box?); [unbound] dnssec"
+        echo "commits will fail until this installer is re-run with network."
+    fi
+fi
+
 cargo build --release
 install -m 0755 target/release/omnidd /usr/local/sbin/omnidd
 install -m 0755 target/release/omnid  /usr/local/bin/omnid

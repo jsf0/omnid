@@ -926,6 +926,140 @@ fi
 [ -f $ART ] && [ "$(cat $ART)" = "" ] && ok "empty artifact retained (managed-subset steady state)" || bad "artifact missing or non-empty"
 
 echo
+echo "== T26: wg peer endpoint as a hostname (v0.8.0) =="
+# wg(8) resolves hostname endpoints at apply time (getaddrinfo under
+# the parent's pledge/unveil set — harness-verified); the kernel
+# stores the resolved address. Verification matches hostname
+# endpoints by PRESENCE + PORT only (the address legitimately moves
+# with dynamic DNS), and every apply re-resolves.
+ifconfig wg9 destroy 2>/dev/null
+HNPRIV=$(openssl rand -base64 32)
+HNPEER=$(openssl rand -base64 32)
+cat > $TDIR/cwg-hn.toml <<EOF
+[firewall]
+rules = ["pass out keep state"]
+
+[interfaces.wg9]
+ips = ["10.98.9.1/24"]
+up = true
+create = true
+
+[wireguard.wg9]
+private_key = "$HNPRIV"
+
+[[wireguard.wg9.peers]]
+public_key = "$HNPEER"
+allowed_ips = ["10.98.1.0/24"]
+endpoint = "one.one.one.one:51820"
+EOF
+if $OMNID load $TDIR/cwg-hn.toml >/dev/null && $OMNID commit --comment "T26 hostname endpoint" >/dev/null; then
+    ok "commit with hostname endpoint ok"
+else
+    bad "commit with hostname endpoint failed"
+fi
+# the kernel must hold a RESOLVED address (one.one.one.one has two A
+# records; accept either), not the literal hostname
+ifconfig wg9 | grep -qE "wgendpoint (1.1.1.1|1.0.0.1) 51820" \
+    && ok "endpoint resolved by wg(8) at apply time" \
+    || bad "endpoint not resolved: $(ifconfig wg9 | grep wgendpoint)"
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "wg drift      : false" && ok "audit clean (hostname endpoint matches by port)" || bad "hostname endpoint reported drift ($AUD)"
+# port drift is real drift and --fix re-resolves
+wg set wg9 peer "$HNPEER" endpoint 1.1.1.1:1234
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "wg drift      : true" && ok "endpoint port drift detected" || bad "port drift not detected ($AUD)"
+$OMNID audit --fix >/dev/null 2>&1
+ifconfig wg9 | grep -qE "wgendpoint (1.1.1.1|1.0.0.1) 51820" \
+    && ok "audit --fix re-resolved the hostname endpoint" \
+    || bad "fix did not restore endpoint: $(ifconfig wg9 | grep wgendpoint)"
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "wg drift      : false" && ok "audit clean after fix" || bad "wg drift dirty after fix ($AUD)"
+
+echo
+echo "== T27: dhcpd shared-network + unbound DoT/DNSSEC (v0.8.0) =="
+cat > $TDIR/csn1.toml <<EOF
+[firewall]
+rules = ["pass out keep state"]
+
+[interfaces.vether0]
+ips = ["10.10.0.1/24", "10.10.1.1/24"]
+up = true
+create = true
+
+[dhcpd]
+enabled = true
+listen = ["vether0"]
+domain = "edge.test"
+[dhcpd.subnets."10.10.0.0/24"]
+router = "10.10.0.1"
+shared_network = "lan"
+[dhcpd.subnets."10.10.1.0/24"]
+router = "10.10.1.1"
+shared_network = "lan"
+
+[unbound]
+enabled = true
+dnssec = true
+tls_upstream = true
+forwarders = ["9.9.9.9#dns.quad9.net"]
+EOF
+if $OMNID load $TDIR/csn1.toml >/dev/null && $OMNID commit --comment "T27 shared-network + DoT" >/dev/null; then
+    ok "commit with shared-network + DoT + DNSSEC ok"
+else
+    bad "commit failed (dhcpd -n / unbound-checkconf gate)"
+fi
+grep -q "^shared-network lan {$" /var/omnid/artifacts/dhcpd.conf \
+    && ok "dhcpd.conf groups subnets into shared-network lan" \
+    || bad "dhcpd.conf missing shared-network block"
+pgrep -x dhcpd >/dev/null && ok "dhcpd serving both shared subnets on vether0" || bad "dhcpd not running"
+grep -q "auto-trust-anchor-file: \"/var/unbound/db/root.key\"" /var/omnid/artifacts/unbound.conf \
+    && grep -q "forward-addr: 9.9.9.9@853#dns.quad9.net" /var/omnid/artifacts/unbound.conf \
+    && ok "unbound.conf has DNSSEC anchor + DoT forwarder" \
+    || bad "unbound.conf missing dnssec/DoT directives"
+pgrep -x unbound >/dev/null && ok "unbound running" || bad "unbound not running"
+# live proof through the TLS tunnel (network-dependent test).
+# unbound-host resolves IN-PROCESS via libunbound with our config:
+# a bogus signed domain comes back flagged (BOGUS...) — validation
+# on; a clean domain comes back with no marker.
+if unbound-host -C /var/unbound/etc/unbound.conf example.com 2>/dev/null | grep -q "has address" \
+    && ! unbound-host -C /var/unbound/etc/unbound.conf example.com 2>/dev/null | grep -q "BOGUS"; then
+    ok "query answered through the DoT tunnel, clean"
+else
+    bad "query through DoT tunnel failed (or flagged bogus)"
+fi
+# DNSSEC: a deliberately-bogus signed domain must be flagged BOGUS
+# (the security marker only prints with -v)
+if unbound-host -v -C /var/unbound/etc/unbound.conf dnssec-failed.org 2>/dev/null | grep -q "(BOGUS"; then
+    ok "bogus DNSSEC domain flagged BOGUS (validation on)"
+else
+    bad "bogus DNSSEC domain not flagged (validation off?)"
+fi
+# cross-check the RUNNING DAEMON (dig is a ports tool — optional):
+# the daemon must also SERVFAIL the bogus domain.
+if command -v dig >/dev/null 2>&1; then
+    if dig +time=5 +tries=1 @127.0.0.1 dnssec-failed.org A 2>/dev/null | grep -q "status: SERVFAIL"; then
+        ok "daemon refuses the bogus domain (SERVFAIL)"
+    else
+        bad "daemon did not SERVFAIL the bogus domain"
+    fi
+fi
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "dhcpd drift  : false" && echo "$AUD" | grep -q "unbound drift: false" \
+    && ok "audit clean for shared-network + DoT" || bad "drift dirty ($AUD)"
+# teardown: back to the plain baseline (services unmanage/stop)
+cat > $TDIR/csn2.toml <<'EOF'
+[firewall]
+rules = ["pass out keep state"]
+EOF
+if $OMNID load $TDIR/csn2.toml >/dev/null && $OMNID commit --comment "T27 teardown" >/dev/null; then
+    ok "teardown commit ok"
+else
+    bad "teardown commit failed"
+fi
+pgrep -x dhcpd >/dev/null && bad "dhcpd still running after unmanage" || ok "dhcpd stopped after unmanage"
+ifconfig vether0 destroy 2>/dev/null
+
+echo
 echo "== summary =="
 echo "PASS: $PASS  FAIL: $FAIL"
 echo

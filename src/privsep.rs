@@ -315,8 +315,16 @@ pub fn validate(req: &PrivReq) -> Result<(), String> {
             if let Some(p) = psk_path {
                 valid_path(p)?;
             }
-            if let Some((addr, port)) = endpoint {
-                valid_addr(addr)?;
+            if let Some((host, port)) = endpoint {
+                // v0.8.0: the endpoint host may be an IPv4 literal or
+                // a resolvable hostname — wg(8) resolves it at apply
+                // time (getaddrinfo under this process's pledge set,
+                // `dns` included; no shell, so the charset bounds argv).
+                if crate::model::parse_ipv4(host).is_none()
+                    && !crate::model::valid_hostname(host)
+                {
+                    return Err(format!("bad endpoint host {:?}", host));
+                }
                 if *port == 0 {
                     return Err("bad endpoint port".to_string());
                 }
@@ -772,11 +780,18 @@ mod tests {
         assert!(validate(&mk(true, None, vec![], None)).is_err());
         // /32 aips ARE allowed (unlike routes)
         assert!(validate(&mk(true, None, vec!["10.99.1.1/32"], None)).is_ok());
-        // bad endpoint addr (hostnames not allowed in v0.4)
-        assert!(validate(&mk(true, Some(("vpn.example.com", 51820)), vec!["10.0.0.0/8"], None)).is_err());
+        // bad endpoint (injection shapes still rejected; plain
+        // hostnames are ALLOWED since v0.8.0 — see below)
+        assert!(validate(&mk(true, Some(("vpn.example.com;rm", 51820)), vec!["10.0.0.0/8"], None)).is_err());
         // endpoint port 0
         assert!(validate(&mk(true, Some(("203.0.113.9", 0)), vec!["10.0.0.0/8"], None)).is_err());
         assert!(validate(&mk(false, None, vec!["10.0.0.0/8"], None)).is_ok()); // no psk is fine
+        // v0.8.0: hostname endpoint hosts are accepted (wg(8)
+        // resolves them under the parent's pledge set); injection
+        // shapes are not hostnames and are rejected.
+        assert!(validate(&mk(true, Some(("upstream.example.org", 51820)), vec!["10.0.0.0/8"], None)).is_ok());
+        assert!(validate(&mk(true, Some(("example.org;rm -rf", 51820)), vec!["10.0.0.0/8"], None)).is_err());
+        assert!(validate(&mk(true, Some(("-F", 51820)), vec!["10.0.0.0/8"], None)).is_err());
         // keepalive out of range
         assert!(validate(&mk(true, None, vec!["10.0.0.0/8"], Some(4000))).is_err());
         // malformed aip

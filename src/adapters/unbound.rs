@@ -80,6 +80,20 @@ pub fn generate(cfg: &Config) -> Result<String, String> {
     }
     s.push_str("\thide-identity: yes\n");
     s.push_str("\thide-version: yes\n");
+    // v0.8.0 DNSSEC: validate answers against the root KSK anchor.
+    // The anchor file is seeded by install.sh (unbound-anchor(8));
+    // if it is missing, unbound-checkconf fails the commit cleanly.
+    if u.dnssec {
+        s.push_str("\tauto-trust-anchor-file: \"/var/unbound/db/root.key\"\n");
+    }
+    // v0.8.0 DoT: unbound validates the upstream server certificate
+    // against this CA bundle and the per-forwarder #tls-name (model
+    // check enforces a name on every forwarder when tls_upstream —
+    // without a name unbound does not validate at all, a silent MITM
+    // downgrade).
+    if u.tls_upstream {
+        s.push_str("\ttls-cert-bundle: /etc/ssl/cert.pem\n");
+    }
     // Static records, grouped into authoritative local zones.
     let mut zones: Vec<String> = Vec::new();
     for name in u.records.keys() {
@@ -98,7 +112,17 @@ pub fn generate(cfg: &Config) -> Result<String, String> {
         s.push_str("\nforward-zone:\n");
         s.push_str("\tname: \".\"\n");
         for fw in &u.forwarders {
-            s.push_str(&format!("\tforward-addr: {}\n", fw));
+            if u.tls_upstream {
+                // "ip#tls-name" -> "ip@853#tls-name" (DoT port + the
+                // name unbound validates the certificate against).
+                let (ip, tls) = fw.split_once('#').unwrap_or((fw.as_str(), ""));
+                s.push_str(&format!("\tforward-addr: {}@853#{}\n", ip, tls));
+            } else {
+                s.push_str(&format!("\tforward-addr: {}\n", fw));
+            }
+        }
+        if u.tls_upstream {
+            s.push_str("\tforward-tls-upstream: yes\n");
         }
         s.push_str("\tforward-first: no\n");
     }
@@ -312,6 +336,34 @@ forwarders = [\"9.9.9.9\", \"1.1.1.1\"]
 \"nas.edge.lan\" = \"10.10.0.51\"
 \"gw.other.lan\" = \"192.168.50.1\"
 "
+    }
+
+    #[test]
+    fn generate_dot_and_dnssec() {
+        // v0.8.0: dnssec adds the root anchor; tls_upstream switches
+        // the forward-zone to DoT with per-forwarder TLS names.
+        let t = "[unbound]\nenabled = true\ndnssec = true\ntls_upstream = true\n\
+                  forwarders = [\"9.9.9.9#dns.quad9.net\", \"149.112.112.112#dns.quad9.net\"]\n";
+        let cfg = Config::parse(t).unwrap();
+        cfg.check().unwrap();
+        let text = generate(&cfg).unwrap();
+        assert!(text.contains("\tauto-trust-anchor-file: \"/var/unbound/db/root.key\"\n"));
+        assert!(text.contains("\ttls-cert-bundle: /etc/ssl/cert.pem\n"));
+        assert!(text.contains("\tforward-addr: 9.9.9.9@853#dns.quad9.net\n"));
+        assert!(text.contains("\tforward-addr: 149.112.112.112@853#dns.quad9.net\n"));
+        assert!(text.contains("\tforward-tls-upstream: yes\n"));
+        // DoT without a #tls-name on a forwarder is a silent MITM
+        // downgrade (unbound would not validate the certificate) —
+        // rejected at model check.
+        let bad = "[unbound]\nenabled = true\ntls_upstream = true\nforwarders = [\"9.9.9.9\"]\n";
+        assert!(Config::parse(bad).unwrap().check().is_err());
+        let bad_tls = "[unbound]\nenabled = true\ntls_upstream = true\nforwarders = [\"9.9.9.9#bad..name\"]\n";
+        assert!(Config::parse(bad_tls).unwrap().check().is_err());
+        // plain config unchanged
+        let plain = generate(&Config::parse(cfg_toml()).unwrap()).unwrap();
+        assert!(!plain.contains("trust-anchor"));
+        assert!(!plain.contains("tls-"));
+        assert!(plain.contains("\tforward-addr: 9.9.9.9\n"));
     }
 
     #[test]

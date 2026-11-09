@@ -276,9 +276,24 @@ pub struct UnboundCfg {
     #[serde(default)]
     pub access: Vec<String>,
     /// Upstream recursive servers, forwarded for all zones
-    /// (`forward-zone: name "."`). Required when enabled.
+    /// (`forward-zone: name "."`). Each entry is "ip" or "ip#tls-name"
+    /// (v0.8.0: the TLS server name used for certificate validation
+    /// when `tls_upstream` is set). Required when enabled.
     #[serde(default)]
     pub forwarders: Vec<String>,
+    /// Validate answers with DNSSEC (v0.8.0): emits
+    /// `auto-trust-anchor-file` pointing at the root KSK anchor
+    /// (/var/unbound/db/root.key, seeded by install.sh via
+    /// unbound-anchor(8); KSK rollovers are rare — re-run install.sh
+    /// to refresh the anchor). The upstream must pass DNSSEC records.
+    #[serde(default)]
+    pub dnssec: bool,
+    /// Forward over TLS (DoT, v0.8.0): every forwarder must carry a
+    /// "#tls-name" (unbound without a name does not validate the
+    /// server certificate — a silent MITM downgrade; rejected at
+    /// model check). Requires tls-cert-bundle (base CA bundle).
+    #[serde(default)]
+    pub tls_upstream: bool,
     /// Static A records, keyed by FQDN ("printer.edge.lan"). The
     /// record's zone (last two labels) becomes a `local-zone ...
     /// static` so the LAN namespace is fully authoritative here.
@@ -296,6 +311,12 @@ pub struct DhcpdSubnet {
     /// Dynamic pool bounds; omit for a reservations-only subnet.
     #[serde(default)]
     pub range: Vec<String>,
+    /// Optional shared-network membership (v0.8.0): subnets sharing a
+    /// physical network are grouped into one `shared-network <name>`
+    /// block in the generated dhcpd.conf. Members must genuinely share
+    /// L2 — dhcpd -n remains the semantic gate.
+    #[serde(default)]
+    pub shared_network: Option<String>,
 }
 
 /// One host reservation (`[dhcpd.hosts."<name>"]`).
@@ -351,15 +372,52 @@ pub fn parse_ipv4(s: &str) -> Option<u32> {
     Some(v)
 }
 
-/// "a.b.c.d:port" (WireGuard peer endpoint form).
+/// "a.b.c.d:port" or "hostname:port" (WireGuard peer endpoint form,
+/// v0.8.0: the host may be an IPv4 address or a resolvable hostname —
+/// wg(8) resolves it via getaddrinfo at apply time under the parent's
+/// pledge/unveil set; the kernel stores the resolved address).
 pub fn parse_endpoint(s: &str) -> Option<(String, u16)> {
-    let (addr, port) = s.rsplit_once(':')?;
-    parse_ipv4(addr)?;
+    let (host, port) = s.rsplit_once(':')?;
+    if parse_ipv4(host).is_none() && !valid_hostname(host) {
+        return None;
+    }
     let p: u32 = port.parse().ok()?;
     if p == 0 || p > 65535 {
         return None;
     }
-    Some((addr.to_string(), p as u16))
+    Some((host.to_string(), p as u16))
+}
+
+/// Is an endpoint host an IPv4 literal (vs a resolvable hostname)?
+/// Hostname-configured peers verify by port only — the kernel holds
+/// the last-resolved address, which legitimately moves (dynamic DNS).
+pub fn endpoint_host_is_ip(s: &str) -> bool {
+    parse_ipv4(s).is_some()
+}
+
+/// RFC 1123-ish hostname: alnum-start/end labels (max 63) separated by
+/// dots, letters/digits/hyphen inside, 1..=253 bytes total. Single
+/// labels are allowed (resolver search domains apply). Used for wg
+/// peer endpoint hosts and unbound DoT TLS server names — both flow
+/// into exec'd argv (no shell), so the charset also bounds argv.
+pub fn valid_hostname(s: &str) -> bool {
+    if s.is_empty() || s.len() > 253 {
+        return false;
+    }
+    for label in s.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let first = label.chars().next().unwrap();
+        let last = label.chars().last().unwrap();
+        if !first.is_ascii_alphanumeric() || !last.is_ascii_alphanumeric() {
+            return false;
+        }
+        if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return false;
+        }
+    }
+    true
 }
 
 /// Does `addr` fall inside `net/plen`?
@@ -568,7 +626,7 @@ impl Config {
                 }
                 if let Some(ep) = &peer.endpoint {
                     if parse_endpoint(ep).is_none() {
-                        return Err(format!("wireguard.{}.peers[{}]: bad endpoint {:?} (want \"a.b.c.d:port\")", name, i, ep));
+                        return Err(format!("wireguard.{}.peers[{}]: bad endpoint {:?} (want \"a.b.c.d:port\" or \"hostname:port\")", name, i, ep));
                     }
                 }
                 if let Some(psk) = &peer.preshared_key {
@@ -625,6 +683,17 @@ impl Config {
                 let ap = parse_addr_prefix(prefix)
                     .ok_or_else(|| format!("dhcpd.subnets: bad prefix {:?}", prefix))?;
                 let net = parse_ipv4(&ap.addr).unwrap_or(0);
+                // v0.8.0: shared-network membership name.
+                if let Some(sn) = &sub.shared_network {
+                    if sn.is_empty()
+                        || sn.len() > 24
+                        || !sn.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                        || sn.starts_with('-')
+                        || sn.ends_with('-')
+                    {
+                        return Err(format!("dhcpd.subnets {}: bad shared_network name {:?}", prefix, sn));
+                    }
+                }
                 if let Some(r) = &sub.router {
                     match parse_ipv4(r) {
                         Some(ip) if ip_in_prefix(ip, net, ap.prefix) => {}
@@ -717,8 +786,23 @@ impl Config {
                 }
             }
             for fw in &d.forwarders {
-                if parse_ipv4(fw).is_none() {
+                // "ip" or "ip#tls-name" (DoT)
+                let (ip, tls) = match fw.split_once('#') {
+                    Some((i, t)) => (i, Some(t)),
+                    None => (fw.as_str(), None),
+                };
+                if parse_ipv4(ip).is_none() {
                     return Err(format!("unbound: bad forwarder {:?}", fw));
+                }
+                if let Some(t) = tls {
+                    if !valid_hostname(t) {
+                        return Err(format!("unbound: bad forwarder TLS name {:?} in {:?}", t, fw));
+                    }
+                } else if d.tls_upstream {
+                    return Err(format!(
+                        "unbound: tls_upstream requires a #tls-name on every forwarder (no name = no certificate validation): {:?}",
+                        fw
+                    ));
                 }
             }
             let mut zones: Vec<String> = Vec::new();
@@ -1095,9 +1179,12 @@ mod tests {
         // bad private key
         let t = wg_toml().replace(PRIV_A, "not-a-key!!");
         assert!(Config::parse(&t).unwrap().check().is_err());
-        // bad endpoint (hostname not allowed in v0.4)
-        let t = wg_toml().replace("203.0.113.10:51820", "vpn.example.com:51820");
+        // bad endpoint (still rejected: not an IP and not a hostname)
+        let t = wg_toml().replace("203.0.113.10:51820", "vpn.example.com:5182 0");
         assert!(Config::parse(&t).unwrap().check().is_err());
+        // (hostname endpoints are ALLOWED since v0.8.0 — the
+        // hostname_endpoint_semantics test in the wg adapter covers
+        // the accept path and the port-only verify semantics)
         // empty allowed_ips
         let t = wg_toml().replace("allowed_ips = [\"10.99.1.0/24\", \"10.99.2.7/32\"]", "allowed_ips = []");
         assert!(Config::parse(&t).unwrap().check().is_err());
@@ -1174,11 +1261,22 @@ range = [\"10.10.0.100\", \"10.10.0.200\"]
     #[test]
     fn endpoint_parsing() {
         assert_eq!(parse_endpoint("203.0.113.7:51820").unwrap(), ("203.0.113.7".into(), 51820));
-        assert!(parse_endpoint("host:51820").is_none());
+        // v0.8.0: hostname endpoints (wg(8) resolves at apply time)
+        assert_eq!(parse_endpoint("upstream.example.org:51820").unwrap(), ("upstream.example.org".into(), 51820));
+        assert!(parse_endpoint("nas:51820").is_some()); // single label: search domains apply
+        assert!(parse_endpoint("example.org;rm:51820").is_none());
+        assert!(parse_endpoint("-F:51820").is_none());
+        assert!(parse_endpoint("a..b:51820").is_none());
+        assert!(parse_endpoint("-lead.org:51820").is_none());
+        assert!(parse_endpoint("trail-.org:51820").is_none());
         assert!(parse_endpoint("1.2.3.4:0").is_none());
         assert!(parse_endpoint("1.2.3.4:99999").is_none());
         assert!(parse_endpoint("1.2.3.4").is_none());
         assert!(parse_endpoint("1.2.3.4:51820:6").is_none());
+        // host classification drives verify semantics: IP = exact
+        // match, hostname = port-only match
+        assert!(endpoint_host_is_ip("1.2.3.4"));
+        assert!(!endpoint_host_is_ip("one.example.org"));
     }
 
     #[test]

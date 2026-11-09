@@ -159,7 +159,10 @@ child. Crash-rate limiting lives in the supervisor.
   `[a-z0-9]{1,15}`, wg interface names `wg[0-9]+`, WireGuard keys
   44-char base64 decoding to 32 bytes, paths strictly under
   `/var/omnid/` with no `..`, addresses parsed as IPv4, endpoints as
-  `v4:port`, descriptions printable-ASCII and never flag-leading,
+  `v4:port` or RFC 1123 `hostname:port` (v0.8.0 — wg(8) resolves the
+  hostname at apply time via getaddrinfo; the parent already holds
+  the `dns` promise, ktrace-verified harness: no PLDG/NAMI
+  violations), descriptions printable-ASCII and never flag-leading,
   MTU and keepalive bounds. Everything else is rejected and logged.
 - The parent's unveil set makes /dev/pf, /dev/null, /var/db (dhcpd's
   lease database) and /var/empty (dhcpd's chroot target) its only
@@ -286,8 +289,13 @@ routes -> pf -> dhcpd** (v0.4).
   Host reservations (`[dhcpd.hosts."<name>"]` with `mac` + `address`,
   validated case-insensitively against the configured subnets, emitted
   as `host <name> { hardware ethernet ...; fixed-address ...; }`).
-  Absent section = never touched; `enabled = false` = managed but
-  stopped; section removed after being managed = stopped.
+  Shared networks (v0.8.0): a subnet may declare
+  `shared_network = "<name>"`; members are grouped into one
+  `shared-network <name>` block in the artifact (subnets sharing a
+  physical network — `dhcpd -n` remains the semantic gate; the
+  host-reservation address check is unchanged). Absent section =
+  never touched; `enabled = false` = managed but stopped; section
+  removed after being managed = stopped.
 - **DNS forwarder** (`[unbound]`, v0.5): generated
   `/var/unbound/etc/unbound.conf` artifact (symlink to
   `/var/omnid/artifacts/unbound.conf`; unbound reads it pre-chroot, so
@@ -305,7 +313,18 @@ routes -> pf -> dhcpd** (v0.4).
   localhost always allowed; `forwarders` become a catch-all
   forward-zone (required when enabled); `records` become
   `local-zone ... static` + `local-data` A records with the zone
-  derived from each record's last two labels. Same absent/false/
+  derived from each record's last two labels. DNSSEC (v0.8.0):
+  `dnssec = true` emits `auto-trust-anchor-file` pointing at
+  /var/unbound/db/root.key — seeded by install.sh via
+  unbound-anchor(8) (a missing anchor fails unbound-checkconf, so
+  the commit fails cleanly; root KSK rollovers are rare — re-run
+  install.sh to refresh). DoT (v0.8.0): `tls_upstream = true`
+  switches the forward-zone to `forward-tls-upstream: yes` with
+  `tls-cert-bundle: /etc/ssl/cert.pem` and per-forwarder
+  `"ip#tls-name"` entries emitted as `forward-addr: ip@853#tls-name`;
+  the model check REQUIRES a tls-name on every forwarder when
+  tls_upstream is set (without a name unbound does not validate the
+  server certificate — a silent MITM downgrade). Same absent/false/
   removed semantics as dhcpd.
 - **Kernel sysctls** (`[sysctl]`, v0.6; arbitrary entries since
   v0.6.1): any knob sysctl(8) can resolve — `hw.setperf`,
@@ -528,13 +547,8 @@ recorded so later versions do not rediscover them:
 ## Deliberately NOT in v0.6
 
 - rdomain management
-- wg endpoint hostnames (IPv4 literal endpoints only for now —
-  resolution in the parent would need a resolver story)
-- dhcpd shared networks / dynamic-DNS reservations
-- unbound DNSSEC validation (auto-trust-anchor) and DNS-over-TLS
-  upstreams — both need files/keys outside the chroot that the
-  generated config currently omits; the operator's own artifact
-  extension or a later version can add them
+- (v0.8.0 shipped the three below — kept here only as history)
+- dhcpd dynamic-DNS reservations (shared networks SHIPPED in v0.8.0)
 - sysctl knobs that are not readable back (write-only knobs cannot
   pass the verified read-back at commit time)
 - wireless MAC-based interface renaming / hostap bridges

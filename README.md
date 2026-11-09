@@ -8,10 +8,14 @@ if anything fails. See `DESIGN.md` for the architecture.
 Adapters: **pf** (firewall), **interfaces** (addresses/MTU/link
 state/creation, WAN DHCP via dhcpleased, wireless hostap), **static
 routes** (gateway routes, /32 host routes, interface routes),
-**WireGuard** (keys, listen port, peer set, aips, endpoints, PSKs,
-keepalives), **DHCP server** (dhcpd subnets/ranges/options, host
+**WireGuard** (keys, listen port, peer set, aips, endpoints — IPv4
+literals or resolvable hostnames, PSKs,
+keepalives), **DHCP server** (dhcpd subnets/ranges/options, shared
+networks, host
 reservations, with service control), **DNS forwarder** (unbound:
-listen ACLs, upstream forwarders, static LAN records, with service
+listen ACLs, upstream forwarders — plain UDP or DNS-over-TLS with
+per-forwarder certificate names, DNSSEC validation, static LAN
+records, with service
 control), **kernel sysctls** (arbitrary entries — any knob sysctl(8)
 can resolve, applied live by the unpledged setter and at boot via the
 managed artifact), and the **box resolver** (resolv.conf +
@@ -97,7 +101,9 @@ address = "10.10.0.50"
 enabled = true
 listen = ["vether0"]
 access = ["10.10.0.0/24"]
-forwarders = ["9.9.9.9", "1.1.1.1"]
+forwarders = ["9.9.9.9#dns.quad9.net"]
+tls_upstream = true      # DNS-over-TLS; every forwarder needs a #name
+dnssec = true            # validate answers (anchor seeded by install.sh)
 
 [unbound.records]
 "printer.edge.lan" = "10.10.0.50"
@@ -187,7 +193,7 @@ or the daemon dies.
 - `cargo test` — unit tests (crypto RFC 7748 vectors, model, store,
   adapters, privsep validators)
 - `tests/integration.sh` — root integration suite on a live pf system
-  (190 assertions); independently verifies via `pfctl`, `ifconfig`,
+  (207 assertions); independently verifies via `pfctl`, `ifconfig`,
   `route`, `sysctl` and `pgrep` that every claim holds — including
   end-to-end WireGuard key agreement against the wg(4) driver,
   interface-route renumber convergence, dhcpd works-or-reverts, unbound

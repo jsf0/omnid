@@ -356,6 +356,17 @@ pub fn harden_parent() -> Result<(), String> {
             // the whole reason resolv.conf is managed in-place by the
             // parent instead of via a symlink like pf/dhcpd/unbound.
             ("/etc/resolv.conf", "rwc"),
+            // v0.8.0: wg(8) resolves hostname-configured peer
+            // endpoints via getaddrinfo at apply time; hosts-file
+            // lookups are part of the default search order on
+            // operator boxes (ktrace-verified not to be read when
+            // resolv.conf has no `lookup` directive, unveiled anyway
+            // for boxes that set `lookup file ...`). Non-secret.
+            ("/etc/hosts", "r"),
+            // v0.8.0: unbound reads the CA bundle before chrooting
+            // when tls_upstream (DoT) is configured — it runs on this
+            // process's veil. Public certificates only.
+            ("/etc/ssl/cert.pem", "r"),
             ("/dev/pf", "rw"),
             ("/dev/null", "rw"),
             ("/dev/log", "rw"),

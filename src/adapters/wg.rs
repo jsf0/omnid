@@ -183,10 +183,31 @@ fn peer_plan(peer: &WgPeer) -> Result<PeerPlan, String> {
 
 fn peer_matches(live: &WgPeerState, want: &PeerPlan) -> bool {
     live.psk == want.psk.is_some()
-        && live.endpoint == want.endpoint
+        && endpoints_match(live.endpoint.as_ref(), want.endpoint.as_ref())
         && live.aips == want.aips
         && live.pka == want.pka
         && live.descr == want.descr
+}
+
+/// Endpoint comparison: IP-configured endpoints compare exactly.
+/// Hostname-configured endpoints (v0.8.0) compare PRESENCE + PORT
+/// only — the kernel stores the last-resolved address, which
+/// legitimately moves (dynamic DNS); re-resolution happens in apply.
+fn endpoints_match(
+    live: Option<&(String, u16)>,
+    want: Option<&(String, u16)>,
+) -> bool {
+    match (live, want) {
+        (None, None) => true,
+        (Some((lh, lp)), Some((wh, wp))) => {
+            if crate::model::endpoint_host_is_ip(wh) {
+                lh == wh && lp == wp
+            } else {
+                lp == wp // hostname: port only
+            }
+        }
+        _ => false,
+    }
 }
 
 fn expected_pubkey(w: &WgCfg) -> Result<String, String> {
@@ -261,8 +282,18 @@ fn apply_one(name: &str, w: &WgCfg, old_w: Option<&WgCfg>, strict: bool, tmp: &P
     let old_peers: Vec<&WgPeer> = old_w.map(|o| o.peers.iter().collect()).unwrap_or_default();
     for peer in &w.peers {
         let want = peer_plan(peer)?;
+        // v0.8.0: a hostname-configured endpoint is re-applied on
+        // EVERY apply — wg(8) re-resolves it, so each commit, daemon
+        // start and audit --fix refreshes dynamic DNS. (The kernel
+        // stores the resolved sockaddr; it never re-resolves on its
+        // own.) Port-only matching keeps steady-state drift-free.
+        let hostname_ep = want
+            .endpoint
+            .as_ref()
+            .map(|(h, _)| !crate::model::endpoint_host_is_ip(h))
+            .unwrap_or(false);
         match live.peers.get(&peer.public_key) {
-            Some(cur) if peer_matches(cur, &want) => continue,
+            Some(cur) if peer_matches(cur, &want) && !hostname_ep => continue,
             Some(_) => {
                 let (code, _o, err) = ops::get().wg_peer_del(name, &peer.public_key)?;
                 if code != 0 {
@@ -553,6 +584,53 @@ wg0: flags=8082<BROADCAST,NOARP,MULTICAST> mtu 1420
         // aip ordering does not matter
         let want_rev = PeerPlan { aips: vec!["10.0.0.0/8".into()], ..want.clone() };
         assert!(peer_matches(&live, &want_rev));
+    }
+
+    #[test]
+    fn hostname_endpoint_semantics() {
+        // v0.8.0: hostname-configured endpoints match by PRESENCE +
+        // PORT only — the kernel holds the last-resolved address,
+        // which legitimately moves (dynamic DNS). IP endpoints still
+        // compare exactly.
+        let live = WgPeerState {
+            descr: None,
+            psk: false,
+            pka: None,
+            endpoint: Some(("198.51.100.7".into(), 51820)), // resolved
+            aips: vec!["10.0.0.0/8".into()],
+        };
+        let want = PeerPlan {
+            psk: None,
+            endpoint: Some(("upstream.example.org".into(), 51820)), // hostname
+            aips: vec!["10.0.0.0/8".into()],
+            pka: None,
+            descr: None,
+        };
+        // same port, different (resolved) address: MATCH
+        assert!(peer_matches(&live, &want));
+        // wrong port: MISMATCH
+        let want_port = PeerPlan {
+            endpoint: Some(("upstream.example.org".into(), 12345)),
+            ..want.clone()
+        };
+        assert!(!peer_matches(&live, &want_port));
+        // endpoint absent live: MISMATCH (never configured)
+        let live_noep = WgPeerState { endpoint: None, ..live.clone() };
+        assert!(!peer_matches(&live_noep, &want));
+        // IP-configured want still compares exactly
+        let want_ip = PeerPlan {
+            endpoint: Some(("203.0.113.10".into(), 51820)),
+            ..want.clone()
+        };
+        assert!(!peer_matches(&live, &want_ip));
+        // peer_plan accepts a hostname endpoint
+        let cfg = Config::parse(
+            "[wireguard.wg9]\nprivate_key = \"dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=\"\n\n[interfaces.wg9]\ncreate = true\nup = true\n\n[[wireguard.wg9.peers]]\npublic_key = \"lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA=\"\nallowed_ips = [\"10.99.0.0/16\"]\nendpoint = \"upstream.example.org:51820\"\n",
+        )
+        .unwrap();
+        cfg.check().unwrap();
+        let plan = peer_plan(&cfg.wireguard["wg9"].peers[0]).unwrap();
+        assert_eq!(plan.endpoint, Some(("upstream.example.org".into(), 51820)));
     }
 
     #[test]

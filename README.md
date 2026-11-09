@@ -149,12 +149,14 @@ or the daemon dies.
   `ps(1)`, so the old `ifconfig wgX wgkey <key>` path was a live
   secret leak; `wg set <if> private-key <file>` is not. Peer
   descriptions stay on ifconfig (not secret). The wireless `wpakey`
-  was the same class of leak and is closed the same way by a
-  different route (v0.7.2): wireless config is applied at BOOT via
-  the managed `/etc/hostname.<if>` artifact (netstart consumes it),
-  so the wpakey never crosses the runtime RPC surface or any argv
-  while the system is up. The only remaining window is
-  netstart's boot-time ifconfig argv, milliseconds once per boot.
+  was the same class of leak and is closed by a different route
+  (v0.7.2/v0.7.3): wireless config lives in the managed
+  `/etc/hostname.<if>` artifact, which netstart applies at boot and
+  omnid applies immediately on a live radio (the per-line action of
+  `sh /etc/netstart <if>`, executed directly from the artifact — no
+  shell, tokens re-validated). The wpakey therefore never crosses
+  the runtime RPC surface; it appears in the applying ifconfig's argv
+  only inside the brief apply window, exactly as under netstart.
 - **dhcpd has no reload**: a config change means a stop+start through
   the privileged parent (bounded wait, SIGKILL fallback). An unchanged
   config re-deploy (audit --fix, watcher, boot) never bounces the

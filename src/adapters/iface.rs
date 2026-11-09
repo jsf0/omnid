@@ -5,22 +5,25 @@
 //! live state; hashing feeds the combined snapshot used for verified
 //! reverts.
 //!
-//! v0.7.2: WIRELESS ([interfaces.X.wireless]) is applied at BOOT via
-//! the managed /etc/hostname.<X> artifact — the pf.conf symlink
-//! pattern, consumed by netstart(8). The wpakey therefore never
-//! crosses the runtime RPC surface and never appears in any process
-//! argv (OpenBSD exposes argv to every local user via ps(1) —
-//! security-audit H1). The artifact is the only application path;
-//! verification and drift compare it against a fresh regeneration,
-//! exactly like the dhcpd/unbound artifacts. netstart facts, all
-//! VM-verified: lines are split on RAW whitespace (no quote
+//! v0.7.2/v0.7.3: WIRELESS ([interfaces.X.wireless]) lives in the
+//! managed /etc/hostname.<X> artifact — the pf.conf symlink pattern.
+//! Two application paths share one artifact: netstart(8) applies it
+//! at boot, and for a LIVE wireless radio (an interface reporting
+//! ieee80211 state) omnid applies the same ifconfig line immediately
+//! — the exact per-line action `sh /etc/netstart <if>` performs,
+//! executed directly from the artifact (no shell, tokens re-validated
+//! in the parent). The wpakey therefore never crosses the runtime
+//! RPC surface; it appears in argv only inside the apply window,
+//! exactly as it would under netstart itself. Non-radio interfaces
+//! (or not-yet-created ones) keep the artifact boot-pending. netstart
+//! facts, all VM-verified: lines split on RAW whitespace (no quote
 //! processing — nwids may not contain spaces, enforced at model
 //! check); comment lines are skipped; a non-inet line is applied as
 //! `ifconfig <if> <line>` verbatim; netstart normalizes the file to
 //! root:wheel (the _omnid-owned artifact draws a cosmetic WARNING and
 //! a chown at each boot — the supervisor's chown loop restores
-//! _omnid ownership at daemon start, and tmp+rename lets the child
-//! replace the root-owned file regardless).
+//! ownership at daemon start, and tmp+rename lets the child replace
+//! the root-owned file regardless).
 
 use crate::model::{parse_addr_prefix, Config, InterfaceCfg, WirelessCfg};
 use crate::ops;
@@ -36,6 +39,22 @@ pub struct IfaceState {
     pub up: bool,
     /// IPv4 autoconf (dhcpleased) armed — the AUTOCONF4 flag.
     pub autoconf: bool,
+    /// Wireless state, if the interface reports an ieee80211 section
+    /// — also the "this is a live radio" probe that gates immediate
+    /// artifact application.
+    pub wlan: Option<WlanState>,
+}
+
+/// Deterministic live wireless state. The wpakey is never disclosed
+/// by the kernel — only its presence (the `wpakey` word in the
+/// ieee80211 status line).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WlanState {
+    pub nwid: String,
+    pub chan: Option<u16>,
+    pub wpakey: bool,
+    pub mode: Option<String>,
+    pub hostap: bool,
 }
 
 /// "0xffffff00" -> 24 (None if non-contiguous).
@@ -56,6 +75,11 @@ fn netmask_hex_to_prefix(hex: &str) -> Option<u8> {
 
 pub fn parse_ifconfig_output(out: &str) -> IfaceState {
     let mut st = IfaceState::default();
+    // ifconfig(8) prints the `media:` line BEFORE the `ieee80211:`
+    // line, so the media-derived wireless fields are carried here and
+    // folded into the WlanState when it exists (or is created).
+    let mut media_mode: Option<String> = None;
+    let mut media_hostap = false;
     for (idx, line) in out.lines().enumerate() {
         let line = line.trim_start();
         // Audit M8: flags and mtu live ONLY on the first line (the
@@ -82,6 +106,58 @@ pub fn parse_ifconfig_output(out: &str) -> IfaceState {
         }
         if let Some(a) = line.strip_prefix("description: ") {
             st.description = Some(a.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("ieee80211:") {
+            // Wireless status line (ifconfig.c ieee80211_status):
+            // "\tieee80211: nwid <name> chan <n> [bssid ...] [ wpakey]"
+            // nwid is printed by print_string(): quoted if it contains
+            // spaces or escapables.
+            let w = st.wlan.get_or_insert_with(WlanState::default);
+            let rest = rest.trim_start();
+            if let Some(after) = rest.strip_prefix("nwid ") {
+                // nwid runs until " chan ", " bssid ", " nwkey",
+                // " wpakey", or end of line.
+                let end = [
+                    after.find(" chan "),
+                    after.find(" bssid "),
+                    after.find(" nwkey"),
+                    after.find(" wpakey"),
+                ]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(after.len());
+                let raw = &after[..end];
+                let nwid = if raw.starts_with('"') {
+                    unquote_nwid(raw)
+                } else {
+                    raw.to_string()
+                };
+                w.nwid = nwid;
+            }
+            let mut it = rest.split_whitespace();
+            while let Some(tok) = it.next() {
+                if tok == "chan" {
+                    if let Some(n) = it.next().and_then(|t| t.parse().ok()) {
+                        w.chan = Some(n);
+                    }
+                } else if tok == "wpakey" {
+                    w.wpakey = true;
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("media:") {
+            // "\tmedia: IEEE802.11 autoselect mode 11n hostap"
+            // (mediaopt options print as trailing words).
+            let toks: Vec<&str> = rest.split_whitespace().collect();
+            for (i, t) in toks.iter().enumerate() {
+                if *t == "mode" {
+                    if let Some(m) = toks.get(i + 1) {
+                        media_mode = Some(m.to_string());
+                    }
+                }
+                if *t == "hostap" {
+                    media_hostap = true;
+                }
+            }
         } else if let Some(rest) = line.strip_prefix("inet ") {
             let mut it = rest.split_whitespace();
             if let (Some(addr), Some(_kw), Some(mask)) = (it.next(), it.next(), it.next()) {
@@ -91,7 +167,54 @@ pub fn parse_ifconfig_output(out: &str) -> IfaceState {
             }
         }
     }
+    // Fold the media-derived wireless fields into the wlan state
+    // (creating it only if the media line actually looked wireless).
+    if media_mode.is_some() || media_hostap {
+        let w = st.wlan.get_or_insert_with(WlanState::default);
+        if media_mode.is_some() {
+            w.mode = media_mode;
+        }
+        if media_hostap {
+            w.hostap = true;
+        }
+    }
     st
+}
+
+/// Undo ifconfig's print_string() quoting for nwids with spaces etc.
+fn unquote_nwid(s: &str) -> String {
+    let inner = s
+        .strip_prefix('"')
+        .and_then(|x| x.strip_suffix('"'))
+        .unwrap_or(s);
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push(other);
+                }
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Does the live wireless state match the desired config?
+fn wlan_matches(live: &WlanState, want: &WirelessCfg) -> bool {
+    live.nwid == want.nwid
+        && live.wpakey // presence only; the kernel never reports the value
+        && live.chan == Some(want.chan)
+        && live.mode == want.mode
+        && live.hostap == want.hostap
 }
 
 pub fn state(name: &str) -> Result<IfaceState, String> {
@@ -128,8 +251,8 @@ fn hash_line(s: &IfaceState) -> String {
         format!("{:?}", s.addrs)
     };
     format!(
-        "addrs={},mtu={:?},desc={:?},up={},autoconf={}",
-        addrs, s.mtu, s.description, s.up, s.autoconf
+        "addrs={},mtu={:?},desc={:?},up={},autoconf={},wlan={:?}",
+        addrs, s.mtu, s.description, s.up, s.autoconf, s.wlan
     )
 }
 
@@ -164,15 +287,16 @@ pub fn generate_hostname(w: &WirelessCfg) -> String {
     s
 }
 
-/// Write the wireless artifact iff its content changes. `w == None`
-/// is the managed-subset teardown: the iface stays (or leaves) the
-/// config without a wireless section, and the artifact becomes empty
-/// (netstart reads no commands from it).
+/// Write the wireless artifact iff its content changes, returning
+/// whether a write happened. `w == None` is the managed-subset
+/// teardown: the iface stays (or leaves) the config without a
+/// wireless section, and the artifact becomes empty (netstart reads
+/// no commands from it).
 fn sync_hostname_artifact(
     artifacts: &Path,
     name: &str,
     w: Option<&WirelessCfg>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let path = hostname_artifact_path(artifacts, name);
     let text = match w {
         Some(w) => generate_hostname(w),
@@ -180,9 +304,10 @@ fn sync_hostname_artifact(
     };
     let current = std::fs::read_to_string(&path).unwrap_or_default();
     if current == text {
-        return Ok(());
+        return Ok(false);
     }
-    crate::sys::atomic_write(&path, &text, 0o600)
+    crate::sys::atomic_write(&path, &text, 0o600)?;
+    Ok(true)
 }
 
 fn desired_addrs(icfg: &InterfaceCfg) -> Vec<(String, u8)> {
@@ -310,12 +435,35 @@ pub fn apply(cfg: &Config, old: &Config, artifacts: &Path) -> Result<(), String>
                 return Err(format!("ifconfig {}: inet -autoconf: {}", name, err.trim()));
             }
         }
-        // Wireless (v0.7.2): the hostname.<if> artifact IS the
-        // application path — netstart applies it at boot. Nothing
-        // live, nothing secret across the RPC, ever.
-        sync_hostname_artifact(artifacts, name, icfg.wireless.as_ref())?;
+        // Wireless (v0.7.3): the hostname.<if> artifact is the source
+        // of truth — netstart applies it at boot, and a LIVE wireless
+        // radio gets the same ifconfig line applied immediately (the
+        // exact per-line action of `sh /etc/netstart <if>`), so a
+        // wireless change takes effect with no reboot. Non-radio
+        // interfaces keep the artifact boot-pending. The wpakey never
+        // crosses the RPC — the parent reads it from the 0600
+        // artifact only inside this apply window.
+        let changed = sync_hostname_artifact(artifacts, name, icfg.wireless.as_ref())?;
+        if let Some(w) = &icfg.wireless {
+            let cur = state(name).unwrap_or_default();
+            let need_live = cur
+                .wlan
+                .as_ref()
+                .map(|l| !wlan_matches(l, w))
+                .unwrap_or(false);
+            if cur.wlan.is_some() && (changed || need_live) {
+                let path = hostname_artifact_path(artifacts, name);
+                let (code, _o, err) = ops::get()
+                    .if_wlan_apply(name, &path.to_string_lossy())?;
+                if code != 0 {
+                    return Err(format!("ifconfig {}: wireless: {}", name, err.trim()));
+                }
+            }
+        }
         // Managed-subset teardown: the iface stays managed but its
-        // wireless section was removed.
+        // wireless section was removed. (The radio keeps its current
+        // wireless state until reboot — an empty artifact is a no-op
+        // at boot, and a fresh boot initializes the radio clean.)
         if icfg.wireless.is_none()
             && cfg_iface(old, name).and_then(|o| o.wireless.as_ref()).is_some()
         {
@@ -403,14 +551,23 @@ pub fn verify(cfg: &Config, artifacts: &Path) -> Result<(), String> {
         if icfg.dhcp && !cur.autoconf {
             return Err(format!("verify iface {}: dhcp autoconf should be armed", name));
         }
-        // Wireless: verified against a fresh regeneration of the
-        // boot artifact (the dhcpd/unbound pattern) — the live
-        // ieee80211 report is boot-stale by design and not checked.
+        // Wireless: the artifact must match a fresh regeneration, and
+        // a live radio must additionally report the desired state
+        // (nwid/chan/mode/hostap, wpakey by presence). Non-radio
+        // interfaces (or not yet created) are artifact-verified only.
         if let Some(w) = &icfg.wireless {
             let path = hostname_artifact_path(artifacts, name);
             let disk = std::fs::read_to_string(&path).unwrap_or_default();
             if disk != generate_hostname(w) {
                 return Err(format!("verify iface {}: wireless artifact mismatch", name));
+            }
+            if let Some(l) = &cur.wlan {
+                if !wlan_matches(l, w) {
+                    return Err(format!(
+                        "verify iface {}: wireless state mismatch (nwid {:?}/{:?} chan {:?}/{:?} mode {:?}/{:?} hostap {}/{})",
+                        name, l.nwid, w.nwid, l.chan, w.chan, l.mode, w.mode, l.hostap, w.hostap
+                    ));
+                }
             }
         }
     }
@@ -470,6 +627,10 @@ pub fn drift(cfg: &Config, old: &Config, artifacts: &Path) -> Value {
                         .unwrap_or_default();
                     if disk != generate_hostname(w) {
                         out.push(json!({"iface": name, "issues": {"wireless": "hostname artifact drift"}}));
+                    } else if let Some(l) = &cur.wlan {
+                        if !wlan_matches(l, w) {
+                            out.push(json!({"iface": name, "issues": {"wireless": "state mismatch"}}));
+                        }
                     }
                 } else if cfg_iface(old, name).and_then(|o| o.wireless.as_ref()).is_some() {
                     let disk = std::fs::read_to_string(hostname_artifact_path(artifacts, name))
@@ -527,9 +688,7 @@ lo1: flags=2008049<UP,LOOPBACK,RUNNING,MULTICAST,LRO> mtu 8000
     }
 
     #[test]
-    fn parses_dhcp_state() {
-        // v0.7.2: wireless no longer parses from ifconfig output at
-        // all — the hostname.<if> artifact is the wireless state.
+    fn parses_dhcp_and_wireless_state() {
         let st = parse_ifconfig_output(
             "athn0: flags=8943<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST,AUTOCONF4> mtu 1500\n\
              \tindex 4 priority 4 llprio 3\n\
@@ -541,6 +700,25 @@ lo1: flags=2008049<UP,LOOPBACK,RUNNING,MULTICAST,LRO> mtu 8000
         assert!(st.autoconf);
         assert_eq!(st.mtu, Some(1500));
         assert!(st.addrs.contains(&("192.168.2.1".to_string(), 24u8)));
+        let w = st.wlan.as_ref().unwrap();
+        assert_eq!(w.nwid, "AccessPointName");
+        assert_eq!(w.chan, Some(1));
+        assert!(w.wpakey);
+        assert_eq!(w.mode.as_deref(), Some("11n"));
+        assert!(w.hostap);
+    }
+
+    #[test]
+    fn parses_quoted_nwid() {
+        let st = parse_ifconfig_output(
+            "athn0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\
+             \tieee80211: nwid \"My Net\" chan 6 wpakey\n",
+        );
+        let w = st.wlan.as_ref().unwrap();
+        assert_eq!(w.nwid, "My Net");
+        assert_eq!(w.chan, Some(6));
+        assert!(w.wpakey);
+        assert!(!st.autoconf);
     }
 
     #[test]
@@ -578,13 +756,13 @@ lo1: flags=2008049<UP,LOOPBACK,RUNNING,MULTICAST,LRO> mtu 8000
         let dir = std::env::temp_dir().join(format!("omnid-hn-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let w = WirelessCfg { nwid: "AP".into(), wpakey: "12345678".into(), chan: 6, mode: None, hostap: true };
-        sync_hostname_artifact(&dir, "athn0", Some(&w)).unwrap();
+        assert!(sync_hostname_artifact(&dir, "athn0", Some(&w)).unwrap());
         let path = hostname_artifact_path(&dir, "athn0");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), generate_hostname(&w));
-        // idempotent: no error on re-sync
-        sync_hostname_artifact(&dir, "athn0", Some(&w)).unwrap();
-        // teardown empties it
-        sync_hostname_artifact(&dir, "athn0", None).unwrap();
+        // idempotent: unchanged content reports no write
+        assert!(!sync_hostname_artifact(&dir, "athn0", Some(&w)).unwrap());
+        // teardown empties it (and reports the write)
+        assert!(sync_hostname_artifact(&dir, "athn0", None).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
         std::fs::remove_dir_all(&dir).unwrap();
     }

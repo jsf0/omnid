@@ -75,6 +75,10 @@ pub trait PrivOps: Send + Sync {
     /// Ok(Some(v)) = sysctl value read back; Ok(None) = no such knob.
     fn sysctl_show(&self, name: &str) -> Result<Option<String>, String>;
     fn if_autoconf(&self, iface: &str, on: bool) -> Result<(i32, String, String), String>;
+    /// Apply the managed hostname.<if> artifact live (netstart's
+    /// per-line action) — only called for live wireless radios.
+    fn if_wlan_apply(&self, iface: &str, artifact: &str)
+        -> Result<(i32, String, String), String>;
     /// Ok(true) = dhcpleased process exists.
     fn dhcpleased_running(&self) -> Result<bool, String>;
     fn resolv_deploy(&self, artifact: &str) -> Result<(i32, String, String), String>;
@@ -229,6 +233,13 @@ impl PrivOps for DirectOps {
     fn dhcpleased_running(&self) -> Result<bool, String> {
         let (code, _out, _err) = sys::run(PGREP, &["-x", "dhcpleased"])?;
         Ok(code == 0)
+    }
+    fn if_wlan_apply(&self, iface: &str, artifact: &str) -> Result<(i32, String, String), String> {
+        let text = std::fs::read_to_string(artifact)
+            .map_err(|e| format!("read {}: {}", artifact, e))?;
+        let argv = crate::privsep::wlan_apply_argv(&text, iface)?;
+        let argv: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+        sys::run(IFCONFIG, &argv)
     }
     fn resolv_deploy(&self, artifact: &str) -> Result<(i32, String, String), String> {
         let content = match std::fs::read_to_string(artifact) {
@@ -456,6 +467,12 @@ impl PrivOps for RpcOps {
     fn dhcpleased_running(&self) -> Result<bool, String> {
         let (code, _out, _err) = self.exec_rsp(PrivReq::DhcpLeasedRunning)?;
         Ok(code == 0)
+    }
+    fn if_wlan_apply(&self, iface: &str, artifact: &str) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::IfWlanApply {
+            iface: iface.to_string(),
+            path: artifact.to_string(),
+        })
     }
     fn resolv_deploy(&self, artifact: &str) -> Result<(i32, String, String), String> {
         self.exec_rsp(PrivReq::ResolvDeploy { path: artifact.to_string() })

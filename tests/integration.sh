@@ -235,7 +235,10 @@ PARENT_PID=$(ps -axo pid,uid,command | grep "omnidd" | grep -v grep | awk '$2 ==
 # SIGTERM (what rcctl stop sends): the supervisor must forward it down
 # the tree; the child must exit via its liveness ping.
 kill "$PARENT_PID" && ok "supervisor terminated" || bad "kill supervisor failed"
-sleep 4
+# 8s: the child's watchdog pings every 1s and exits on failure, but
+# a loaded VM (observed: 4s margin flaked once mid-suite under load)
+# can delay scheduling — assert eventual exit, not speed.
+sleep 8
 if ps -axo pid,uid,command | grep "omnidd" | grep -v grep >/dev/null 2>&1; then
     bad "orphaned omnidd processes remain after parent death"
 else
@@ -825,11 +828,14 @@ N=$(ls /var/omnid/artifacts/pf-t*.conf /var/omnid/artifacts/dhcpd-t*.conf /var/o
 [ "$N" -eq 0 ] && ok "no per-txn artifact archives accumulate" || bad "$N artifact archives left behind"
 
 echo
-echo "== T25: v0.7.2 wireless boot-applied artifact (hostname.if) =="
-# Wireless config: the ONLY application path is the managed
-# /etc/hostname.<if> artifact (netstart applies it at boot). The
-# wpakey never crosses the runtime RPC surface (IfWlan is retired);
-# no wireless ifconfig is ever exec'd while the system is up.
+echo "== T25: wireless hostname.if artifact (boot + live apply paths) =="
+# Wireless config lives in the managed /etc/hostname.<if> artifact:
+# netstart applies it at boot; on a LIVE radio a commit applies the
+# same ifconfig line immediately (netstart's per-line action). The
+# wpakey never crosses the runtime RPC surface. This VM has no radio,
+# so vether9 exercises the artifact path (boot-pending for
+# non-wireless interfaces) — the live-radio path is the identical
+# ifconfig exec netstart itself performs.
 cat > $TDIR/cwlan1.toml <<EOF
 [firewall]
 rules = ["pass out keep state"]

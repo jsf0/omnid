@@ -466,6 +466,7 @@ impl Config {
                 // may NOT contain spaces; wpakey never could.
                 let nwid_ok = !w.nwid.is_empty()
                     && w.nwid.len() <= 32
+                    && !w.nwid.starts_with('-')
                     && w.nwid.chars().all(|c| c.is_ascii_graphic());
                 if !nwid_ok {
                     return Err(format!("interfaces.{}.wireless: bad nwid (1-32 printable bytes, no spaces)", name));
@@ -984,6 +985,10 @@ mod tests {
         // v0.7.2: nwid with a space is rejected — netstart splits
         // hostname.if lines on raw whitespace (no quote processing).
         let t = "[interfaces.athn0]\n[interfaces.athn0.wireless]\nnwid = \"my net\"\nwpakey = \"longenough\"\nchan = 1\n";
+        assert!(Config::parse(t).unwrap().check().is_err());
+        // v0.7.3: leading-dash nwid rejected — the live-apply path
+        // refuses dash-prefixed tokens (ifconfig flag-lookalikes).
+        let t = "[interfaces.athn0]\n[interfaces.athn0.wireless]\nnwid = \"-F\"\nwpakey = \"longenough\"\nchan = 1\n";
         assert!(Config::parse(t).unwrap().check().is_err());
         // hostap can be turned off explicitly
         let t = "[interfaces.athn0]\n[interfaces.athn0.wireless]\nnwid = \"x\"\nwpakey = \"longenough\"\nchan = 1\nhostap = false\n";

@@ -244,30 +244,39 @@ routes -> pf -> dhcpd** (v0.4).
   interface's own). Managed-subset: live peers absent from the config
   are removed only if the previous config managed them (or
   `strict = true`).
-- **WIRELESS** (`[interfaces.X.wireless]`, v0.6; boot-applied since
-  v0.7.2): omnid writes the managed `/var/omnid/artifacts/hostname.X`
-  artifact and `/etc/hostname.X` is a symlink to it (the pf pattern,
-  seeded at install for wireless-capable interfaces). netstart(8)
-  applies the single `ifconfig X nwid … wpakey … chan … media
-  autoselect [mode M] [mediaopt hostap] up` line at boot — keyword
-  order preserved from the source-verified v0.6 sequence (nwid
-  before wpakey, media before mode). The wpakey therefore NEVER
-  crosses the runtime RPC surface and never appears in any process
-  argv while the system is up. Verification and drift compare the
-  artifact against a fresh regeneration (the dhcpd pattern); wireless
-  changes take effect at next boot (dhcpleased-like boot semantics —
-  audit shows the artifact converged immediately, the radio follows
-  at boot). netstart facts, all VM-verified on the target: lines are
+- **WIRELESS** (`[interfaces.X.wireless]`, v0.6; artifact-based since
+  v0.7.2, immediate-apply since v0.7.3): omnid writes the managed
+  `/var/omnid/artifacts/hostname.X` artifact and `/etc/hostname.X`
+  is a symlink to it (the pf pattern, seeded at install for
+  wireless-capable interfaces). Two application paths share one
+  artifact: netstart(8) applies the single `ifconfig X nwid … wpakey …
+  chan … media autoselect [mode M] [mediaopt hostap] up` line at
+  boot, and when the target is a LIVE wireless radio (an interface
+  reporting ieee80211 state), a commit applies the same line
+  immediately — the exact per-line action of `sh /etc/netstart X`,
+  executed directly from the artifact with every token re-validated
+  (no shell: netstart itself cannot run under the parent's static
+  unveil — it reads /etc/rc.conf and a dynamic /etc/hostname.X path —
+  and its exit code does not reflect per-line ifconfig failures).
+  Wireless changes therefore take effect with no reboot on real
+  hardware; non-radio interfaces stay boot-pending. The wpakey never
+  crosses the runtime RPC surface; the parent reads it from the 0600
+  artifact only inside the apply window, where it appears in the
+  ifconfig argv exactly as it would under netstart itself.
+  Verification and drift compare the artifact against a fresh
+  regeneration AND, for live radios, the parsed ieee80211 state
+  (nwid/chan/mode/hostap, wpakey by presence). Keyword order is the
+  source-verified v0.6 sequence (nwid before wpakey, media before
+  mode). netstart facts, all VM-verified on the target: lines are
   split on RAW whitespace with no quote processing (nwids with
-  spaces are rejected at model check); comment lines are skipped;
-  non-inet lines are applied verbatim; netstart normalizes the file
-  to root:wheel, so the _omnid-owned artifact draws a cosmetic
-  "insecure, fixing permissions" boot warning and a chown — the
-  supervisor's chown loop restores ownership at daemon start, and
-  atomic tmp+rename lets the child replace the root-owned file
-  regardless. Boot-time ps exposure remains for the milliseconds
-  netstart's ifconfig runs — outside the daemon's surface, one window
-  per boot, documented accepted risk.
+  spaces are rejected at model check, as are leading-dash nwids —
+  the apply path refuses dash-prefixed tokens); comment lines are
+  skipped; non-inet lines are applied verbatim; netstart normalizes
+  the file to root:wheel, so the _omnid-owned artifact draws a
+  cosmetic "insecure, fixing permissions" boot warning and a chown —
+  the supervisor's chown loop restores ownership at daemon start,
+  and atomic tmp+rename lets the child replace the root-owned file
+  regardless.
 - **DHCP server** (`[dhcpd]`, v0.4): generated `/etc/dhcpd.conf`
   artifact (`/etc/dhcpd.conf` is a symlink, the pf pattern), validated
   by `dhcpd -n -c <artifact>`, converged by service control: dhcpd has
@@ -388,14 +397,17 @@ captured a root process's argv this way. The fix:
 - vm-verified quirk: a peer whose public key equals the interface's
   own public key is silently dropped by the kernel (wg(8) exits 0
   with no peer installed) — model::check rejects self-peers.
-- Residual, CLOSED (v0.7.2): the wireless wpakey no longer rides in
-  any runtime argv — wireless is applied at boot via the managed
-  /etc/hostname.<if> artifact (netstart), and the wpakey exists only
-  inside the 0600 artifact. What remains by design: netstart's
-  boot-time `ifconfig <if> … wpakey …` argv, a millisecond window
-  once per boot, outside the daemon's surface — documented accepted
-  risk, one more reason the box should not host untrusted local
-  accounts.
+- Residual, CLOSED (v0.7.2, refined v0.7.3): the wireless wpakey no
+  longer rides in any runtime RPC — wireless lives in the managed
+  /etc/hostname.<if> artifact, applied by netstart at boot and, on a
+  live radio, immediately on commit (netstart's per-line action
+  executed from the artifact). What remains by design: the wpakey
+  appears in the applying ifconfig's argv during the apply window —
+  milliseconds at boot, or during a wireless-config change on a live
+  radio — identical to what `sh /etc/netstart <if>` itself does, and
+  never in steady-state operation; plus the committed config holding
+  keys plaintext at 0600. Both are documented accepted risk — the box
+  should not host untrusted local accounts.
 
 ### Control-plane client authentication & DoS bounds (v0.7.1, audit fixes)
 

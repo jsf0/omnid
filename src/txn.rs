@@ -161,12 +161,24 @@ pub struct DeployOut {
 /// committed config; for reverting a failed commit it is the candidate
 /// (so candidate-added state is removed); for expiry it is the current
 /// committed config.
+///
+/// `wal_required` (v0.10.2): the WAL is the crash-recovery contract —
+/// a leftover WAL at startup means "a deploy died mid-apply, re-deploy
+/// the committed config". A deploy that cannot WRITE its WAL must not
+/// apply anything: if it did and then crashed, the kernel would hold
+/// unrecorded state with no WAL to trigger recovery. So primary
+/// deploys (commit, rollback, expiry) fail closed at a WAL write
+/// error — safely, before anything is applied. Revert-ladder rungs are
+/// the opposite: a revert to a known-committed config must NEVER be
+/// blocked by a WAL failure (a blocked revert strands the half-applied
+/// state it exists to undo), so they proceed with a syslog warning.
 fn run_deploy(
     store: &Store,
     desired_blob: &str,
     old_blob: &str,
     comment: &str,
     expect_hash: Option<&str>,
+    wal_required: bool,
 ) -> Result<DeployOut, (String, String)> {
     let cfg = parse_cfg(desired_blob).map_err(|e| ("parse".to_string(), e))?;
     let old = Config::parse(old_blob).unwrap_or_else(|_| Config::empty());
@@ -183,6 +195,9 @@ fn run_deploy(
             .map_err(|e| ("snapshot".to_string(), e))?;
 
     // Stage: WAL — evidence of an in-flight apply for crash recovery.
+    // v0.10.2: a primary deploy ABORTS here (before apply) if the WAL
+    // cannot be written; a revert-ladder rung logs and continues —
+    // see the wal_required doc above.
     let txn_id = new_txn_id();
     let wal_path = store.wal.join(format!("{}.json", txn_id));
     let wal = json!({
@@ -190,7 +205,18 @@ fn run_deploy(
         "pre_state_hash": pre_hash,
         "old_blob_sha": sys::sha256_hex(old_blob),
     });
-    let _ = sys::atomic_write(&wal_path, &serde_json::to_string_pretty(&wal).unwrap(), 0o600);
+    match sys::atomic_write(&wal_path, &serde_json::to_string_pretty(&wal).unwrap(), 0o600) {
+        Ok(()) => {}
+        Err(e) => {
+            if wal_required {
+                return Err((
+                    "wal".to_string(),
+                    format!("cannot write WAL {}: {} (crash-recovery evidence is part of the deploy contract)", wal_path.display(), e),
+                ));
+            }
+            sys::syslog(4, &format!("wal write failed; continuing revert deploy without it: {}", e));
+        }
+    }
 
     // Stage: apply — dependency order: interfaces -> wg -> routes
     // -> pf -> dhcpd.
@@ -253,6 +279,7 @@ fn revert_ladder(store: &Store, rungs: Vec<(String, String, Option<String>, Stri
             old,
             &format!("auto-revert [{}] {}", label, reason),
             expect.as_deref(),
+            false, // revert rungs never block on a WAL write failure
         ) {
             Ok(out) => {
                 sys::syslog(5, &format!("revert ladder: rung '{}' deployed and verified", label));
@@ -278,7 +305,7 @@ pub fn commit(store: &Store, confirm_secs: Option<u64>, comment: &str) -> Value 
         };
         let old = store.read_committed().unwrap_or_default();
 
-        match run_deploy(store, &cand, &old, comment, None) {
+        match run_deploy(store, &cand, &old, comment, None, true) {
             Err((stage, detail)) => {
                 sys::syslog(3, &format!("commit failed at {}: {}", stage, detail));
                 // Revert through the same pipeline. old_blob for the
@@ -352,7 +379,7 @@ pub fn rollback(store: &Store, n: Option<u64>) -> Value {
                 Ok(Some(p)) => {
                     sys::syslog(6, "rollback: reverting pending commit-confirm");
                     let cur_committed = store.read_committed().unwrap_or_default();
-                    match run_deploy(store, &p.prev_blob, &cur_committed, "manual rollback of pending commit", Some(&p.prev_state_hash)) {
+                    match run_deploy(store, &p.prev_blob, &cur_committed, "manual rollback of pending commit", Some(&p.prev_state_hash), true) {
                         Ok(out) => {
                             let _ = store.clear_pending();
                             json!({"ok": true, "revert_verified": true, "seq": out.seq, "txn_id": out.txn_id, "state_hash": out.post_hash})
@@ -388,7 +415,7 @@ pub fn rollback(store: &Store, n: Option<u64>) -> Value {
         };
         let cur_committed = store.read_committed().unwrap_or_default();
         let comment = format!("rollback {} to seq {}", n, entry.seq);
-        match run_deploy(store, &blob, &cur_committed, &comment, None) {
+        match run_deploy(store, &blob, &cur_committed, &comment, None, true) {
             Ok(out) => {
                 let _ = store.clear_pending();
                 json!({"ok": true, "rolled_back_to_seq": entry.seq, "revert_verified": true, "seq": out.seq, "txn_id": out.txn_id, "state_hash": out.post_hash})
@@ -424,7 +451,7 @@ pub fn expiry_revert(store: &Store) -> Value {
             // old_blob = current committed (what the unconfirmed commit
             // made true): everything it manages and prev doesn't is removed.
             let cur_committed = store.read_committed().unwrap_or_default();
-            match run_deploy(store, &p.prev_blob, &cur_committed, "commit-confirm expiry", Some(&p.prev_state_hash)) {
+            match run_deploy(store, &p.prev_blob, &cur_committed, "commit-confirm expiry", Some(&p.prev_state_hash), true) {
                 Ok(out) => {
                     let _ = store.clear_pending();
                     sys::syslog(5, "commit-confirm expiry revert applied and VERIFIED");

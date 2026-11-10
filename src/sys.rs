@@ -165,6 +165,13 @@ pub fn sweep_tmpnew(dir: &Path) {
 ///   path is REFUSED, not truncated — so the mode is always enforced
 ///   at creation and a symlink plant can never be followed. A stale
 ///   tmp from a crashed writer is unlinked and retried once;
+/// - the tmp is fsynced BEFORE the rename, and the rename itself is
+///   made durable by fsyncing the containing directory after it
+///   (fsync(2): "should be used by programs that require a file to be
+///   in a known state, for example, in building a simple transaction
+///   facility" — omnid is one, and a rename that loses committed.conf
+///   or the WAL across power loss would silently break crash
+///   recovery);
 /// - on any failure the tmp is removed (crash leftovers are covered
 ///   by sweep_tmpnew at startup).
 ///
@@ -189,15 +196,28 @@ pub fn atomic_write(path: &Path, content: &str, mode: u32) -> Result<(), String>
         std::process::id(),
         TMPNEW_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    match atomic_write_inner(&tmp, content, mode).and_then(|()| {
-        fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {}", path.display(), e))
-    }) {
+    match atomic_write_inner(&tmp, content, mode)
+        .and_then(|()| fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {}", path.display(), e)))
+        .and_then(|()| fsync_dir(&dir))
+    {
         Ok(()) => Ok(()),
         Err(e) => {
             let _ = fs::remove_file(&tmp);
             Err(e)
         }
     }
+}
+
+/// fsync the containing directory so a completed rename(2) is itself
+/// durable: the file fsync alone does not persist the directory
+/// entry that the rename changed. Failure is fatal like any other
+/// write error — a caller told "atomic durable write" must be able
+/// to trust it.
+fn fsync_dir(dir: &Path) -> Result<(), String> {
+    fs::File::open(dir)
+        .map_err(|e| format!("open dir {}: {}", dir.display(), e))?
+        .sync_all()
+        .map_err(|e| format!("fsync dir {}: {}", dir.display(), e))
 }
 
 fn atomic_write_inner(tmp: &Path, content: &str, mode: u32) -> Result<(), String> {

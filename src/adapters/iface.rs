@@ -159,8 +159,23 @@ pub fn parse_ifconfig_output(out: &str) -> IfaceState {
                 }
             }
         } else if let Some(rest) = line.strip_prefix("inet ") {
+            // ifconfig.c in_status(): "inet <addr> [--> <dstaddr>]
+            // netmask 0x... broadcast ..." — point-to-point addresses
+            // (gif/enc/ppp, or an operator-configured peer on a
+            // managed iface) print the destination between the address
+            // and the netmask, so the netmask is FOUND BY KEYWORD, not
+            // by fixed position (v0.10.2: the old positional parser
+            // silently dropped such addresses from the parsed state).
             let mut it = rest.split_whitespace();
-            if let (Some(addr), Some(_kw), Some(mask)) = (it.next(), it.next(), it.next()) {
+            let addr = it.next();
+            let mut mask = None;
+            while let Some(t) = it.next() {
+                if t == "netmask" {
+                    mask = it.next();
+                    break;
+                }
+            }
+            if let (Some(addr), Some(mask)) = (addr, mask) {
                 if let Some(p) = netmask_hex_to_prefix(mask) {
                     st.addrs.push((addr.to_string(), p));
                 }
@@ -804,6 +819,26 @@ lo1: flags=2008049<UP,LOOPBACK,RUNNING,MULTICAST,LRO> mtu 8000
         a.autoconf = false;
         b.autoconf = false;
         assert_ne!(hash_line(&a), hash_line(&b));
+    }
+
+    #[test]
+    fn parses_point_to_point_inet_line() {
+        // v0.10.2: ifconfig prints "inet A --> B netmask 0x..." for
+        // point-to-point addresses — the netmask is found by keyword,
+        // not position, so such addresses no longer drop out of the
+        // parsed state.
+        let st = parse_ifconfig_output(
+            "gif0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280\n\
+             \tinet 10.99.7.1 --> 10.99.7.2 netmask 0xffffff00\n",
+        );
+        assert_eq!(st.mtu, Some(1280));
+        assert!(st.addrs.contains(&("10.99.7.1".to_string(), 24u8)));
+        // and the plain broadcast form still parses
+        let st = parse_ifconfig_output(
+            "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\
+             \tinet 192.168.1.1 netmask 0xffffff00 broadcast 192.168.1.255\n",
+        );
+        assert!(st.addrs.contains(&("192.168.1.1".to_string(), 24u8)));
     }
 
     #[test]

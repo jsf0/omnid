@@ -51,11 +51,16 @@ fn watcher_loop(store: Store) {
     loop {
         // (Re)arm vnode watches. Fds live only for this cycle: closing
         // them detaches the watches, and we re-open next cycle. This
-        // avoids stale handles after DELETE/RENAME events.
+        // avoids stale handles after DELETE/RENAME events. Each file is
+        // armed INDEPENDENTLY (v0.10.2): a missing canonical mirror
+        // must not leave the pf boot artifact unwatched too (the old
+        // &&-guard disarmed both when either open failed).
         let artifact_fd = open_ro(&store.artifacts.join("pf-boot.conf"));
         let canonical_fd = open_ro(&store.conf);
-        if artifact_fd >= 0 && canonical_fd >= 0 {
+        if artifact_fd >= 0 {
             add_vnode_watch(kq, artifact_fd);
+        }
+        if canonical_fd >= 0 {
             add_vnode_watch(kq, canonical_fd);
         }
 

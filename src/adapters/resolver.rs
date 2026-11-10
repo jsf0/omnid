@@ -119,7 +119,6 @@ pub fn validate(cfg: &Config) -> Result<(), String> {
 pub fn apply(
     cfg: &Config,
     _old: &Config,
-    artifacts_dir: &Path,
     dhcpleased_artifact: &Path,
     resolv_artifact: &Path,
     resolv_seed: &Path,
@@ -131,11 +130,9 @@ pub fn apply(
         let text = generate_dhcpleased(cfg);
         let current = std::fs::read_to_string(dhcpleased_artifact).unwrap_or_default();
         if current != text {
-            let _ = crate::sys::atomic_write(
-                &artifacts_dir.join(DHCPLEASED_ARTIFACT_NAME),
-                &text,
-                0o600,
-            );
+            // (v0.10.2: dhcpleased_artifact IS artifacts_dir.join(NAME) —
+            // this used to write the same path twice, ignoring the first
+            // result. One durable write, one error path.)
             crate::sys::atomic_write(dhcpleased_artifact, &text, 0o600)?;
         }
     }

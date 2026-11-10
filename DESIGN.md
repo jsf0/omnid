@@ -751,3 +751,70 @@ they are never rediscovered)
   ifa is what makes interface renumbering converge (the kernel may or
   may not flush dependent routes on address deletion — the stale-ifa
   comparison forces a re-add either way).
+
+## v0.10.2 — second man-page sweep (libraries, syscalls, parsers)
+
+Method: re-audit of every daemon / ctl-utility / library / syscall
+surface against the exact-8.0 tree (`~/workspace/openbsd-8.0-src`),
+this time including the kernel source behind the ctl utilities and
+the C-library man pages, not just conf-file formats.
+
+**Source-verified correct (no change):**
+
+- `route -n get -net X/24` does NOT fall through to a covering route.
+  rtsock.c routes RTM_GET through `rtable_lookup()` (sys/net/rtable.c):
+  with a netmask present it is `art_lookup(addr, plen)` — an EXACT
+  prefix-length lookup — and returns ESRCH ("not in table", exit 1)
+  when that exact prefix is absent, even on a box with a default
+  route. Only the mask-less `-host` form falls through (covering
+  `art_match()`), which is precisely why route.rs carries the /32
+  destination guard and needs no net-form equivalent. This closes
+  the one suspicious asymmetry in the v0.4.1 trap list; the T12
+  suite result matches.
+- pkill(1)/pgrep(1): `-x` exact match, the `-signal` form (`-HUP`,
+  `-9`), and the exit contract (0 matched / 1 nothing matched) are
+  all as stop_service/bgpd_reload assume. pgrep/pkill live in
+  usr.bin/pkill in 8.0 (not bin/pgrep as one might guess).
+- `routename()` under `-n` prints pure dotted quads ("0.0.0.0" for
+  the default route's destination); the kernel stores net routes
+  masked (art node key = network), so omnid's own `/N` parse +
+  route(8) prefix handling agree.
+- resolv.conf(5): the generated `lookup file bind` is legal (file =
+  /etc/hosts search, bind = DNS; default order is `bind file`).
+- sysctl.conf/rc `sysctl -f`, dhcpd.conf(5), unbound.conf(5),
+  bgpd.conf(5), pf.conf(5) surfaces: unchanged from the v0.10.1
+  audit.
+
+**Changes shipped:**
+
+1. **rename durability** (sys.rs): `atomic_write` now fsyncs the
+   containing directory after the rename, so a completed
+   committed.conf / state.json / WAL rename survives power loss.
+   fsync(2) names exactly this use: "programs that require a file
+   to be in a known state, for example, in building a simple
+   transaction facility". Previously the file fsync made the data
+   durable but the directory entry flipping to it was not.
+2. **WAL fail-closed for primary deploys** (txn.rs): the WAL is the
+   crash-recovery contract; a commit/rollback/expiry that cannot
+   WRITE it now aborts at the new "wal" stage BEFORE anything is
+   applied. Revert-ladder rungs are exempt — a revert to a
+   known-committed config must never be blocked by a WAL failure
+   (that would strand the half-applied state the revert exists to
+   undo); they log and proceed, as before.
+3. **watcher independence** (watcher.rs): the pf boot artifact and
+   the canonical mirror are now armed as kqueue watches
+   independently — a missing/unopenable canonical file no longer
+   silently disarms the artifact watch too.
+4. **ifconfig inet-line parser** (iface.rs): point-to-point
+   addresses print as `inet A --> B netmask 0x...` (ifconfig.c
+   prints the destination between address and netmask); the netmask
+   is now found BY KEYWORD instead of by fixed position, so
+   operator-configured p2p addresses on managed interfaces no
+   longer drop out of the parsed state.
+5. **resolver double-write removed** (resolver.rs): the dhcpleased
+   artifact is `artifacts_dir.join(NAME)` — apply used to write the
+   same path twice, ignoring the first result.
+6. **crypto test depth** (crypto.rs): RFC 7748's full 1,000-iteration
+   X25519 test added; the expected digest was computed with an
+   independent implementation (python-cryptography/OpenSSL) and the
+   1-iteration value cross-validates the reference run.

@@ -20,6 +20,18 @@
 //! "not in table" when absent; gateway/interface/if-address lines
 //! when present). Host-form `route get <addr>` falls through to the
 //! default route and is never used here.
+//!
+//! v0.10.2 source-verified semantics (rtsock.c RTM_GET ->
+//! rtable_lookup(), sys/net/rtable.c): a query WITH a netmask
+//! (every `-net X/24` form) does art_lookup(addr, plen) — an EXACT
+//! prefix-length lookup returning ESRCH ("not in table", exit 1)
+//! when that exact prefix is absent, EVEN IF a covering route
+//! exists. Only a mask-less query (-host, mask == NULL) falls
+//! through via the covering art_match() — which is why the /32
+//! host form needs the destination exact-match guard below and the
+//! net form needs none. (The empirical T12 suite result — get
+//! failing for an absent net route on a box with a default route —
+//! matches this exactly.)
 
 use crate::model::{Config, StaticRoute};
 use crate::ops;

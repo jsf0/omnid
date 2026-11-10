@@ -410,6 +410,28 @@ mod tests {
     }
 
     #[test]
+    fn rfc7748_iterated_1000() {
+        // v0.10.2: the RFC's full 1,000-iteration test — the point is
+        // that a 1-bit input difference propagates, so any carry or
+        // cswap bug that the short vectors miss shows up here. The
+        // expected value was computed with an INDEPENDENT
+        // implementation (python-cryptography / OpenSSL X25519); the
+        // 1-iteration value above cross-validates the reference run.
+        let mut k = [0u8; 32];
+        k[0] = 9;
+        let mut u = k;
+        for _ in 0..1000 {
+            let out = x25519(&k, &u);
+            u = k;
+            k = out;
+        }
+        assert_eq!(
+            hex_encode(&k),
+            "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51"
+        );
+    }
+
+    #[test]
     fn rfc7748_dh_alice_base_point() {
         // Alice's private key -> her public key = X25519(a, 9).
         let a = hex_decode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");

@@ -44,7 +44,6 @@ pub fn apply(cfg: &Config, old: &Config, txn_id: &str, store_paths: &StorePaths)
     resolver::apply(
         cfg,
         old,
-        &store_paths.artifacts,
         &store_paths.dhcpleased_artifact,
         &store_paths.resolv_artifact,
         &store_paths.resolv_seed,

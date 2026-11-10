@@ -1,0 +1,55 @@
+[firewall]
+rules = ["block all", "pass out keep state"]
+
+[interfaces.lo1]
+ips = ["127.0.1.1/32"]
+description = "omnid managed"
+up = true
+create = true
+
+[interfaces.vether0]
+ips = ["10.10.0.1/24"]
+up = true
+create = true
+
+[routing.static]
+"10.99.0.0/24" = { gateway = "127.0.1.1" }
+
+[dhcpd]
+enabled = true
+listen = ["vether0"]
+domain = "edge.test"
+dns = ["10.10.0.1"]
+default_lease_time = 86400
+max_lease_time = 172800
+
+[dhcpd.subnets."10.10.0.0/24"]
+router = "10.10.0.1"
+range = ["10.10.0.100", "10.10.0.200"]
+
+# NOTE: no [unbound] here on purpose — this VM's WAN (vio0) runs
+# unmanaged DHCP, so resolvd learns upstream DNS and a managed unbound
+# could never hold /etc/resolv.conf (the v0.13.1 validate gate refuses
+# that combination). A real edge box with a static or omnid-managed
+# WAN would carry [unbound] instead.
+
+[bgpd]
+enabled = true
+local_as = 65000
+router_id = "192.0.2.1"
+networks = ["203.0.113.0/24"]
+
+[[bgpd.neighbors]]
+remote = "203.0.113.10"
+remote_as = 65010
+
+[iked]
+enabled = true
+globals = ["set fragmentation"]
+
+[[iked.policies]]
+name = "site1"
+from = "10.99.0.0/24"
+to = "10.88.0.0/24"
+peer = "203.0.113.10"
+psk_file = "/var/omnid/secrets/iked-psk-boot"

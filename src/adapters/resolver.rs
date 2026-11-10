@@ -110,6 +110,42 @@ pub fn validate(cfg: &Config) -> Result<(), String> {
             ifaces.join(", ")
         ));
     }
+    // v0.13.1 (boot-cycle finding): a managed [unbound] cannot hold
+    // /etc/resolv.conf while resolvd is still learning DNS from
+    // UNMANAGED DHCP — resolvd regenerates the file with its learned
+    // nameservers FIRST, so the local-unbound prefix requirement can
+    // never converge; the result is a silent repair war every sweep.
+    // Detect the war condition UP FRONT (resolvd marks its lines
+    // '# resolvd: <ifaces>') and refuse the commit with the
+    // remediation. An interface this config MANAGES (dhcp = true ->
+    // 'ignore dns') is allowed through: that config IS the fix; the
+    // war ends at the next dhcpleased restart (normally boot).
+    if cfg.unbound.as_ref().map(|u| u.enabled).unwrap_or(false) {
+        let managed = dhcp_ifaces(cfg);
+        let live = ops::get().resolv_show().ok().flatten().unwrap_or_default();
+        let mut unmanaged: Vec<String> = Vec::new();
+        for l in live.lines().filter(|l| l.contains("# resolvd:")) {
+            for tok in l
+                .split("# resolvd:")
+                .nth(1)
+                .unwrap_or("")
+                .split_whitespace()
+            {
+                if !managed.iter().any(|m| m == tok) && !unmanaged.iter().any(|u| u == tok) {
+                    unmanaged.push(tok.to_string());
+                }
+            }
+        }
+        if !unmanaged.is_empty() {
+            return Err(format!(
+                "unbound is enabled but resolvd is still learning WAN DNS from unmanaged DHCP on {} — \
+                 resolvd rewrites /etc/resolv.conf with its servers first, so the local unbound can never hold it. \
+                 Manage the WAN interface (e.g. [interfaces.{}] dhcp = true -> 'ignore dns' in dhcpleased.conf) or disable [unbound].",
+                unmanaged.join(", "),
+                unmanaged[0]
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -203,19 +239,21 @@ pub fn verify(
 }
 
 /// One-line deterministic form for the combined state hash (no cfg —
-/// path-based like the other service lines). The resolv component
-/// hashes only the managed CONTRACT (does the file lead with the
-/// local unbound), not the raw content, so resolvd-learned extras on
-/// an unmanaged-WAN box cannot flap the hash.
-pub fn state_line() -> Result<String, String> {
+/// path-based like the other service lines).
+///
+/// v0.13.1 (boot-cycle finding): hash the ARTIFACT — omnid-owned, only
+/// omnid writes it — instead of /etc/resolv.conf. dhcpleased
+/// legitimately rewrites /etc/resolv.conf on lease renewal, which
+/// made `live == committed` flap on a box whose resolver omnid does
+/// even not manage (leads-local flipped with every lease). The state
+/// hash must cover only what omnid itself pins; live-file
+/// convergence is a drift_report concern (audit --fix repairs it).
+pub fn state_line(resolv_artifact: &std::path::Path) -> Result<String, String> {
     let running = ops::get().dhcpleased_running().unwrap_or(false);
-    let leads_local = ops::get()
-        .resolv_show()
-        .ok()
-        .flatten()
-        .map(|c| c.lines().next().map(|l| l == "nameserver 127.0.0.1").unwrap_or(false))
-        .unwrap_or(false);
-    Ok(format!("resolver=dhcpleased:{},resolv-leads-local:{}", running, leads_local))
+    let artifact = std::fs::read_to_string(resolv_artifact)
+        .map(|c| crate::sys::sha256_hex(&c))
+        .unwrap_or_else(|_| "<none>".to_string());
+    Ok(format!("resolver=dhcpleased:{},artifact:{}", running, artifact))
 }
 
 /// Drift report for audit/status.

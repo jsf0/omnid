@@ -52,8 +52,9 @@ fn watcher_loop(store: Store) {
         return;
     }
     event::emit(Sev::Info, "WATCHER_ARMED",
-        "continuous drift enforcement armed (3s worst-case reaction)",
+        "continuous drift enforcement armed (3s artifact reaction, 30s live-state sweep)",
         json!({"watched": "pf-boot.conf, canonical config"}));
+    let mut tick: u32 = 0;
     loop {
         // (Re)arm vnode watches. Fds live only for this cycle: closing
         // them detaches the watches, and we re-open next cycle. This
@@ -97,5 +98,15 @@ fn watcher_loop(store: Store) {
         // txn::repair_if_drift / txn::quarantine_canonical.
         let _ = txn::repair_if_drift(&store);
         let _ = txn::quarantine_canonical(&store);
+        // v0.13.1: LIVE-STATE SWEEP every 10th tick (~30s). The
+        // per-tick check covers artifact CONTENTS only; a daemon
+        // that died (iked crash, operator kill) or a vanished
+        // interface would otherwise wait for a manual `omnid audit
+        // --fix`. The sweep is the same machinery, and clean sweeps
+        // log nothing.
+        tick = tick.wrapping_add(1);
+        if tick % 10 == 0 {
+            let _ = txn::audit(&store, true);
+        }
     }
 }

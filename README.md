@@ -237,12 +237,25 @@ emitted by the child and lands in both places.
 - `/var/db/dhcpd.leases` — dhcpd's lease database (touched at
   install; dhcpd owns it afterwards)
 
+## Boot behavior (power-cycle verified)
+
+At boot the system comes up from the artifacts (pf via the /etc/pf.conf
+symlink — management access is protected by an always-injected pf rule,
+so a commit can never sever SSH); when omnidd starts it runs ONE full
+drift sweep with repair, so a power-cycled box converges to the
+committed config within about a minute — interfaces, routes, and every
+managed daemon included (a leftover WAL from a commit that died
+mid-apply triggers the same re-deploy). The watcher then enforces
+continuously: artifact contents every 3s, full live state every 30s.
+`omnid log` shows the boot story: DAEMON_UP carries
+"converge repaired drift in: iface+route+dhcpd+bgpd+iked".
+
 ## Tests
 
 - `cargo test` — unit tests (crypto RFC 7748 vectors, model, store,
   adapters, privsep validators)
 - `tests/integration.sh` — root integration suite on a live pf system
-  (335 assertions); independently verifies via `pfctl`, `ifconfig`,
+  (337 assertions); independently verifies via `pfctl`, `ifconfig`,
   `route`, `sysctl` and `pgrep` that every claim holds — including
   end-to-end WireGuard key agreement against the wg(4) driver,
   interface-route renumber convergence, dhcpd works-or-reverts, unbound

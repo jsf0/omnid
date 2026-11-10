@@ -540,9 +540,32 @@ fn run_child(fd: RawFd) {
 
     // Crash recovery: leftover WAL = interrupted commit.
     let rec = txn::crash_recovery(&store);
+    // v0.13.1 (boot-cycle finding): STARTUP CONVERGE. On a clean boot
+    // nothing re-applies the committed config's LIVE state — artifacts
+    // persist (pf boot parity via symlinks) but managed interfaces,
+    // routes, and daemons do not come back on their own, and the
+    // watcher only compares artifact CONTENTS. A power-cycled edge
+    // box would sit half-configured (verified live on r1). One full
+    // drift sweep with repair at startup closes the gap; idempotent
+    // (no events) when the box is already converged.
+    let conv = txn::audit(&store, true);
+    // Compact the converge result for the event line: drift flags +
+    // whether a repair ran (the full JSON is an audit op away).
+    let flag = |k: &str| conv.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+    let fixed = conv.get("fixed").and_then(|f| f.get("fixed")).and_then(|v| v.as_bool()).unwrap_or(false);
+    let drifted = [
+        ("iface", flag("iface_drift")), ("wg", flag("wg_drift")),
+        ("route", flag("route_drift")), ("sysctl", flag("sysctl_drift")),
+        ("dhcpd", flag("dhcpd_drift")), ("unbound", flag("unbound_drift")),
+        ("bgpd", flag("bgpd_drift")), ("iked", flag("iked_drift")),
+        ("resolver", flag("resolver_drift")),
+    ].iter().filter(|(_, d)| *d).map(|(n, _)| *n).collect::<Vec<&str>>();
     event::emit(Sev::Info, "DAEMON_UP",
-        &format!("daemon up; startup recovery: {}", rec),
-        json!({"recovery": rec}));
+        &format!("daemon up; startup recovery: {}; {}", rec,
+            if fixed { format!("startup converge repaired drift in: {}", drifted.join("+")) }
+            else { "startup converge: already clean".to_string() }),
+        json!({"recovered": rec.get("recovered").cloned().unwrap_or(json!(false)),
+               "converge_repaired": fixed, "drifted": drifted}));
 
     // Continuous drift enforcement (kqueue watcher).
     omnid::watcher::spawn(store.clone());
@@ -690,6 +713,40 @@ fn dispatch(req: Value, store: &Store) -> Value {
                     Err(e) => json!({"ok": false, "stage": "secret", "detail": format!("remove {}: {}", name, e)}),
                 },
                 Err(e) => json!({"ok": false, "stage": "secret", "detail": e}),
+            }
+        }
+        // v0.13.1: diagnostic — dump the hash-universe preimage so
+        // "status says live != committed" is answerable with evidence
+        // instead of guesswork (all components are secret-free).
+        // v0.13.1: diagnostic — dump the hash-universe preimage so
+        // "status says live != committed" is answerable with evidence
+        // instead of guesswork (all components are secret-free).
+        "debug_hash" => {
+            use omnid::adapters;
+            let st = store.read_state().ok().flatten();
+            let committed = store.read_committed().unwrap_or_default();
+            let (ui, uw, up) = match &st {
+                Some(s) if !s.universe_ifaces.is_empty()
+                    || !s.universe_prefixes.is_empty()
+                    || !s.universe_wg.is_empty() =>
+                {
+                    (s.universe_ifaces.clone(), s.universe_wg.clone(), s.universe_prefixes.clone())
+                }
+                _ => {
+                    let cfg = omnid::txn::parse_cfg(&committed)
+                        .unwrap_or_else(|_| omnid::model::Config::empty());
+                    let old = omnid::model::Config::parse(&committed)
+                        .unwrap_or_else(|_| omnid::model::Config::empty());
+                    let (i, w, p) = adapters::universe(&cfg, &old);
+                    (i, w, p)
+                }
+            };
+            let sp = omnid::txn::store_paths(store);
+            match adapters::hash_universe_preimage(&ui, &uw, &up, &sp) {
+                Ok(pre) => json!({"ok": true, "preimage": pre,
+                    "live_sha": omnid::sys::sha256_hex(&pre),
+                    "recorded_sha": st.as_ref().map(|s| s.state_hash.clone())}),
+                Err(e) => json!({"ok": false, "stage": "debug_hash", "detail": e}),
             }
         }
         // v0.13: read the structured event log (3am triage path).

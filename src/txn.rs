@@ -81,7 +81,7 @@ pub fn resolv_seed(store: &Store) -> std::path::PathBuf {
     store.artifacts.join(adapters::resolver::RESOLV_SEED_NAME)
 }
 
-fn store_paths(store: &Store) -> adapters::StorePaths {
+pub fn store_paths(store: &Store) -> adapters::StorePaths {
     adapters::StorePaths {
         artifacts: store.artifacts.clone(),
         boot_artifact: boot_artifact(store),

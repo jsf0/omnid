@@ -157,6 +157,21 @@ pub fn combined_hash_universe(
     prefixes: &[String],
     store_paths: &StorePaths,
 ) -> Result<String, String> {
+    Ok(crate::sys::sha256_hex(&hash_universe_preimage(
+        ifaces, wgs, prefixes, store_paths,
+    )?))
+}
+
+/// The full preimage string behind the combined hash — secret-free
+/// (addresses, routes, daemon running-flags, artifact sha256s). Used
+/// by the debug op to answer "status says live != committed — WHICH
+/// component?" without guesswork.
+pub fn hash_universe_preimage(
+    ifaces: &[String],
+    wgs: &[String],
+    prefixes: &[String],
+    store_paths: &StorePaths,
+) -> Result<String, String> {
     let mut s = String::new();
     s.push_str(&format!("pf={}\n", crate::pf::state_hash()?));
     for name in ifaces {
@@ -194,8 +209,12 @@ pub fn combined_hash_universe(
         "sysctl",
         sysctl::state_line(&store_paths.sysctl_boot_artifact)?
     ));
-    s.push_str(&format!("{}={}\n", "resolver", resolver::state_line()?));
-    Ok(crate::sys::sha256_hex(&s))
+    s.push_str(&format!(
+        "{}={}\n",
+        "resolver",
+        resolver::state_line(&store_paths.resolv_artifact)?
+    ));
+    Ok(s)
 }
 
 pub fn combined_hash(cfg: &Config, old: &Config, store_paths: &StorePaths) -> Result<String, String> {

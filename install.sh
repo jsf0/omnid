@@ -166,8 +166,15 @@ fi
 # operator's current resolv.conf as the restore seed instead.
 if [ ! -f /var/omnid/artifacts/resolv.conf.seed ]; then
     if [ -f /etc/resolv.conf ]; then
-        cp /etc/resolv.conf /var/omnid/artifacts/resolv.conf.seed
-        echo "saved resolv.conf restore seed"
+        # v0.13.1: resolvd's learned entries (lines marked
+        # '# resolvd:') are resolvd's own, not operator content —
+        # they would be faithfully restored on every unmanaged-apply
+        # and read by the resolver validate gate as "resolvd is
+        # learning". Capture only the operator's lines.
+        grep -v '# resolvd:' /etc/resolv.conf \
+            > /var/omnid/artifacts/resolv.conf.seed 2>/dev/null \
+            || cp /etc/resolv.conf /var/omnid/artifacts/resolv.conf.seed
+        echo "saved resolv.conf restore seed (resolvd lines excluded)"
     else
         printf 'lookup file bind\n' > /var/omnid/artifacts/resolv.conf.seed
     fi

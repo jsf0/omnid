@@ -26,6 +26,8 @@ usage:
   omnid secret set <name>               store a secret from stdin (0600)
   omnid secret ls                       list stored secrets (names only)
   omnid secret rm <name>               remove a stored secret
+  omnid debug-hash                      dump the state-hash preimage (why
+                                           does status say live != committed?)
   omnid log [N] [-f] [-j] [-w|-e|-c]    the event log tail (3am triage):
                                            N lines (default 25), -f follow,
                                            -j raw JSONL, -w warn and up,
@@ -160,6 +162,12 @@ fn main() {
             }
         }
         "status" | "confirm" | "check" | "diff" | "history" => {}
+        "debug-hash" => {
+            // v0.13.1: dump the state-hash preimage (see the
+            // debug_hash op) — answers "status says live !=
+            // committed; WHICH component?" with evidence.
+            req = json!({"op": "debug_hash"});
+        }
         "log" => {
             // v0.13: the 3am triage path. Renders the daemon's
             // structured event log (see src/event.rs for the
@@ -267,6 +275,18 @@ fn print_ok(op: &str, resp: &Value) {
                 println!("PENDING commit-confirm: {}s remaining (txn {})",
                     p.get("seconds_remaining").and_then(|v| v.as_u64()).unwrap_or(0),
                     p.get("txn_id").and_then(|v| v.as_str()).unwrap_or("?"));
+            }
+        }
+        "debug-hash" => {
+            let live = resp.get("live_sha").and_then(|v| v.as_str()).unwrap_or("?");
+            let rec = resp.get("recorded_sha").and_then(|v| v.as_str()).unwrap_or("<none>");
+            println!("live    : {}", live);
+            println!("recorded: {}", rec);
+            println!("match   : {}", live == rec);
+            if let Some(pre) = resp.get("preimage").and_then(|v| v.as_str()) {
+                for l in pre.lines() {
+                    println!("  {}", l);
+                }
             }
         }
         "log" => {

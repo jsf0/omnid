@@ -521,6 +521,16 @@ if pgrep -x dhcpd >/dev/null; then bad "dhcpd still running after teardown"; els
 echo
 echo "== T20: unbound DNS forwarder adapter (v0.5) =="
 ifconfig vether0 destroy 2>/dev/null
+# v0.13.1: the resolver validate gate refuses unbound-managed commits
+# while resolvd is learning WAN DNS from unmanaged DHCP (the repair
+# war is real — resolvd puts its learned servers first). The unbound
+# tests simulate a static-WAN box: STOP resolvd FIRST (it
+# rewrites resolv.conf within milliseconds of an operator edit),
+# then strip its lines so nothing re-adds them mid-test (this also
+# makes the old lease-renewal race in T22/T23 deterministic).
+# resolvd is restarted after the resolver tests (T23 end).
+rcctl stop resolvd 2>/dev/null
+grep -v '# resolvd:' /etc/resolv.conf > /tmp/resolv.static && mv /tmp/resolv.static /etc/resolv.conf
 cat > $TDIR/cub1.toml <<'EOF'
 [firewall]
 rules = ["block all", "pass out keep state"]
@@ -746,6 +756,20 @@ listen = ["vether0"]
 access = ["10.10.0.0/24"]
 forwarders = ["9.9.9.9"]
 EOF
+# v0.13.1 negative: while resolvd still learns unmanaged WAN DNS
+# (its '# resolvd:' marker lines present), an unbound-managed commit
+# must be REFUSED with the remediation — the config can never
+# converge.
+printf 'nameserver 9.9.9.9 # resolvd: vio0\nlookup file bind\n' > /etc/resolv.conf
+$OMNID load $TDIR/cres1.toml >/dev/null
+if $OMNID commit --comment "T23 must fail (resolvd war)" >/dev/null 2>&1; then
+    bad "unbound commit accepted while resolvd learns unmanaged WAN DNS"
+else
+    ok "unbound commit refused while resolvd learns unmanaged WAN DNS (gate)"
+fi
+# simulate the static-WAN box, then commit for real (resolvd stopped
+# since T20; strip its lines for determinism)
+grep -v '# resolvd:' /etc/resolv.conf > /tmp/resolv.static && mv /tmp/resolv.static /etc/resolv.conf
 $OMNID load $TDIR/cres1.toml >/dev/null && $OMNID commit --comment "T23 resolver" >/dev/null \
     && ok "commit with unbound+resolver ok" || bad "commit with resolver failed"
 grep -q "^nameserver 127.0.0.1$" /etc/resolv.conf && ok "/etc/resolv.conf points at the local unbound" || bad "resolv.conf not converged"
@@ -757,6 +781,9 @@ if pgrep -x unbound >/dev/null; then bad "unbound still running after unmanage";
 grep -q "nameserver 127.0.0.1" /etc/resolv.conf \
     && bad "resolv.conf still points at dead local unbound (seed not restored)" \
     || ok "resolv.conf restored to the operator seed on unmanage"
+# restore the real resolvd (unmanaged resolver from here on — its
+# lease-learned lines are legitimate again)
+rcctl start resolvd 2>/dev/null && ok "resolvd restarted after the resolver tests" || bad "resolvd did not restart"
 if ! ping -c1 -w5 9.9.9.9 >/dev/null 2>&1; then
     echo "  NOTE: WAN reachability check failed (may be fine on this VM)"
 fi
@@ -977,6 +1004,10 @@ echo "$AUD" | grep -q "wg drift      : false" && ok "audit clean after fix" || b
 
 echo
 echo "== T27: dhcpd shared-network + unbound DoT/DNSSEC (v0.8.0) =="
+# unbound is managed here: the static-WAN simulation again (gate +
+# convergence), restarted after this block
+rcctl stop resolvd 2>/dev/null
+grep -v '# resolvd:' /etc/resolv.conf > /tmp/resolv.static && mv /tmp/resolv.static /etc/resolv.conf
 cat > $TDIR/csn1.toml <<EOF
 [firewall]
 rules = ["pass out keep state"]
@@ -1067,6 +1098,9 @@ fi
 pgrep -x dhcpd >/dev/null && bad "dhcpd still running after unmanage" || ok "dhcpd stopped after unmanage"
 ifconfig vether0 destroy 2>/dev/null
 
+# end of the T27 unbound-managed window: unbound is torn down with
+# the block; the real resolvd comes back
+rcctl start resolvd 2>/dev/null
 echo
 echo "== T28: secret store indirection (v0.9.0) =="
 # Secrets live in 0600 files under /var/omnid/secrets; config carries

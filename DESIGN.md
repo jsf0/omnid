@@ -866,6 +866,55 @@ they are never rediscovered)
   may not flush dependent routes on address deletion — the stale-ifa
   comparison forces a re-add either way).
 
+## v0.13.1 — cold-start verification (boot-cycle findings, all fixed live on r1)
+
+Methodology: commit a representative edge config (pf + lo1 + vether0 +
+static route + dhcpd + bgpd + iked), then POWER CYCLE the box and audit
+what actually comes back. Three real findings, each verified fixed by
+a subsequent cycle:
+
+1. **The clean-boot convergence gap (the SRX-killer).** On a clean
+   boot NOTHING re-applied the committed config's live state: pf
+   loaded from the symlinked artifact (boot parity works), but lo1/
+   vether0 never appeared, the route was absent, and dhcpd/bgpd/iked
+   never started. The watcher did not fire because it compares
+   artifact CONTENTS (which persist and match), and crash recovery
+   only acts on leftover WALs. A power-cycled edge router sat half-
+   configured forever. Fix: STARTUP CONVERGE — at daemon start the
+   child runs one full drift sweep with repair (idempotent, silent
+   when clean; DAEMON_UP carries "converge repaired drift in:
+   iface+route+dhcpd+bgpd+iked"); plus a LIVE-STATE SWEEP every 10th
+   watcher tick (~30s) so a daemon that dies at 2am also self-heals.
+   Verified: box fully converged ~60s after two separate power cycles.
+2. **The state hash lied about an unmanaged surface.** The resolver
+   hash component watched live /etc/resolv.conf ("leads with the local
+   unbound?"); dhcpleased legitimately rewrites that file on lease
+   renewal, so `status` flapped to live != committed with every
+   adapter clean. Fix: hash only the omnid-owned resolv ARTIFACT
+   (nobody else writes it); live-file convergence stays an audit
+   concern. New `omnid debug-hash` op/CLI dumps the full hash
+   preimage — the component diff found this bug in minutes.
+3. **The resolvd war.** With [unbound] managed on a box whose WAN
+   runs UNMANAGED DHCP, resolvd rewrites /etc/resolv.conf with its
+   learned nameservers FIRST — the local-unbound prefix can never
+   converge, producing a silent repair war every 30s sweep (observed
+   live). resolvd also rewrites within milliseconds of any operator
+   edit of the file. Fix: a validate gate — refuse an unbound-managed
+   commit while resolvd lines name interfaces the config does not
+   manage (dhcp = true -> 'ignore dns' is the remediation; a config
+   that manages those interfaces passes — it IS the fix, effective at
+   the next dhcpleased restart). The install-time resolv seed excludes
+   resolvd's lines (they were being faithfully restored by every
+   unmanaged apply).
+
+Also verified in the same cycle: the torn-commit path (a planted
+leftover WAL triggers CRASH_RECOVERY + LKG re-deploy, WAL dir empty,
+event log tells the story), and the iked root-ownership restore at
+boot (supervisor ordering holds — check_secrecy passed on a fresh
+boot). 111 unit / 337 integration green; the suite's unbound windows
+now stop resolvd before stripping its lines, making the old
+lease-renewal race deterministic.
+
 ## v0.13 — event logging (the 3am contract)
 
 Persona: a tired network engineer, paged at 3am, needs to know in

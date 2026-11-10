@@ -356,6 +356,35 @@ pub struct DhcpdHost {
     pub address: String,
 }
 
+/// Raw bgpd.conf policy surface (v0.11): operator-authored top-level
+/// defines (prefix-set/as-set/roa-set/rtr blocks) and filter rules,
+/// emitted verbatim into the generated artifact. The contract is the
+/// pf one ([firewall] rules + `pfctl -n`): omnid guarantees the
+/// config PARSES (`bgpd -n`), LOADS, the daemon runs it, and every
+/// change has a verified rollback. POLICY INTENT is the operator's —
+/// exactly the big-iron contract (Junos `commit check` / IOS XR
+/// `commit confirmed` check the same things and nothing more).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct BgpdPolicy {
+    /// Top-level statements, one per entry, single line. Emitted
+    /// BEFORE the typed globals: bgpd.conf(5) orders the sections
+    /// sets/macros -> globals -> neighbors -> filter, and a filter
+    /// referencing a set needs it defined first. `neighbor`, `AS`,
+    /// `router-id`, `network` and `fib-update` first-tokens are
+    /// REJECTED here — those clauses are owned by the typed sections
+    /// (single ownership keeps managed-subset and rollback reasoning
+    /// sound; bgpd's own parser only WARNs on some duplicates).
+    #[serde(default)]
+    pub defines: Vec<String>,
+    /// Filter rules (allow/deny/match), one per entry. Emitted AFTER
+    /// the generated defaults: bgpd evaluates filters first-to-last
+    /// and the LAST matching allow/deny wins (bgpd.conf(5) FILTER),
+    /// so operator rules override the generated minimal policy while
+    /// bgpd's default-deny stays the floor.
+    #[serde(default)]
+    pub rules: Vec<String>,
+}
+
 /// The BGP daemon section (`[bgpd]`, v0.10.0). Config generation +
 /// service lifecycle like dhcpd/unbound, with one crucial
 /// difference: a config change is applied by SIGHUP RELOAD, not a
@@ -384,6 +413,10 @@ pub struct BgpdCfg {
     /// Prefixes to originate (`network` statements).
     #[serde(default)]
     pub networks: Vec<String>,
+    /// Raw policy surface (v0.11): defines + filter rules, `bgpd -n`
+    /// gated. See BgpdPolicy.
+    #[serde(default)]
+    pub policy: BgpdPolicy,
 }
 
 /// One BGP neighbor (`[[bgpd.neighbors]]`). deny_unknown_fields: a
@@ -410,6 +443,11 @@ pub struct BgpdNeighbor {
     /// shared-transfer networks).
     #[serde(default)]
     pub local_address: Option<String>,
+    /// Act as an RFC 4456 route-reflector for this neighbor
+    /// (`route-reflector` clause; the optional cluster ID stays
+    /// unmodeled — the BGP ID is used, per bgpd.conf(5)).
+    #[serde(default)]
+    pub route_reflector: bool,
 }
 
 /// Validate and normalize a MAC address ("aa:bb:cc:dd:ee:ff").
@@ -501,6 +539,54 @@ pub fn valid_hostname(s: &str) -> bool {
         }
     }
     true
+}
+
+/// Validate one raw bgpd policy line (v0.11, [bgpd.policy]). The
+/// discipline: single line, printable ASCII, bounded; no comments.
+/// `bgpd -n` is the semantic gate — this is the load-time front line
+/// so a bad line fails with a clean error instead of mid-commit, per
+/// the house rule (audit M9). Two ownership rules beyond syntax:
+/// - `neighbor` / `AS` / `router-id` / `network` / `fib-update`
+///   first-tokens are owned by the typed sections (defines only).
+/// - no line may contain `md5sig`: TCP-MD5 secrets may appear in
+///   neighbor AND rtr blocks in bgpd.conf, and the secret store
+///   (`neighbors[].md5_key_file`) is the ONLY path — the config blob
+///   and its diff/history stay secret-free by construction.
+pub fn bgpd_raw_line_check(line: &str, is_rule: bool) -> Result<(), String> {
+    if line.is_empty() || line.len() > 512 {
+        return Err(format!("bgpd.policy: lines must be 1..=512 bytes (got {})", line.len()));
+    }
+    if line.contains('\n') || line.contains('\r') {
+        return Err("bgpd.policy: one statement per entry (no embedded newlines)".to_string());
+    }
+    if !line.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+        return Err("bgpd.policy: printable ASCII only".to_string());
+    }
+    if line.starts_with('#') || line.starts_with('-') {
+        return Err("bgpd.policy: no comment or dash-leading lines".to_string());
+    }
+    if line.contains("md5sig") {
+        return Err(
+            "bgpd.policy: tcp md5sig secrets must use neighbors[].md5_key_file (secret store), never raw lines"
+                .to_string(),
+        );
+    }
+    let first = line.split_whitespace().next().unwrap_or("");
+    if is_rule {
+        // bgpd.conf(5) FILTER: the actions are allow, deny and match.
+        if !matches!(first, "allow" | "deny" | "match") {
+            return Err(format!(
+                "bgpd.policy rules must start with allow|deny|match (bgpd.conf(5) FILTER), got {:?}",
+                first
+            ));
+        }
+    } else if matches!(first, "neighbor" | "AS" | "router-id" | "network" | "fib-update") {
+        return Err(format!(
+            "bgpd.policy defines: {:?} is owned by the typed [bgpd] sections",
+            first
+        ));
+    }
+    Ok(())
 }
 
 /// Resolve a neighbor's TCP-MD5 key from the secret store: the file
@@ -948,6 +1034,15 @@ impl Config {
                 if parse_addr_prefix(p).is_none() {
                     return Err(format!("bgpd.networks[{}]: bad prefix {:?}", i, p));
                 }
+            }
+            // v0.11 raw policy surface: ownership + secret-path checks
+            // at load time (clean errors, audit M9); `bgpd -n` remains
+            // the semantic gate at commit time.
+            for (i, d) in b.policy.defines.iter().enumerate() {
+                bgpd_raw_line_check(d, false).map_err(|e| format!("bgpd.policy.defines[{}]: {}", i, e))?;
+            }
+            for (i, r) in b.policy.rules.iter().enumerate() {
+                bgpd_raw_line_check(r, true).map_err(|e| format!("bgpd.policy.rules[{}]: {}", i, e))?;
             }
         }
         if let Some(d) = &self.dhcpd {
@@ -1646,5 +1741,69 @@ range = [\"10.10.0.100\", \"10.10.0.200\"]
         let c = Config::parse(wl_file).unwrap();
         c.check().unwrap();
         assert!(resolve_wireless(&c.interfaces["athn0"].wireless.clone().unwrap()).is_err());
+    }
+
+    // ---- v0.11: bgpd raw policy surface ----
+
+    #[test]
+    fn bgpd_raw_policy_line_checks() {
+        // defines: sets, macros, rtr blocks pass
+        assert!(bgpd_raw_line_check("prefix-set my-imports { 203.0.113.0/24, 198.51.100.0/24 }", false).is_ok());
+        assert!(bgpd_raw_line_check("rtr 192.0.2.10 port 3323", false).is_ok());
+        assert!(bgpd_raw_line_check("peer1 = 192.0.2.1", false).is_ok());
+        // clauses owned by the typed sections are rejected in defines
+        assert!(bgpd_raw_line_check("neighbor 203.0.113.10 { remote-as 65010 }", false).is_err());
+        assert!(bgpd_raw_line_check("AS 65000", false).is_err());
+        assert!(bgpd_raw_line_check("router-id 192.0.2.1", false).is_err());
+        assert!(bgpd_raw_line_check("network 203.0.113.0/24", false).is_err());
+        assert!(bgpd_raw_line_check("fib-update yes", false).is_err());
+        // rules: the three bgpd.conf(5) FILTER actions pass
+        assert!(bgpd_raw_line_check("allow from 203.0.113.10 prefix-set my-imports", true).is_ok());
+        assert!(bgpd_raw_line_check("deny from any AS 65020*", true).is_ok());
+        assert!(bgpd_raw_line_check("match from 203.0.113.10 set community 65000:100", true).is_ok());
+        // non-action first tokens are rejected (a pf rule is not a bgpd rule)
+        assert!(bgpd_raw_line_check("set community 65000:100", true).is_err());
+        assert!(bgpd_raw_line_check("pass in quick from any", true).is_err());
+        // TCP-MD5 secrets can never enter via the raw surface (they may
+        // appear in neighbor AND rtr blocks in bgpd.conf — both banned)
+        assert!(bgpd_raw_line_check("allow from 1.2.3.4 tcp md5sig key deadbeef", true).is_err());
+        assert!(bgpd_raw_line_check("rtr 192.0.2.10 { tcp md5sig password goat }", false).is_err());
+        // line discipline
+        assert!(bgpd_raw_line_check("", false).is_err());
+        assert!(bgpd_raw_line_check("allow\nfrom any", true).is_err()); // embedded newline
+        assert!(bgpd_raw_line_check("# comment", true).is_err());
+        assert!(bgpd_raw_line_check("-F /etc/passwd", false).is_err());
+        assert!(bgpd_raw_line_check("allow from aéb", true).is_err()); // non-ASCII
+        let long = format!("allow from {}", "1".repeat(600));
+        assert!(bgpd_raw_line_check(&long, true).is_err());
+    }
+
+    #[test]
+    fn bgpd_policy_toml_parse_and_check_wiring() {
+        let base = "[bgpd]\nenabled = false\nrouter_id = \"192.0.2.1\"\nlocal_as = 65000\n";
+        // valid policy passes check
+        let ok = format!(
+            "{}[bgpd.policy]\ndefines = [\"prefix-set my-imports {{ 203.0.113.0/24 }}\"]\nrules = [\"deny from any AS 65020*\"]\n",
+            base
+        );
+        Config::parse(&ok).unwrap().check().unwrap();
+        // owned clause in defines fails check with the indexed error
+        let bad = format!("{}[bgpd.policy]\ndefines = [\"neighbor 1.2.3.4 {{ remote-as 1 }}\"]\n", base);
+        let err = Config::parse(&bad).unwrap().check().unwrap_err();
+        assert!(err.contains("bgpd.policy.defines[0]"), "got: {}", err);
+        // non-action rule fails check
+        let bad = format!("{}[bgpd.policy]\nrules = [\"set community 65000:100\"]\n", base);
+        assert!(Config::parse(&bad).unwrap().check().is_err());
+        // md5sig smuggling fails check (defense in depth behind the model)
+        let bad = format!("{}[bgpd.policy]\nrules = [\"allow from 1.2.3.4 md5sig key deadbeef\"]\n", base);
+        assert!(Config::parse(&bad).unwrap().check().is_err());
+        // route_reflector parses and checks
+        let rr = format!(
+            "{}[[bgpd.neighbors]]\nremote = \"203.0.113.10\"\nremote_as = 65010\nroute_reflector = true\n",
+            base
+        );
+        Config::parse(&rr).unwrap().check().unwrap();
+        // old configs (no policy section) still parse — serde default
+        Config::parse(base).unwrap().check().unwrap();
     }
 }

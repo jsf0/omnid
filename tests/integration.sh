@@ -1359,6 +1359,103 @@ $OMNID secret rm bgp-md5.key >/dev/null
 rm -f /var/run/bgpd.sock.0
 
 echo
+echo "== T31: bgpd raw policy surface (v0.11) =="
+cat > $TDIR/cbgp1.toml <<'EOF'
+[firewall]
+rules = ["pass out keep state"]
+
+[bgpd]
+enabled = true
+router_id = "192.0.2.1"
+local_as = 65000
+networks = ["203.0.113.0/24"]
+
+[[bgpd.neighbors]]
+remote = "203.0.113.10"
+remote_as = 65010
+
+[[bgpd.neighbors]]
+remote = "198.51.100.7"
+remote_as = 65000
+local_address = "192.0.2.1"
+route_reflector = true
+
+[bgpd.policy]
+defines = [
+    "prefix-set t31-imports { 203.0.113.0/24, 198.51.100.0/24 }",
+    "as-set t31-peers { 65010, 65020 }",
+]
+rules = [
+    "allow from 203.0.113.10 prefix-set t31-imports",
+    "match from 203.0.113.10 set community 65000:100",
+    "deny from any AS 65020",
+]
+EOF
+$OMNID load $TDIR/cbgp1.toml >/dev/null && $OMNID commit --comment "T31 raw policy" >/dev/null \
+    && ok "commit with defines+rules ok (bgpd -n accepted the merge)" || bad "T31 commit failed"
+pgrep -x bgpd >/dev/null && ok "bgpd running on the raw-policy config" || bad "bgpd not running"
+ART=/var/omnid/artifacts/bgpd.conf
+grep -q "prefix-set t31-imports { 203.0.113.0/24, 198.51.100.0/24 }" $ART \
+    && ok "artifact carries the prefix-set define" || bad "prefix-set define missing"
+grep -q "as-set t31-peers { 65010, 65020 }" $ART \
+    && ok "artifact carries the as-set define" || bad "as-set define missing"
+grep -q "	route-reflector" $ART && ok "route-reflector clause present" || bad "route-reflector missing"
+# merge ordering: defines before the AS statement; raw rules AFTER the
+# generated defaults (bgpd last-match-wins => raw overrides generated)
+DEF=$(grep -n "prefix-set t31-imports" $ART | head -1 | cut -d: -f1)
+ASL=$(grep -n "^AS 65000$" $ART | cut -d: -f1)
+GEN=$(grep -n "^allow from 203.0.113.10$" $ART | cut -d: -f1)
+RAW=$(grep -n "allow from 203.0.113.10 prefix-set t31-imports" $ART | cut -d: -f1)
+[ -n "$DEF" ] && [ -n "$ASL" ] && [ "$DEF" -lt "$ASL" ] \
+    && ok "defines precede the AS statement" || bad "defines misplaced (DEF=$DEF AS=$ASL)"
+[ -n "$GEN" ] && [ -n "$RAW" ] && [ "$GEN" -lt "$RAW" ] \
+    && ok "generated defaults precede raw rules (last-match-wins merge)" || bad "rule ordering wrong (GEN=$GEN RAW=$RAW)"
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "bgpd drift   : false" && ok "audit clean with raw policy" || bad "bgpd drift after T31 commit ($AUD)"
+
+# negative (model, load-time): owned clause smuggled into defines
+sed 's/"as-set t31-peers { 65010, 65020 }",/"as-set t31-peers { 65010, 65020 }", "neighbor 10.0.0.99 { remote-as 1 }",/' \
+    $TDIR/cbgp1.toml > $TDIR/cbgp2.toml
+$OMNID load $TDIR/cbgp2.toml >/dev/null 2>&1 \
+    && bad "owned clause in defines accepted" || ok "owned clause in defines rejected at load"
+
+# negative (model): a pf rule is not a bgpd filter action
+sed 's/"deny from any AS 65020",/"deny from any AS 65020", "pass in quick from any",/' \
+    $TDIR/cbgp1.toml > $TDIR/cbgp3.toml
+$OMNID load $TDIR/cbgp3.toml >/dev/null 2>&1 \
+    && bad "non-action rule accepted" || ok "non-action rule rejected at load"
+
+# negative (model): md5sig can never enter via the raw surface
+sed 's/"deny from any AS 65020",/"deny from any AS 65020", "allow from 1.2.3.4 md5sig key deadbeef",/' \
+    $TDIR/cbgp1.toml > $TDIR/cbgp4.toml
+$OMNID load $TDIR/cbgp4.toml >/dev/null 2>&1 \
+    && bad "md5sig line accepted into raw policy" || ok "md5sig smuggling rejected at load"
+
+# negative (semantic gate): a filter referencing an UNDEFINED prefix-set
+# passes the model check (starts with allow) but bgpd -n must reject it —
+# the commit fails at validate, nothing is applied, the running daemon
+# keeps the previous config.
+sed 's/prefix-set t31-imports"/prefix-set t31-nonexistent"/' $TDIR/cbgp1.toml > $TDIR/cbgp5.toml
+$OMNID load $TDIR/cbgp5.toml >/dev/null \
+    && ok "undefined prefix-set passes the model check (expected)" || bad "load of undefined-prefix-set candidate failed"
+if $OMNID commit --comment "T31 must fail" >/dev/null 2>&1; then
+    bad "bgpd -n accepted an undefined prefix-set"
+else
+    ok "commit rejected by bgpd -n (undefined prefix-set) at validate"
+fi
+pgrep -x bgpd >/dev/null && ok "bgpd still running after the failed commit" || bad "bgpd down after failed commit"
+grep -q "prefix-set t31-imports" $ART \
+    && ok "artifact unchanged after the failed commit" || bad "artifact clobbered by a failed commit"
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "bgpd drift   : false" && ok "audit clean after failed commit" || bad "bgpd drift after failed commit ($AUD)"
+
+# teardown: unmanage bgpd again
+$OMNID load $TDIR/cbg5.toml >/dev/null && $OMNID commit --comment "T31 teardown" >/dev/null \
+    && ok "T31 teardown commit ok" || bad "T31 teardown failed"
+pgrep -x bgpd >/dev/null && bad "bgpd running after T31 unmanage" || ok "bgpd stopped after T31 unmanage"
+rm -f /var/run/bgpd.sock.0
+
+echo
 echo "== summary =="
 echo "PASS: $PASS  FAIL: $FAIL"
 echo

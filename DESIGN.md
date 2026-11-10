@@ -375,13 +375,46 @@ routes -> pf -> dhcpd** (v0.4).
   it is reset. A deliberate md5 rotation should therefore be
   followed by a session reset (bgpctl, or a bgpd restart) once the
   reload has landed; teaching the adapter to detect md5-content
-  changes and reset affected sessions is future work. Note also the
+  changes and reset affected sessions is future work. The
   `tcp md5sig password <secret>` form (any passphrase — bgpd.conf(5))
   exists alongside the hex `key` form omnid currently emits; the
   password form is the friendlier secret-store shape and a natural
-  addition. Not yet modeled: import/export filters, route-reflector
-  policies, communities, IPv6 neighbors, RPKI/RTR configuration —
-  the bgpd.conf policy language is deliberately not raw-injected.
+  addition.
+- **Raw policy surface** (`[bgpd.policy]`, v0.11): operator-authored
+  `defines` (prefix-set/as-set/origin-set/roa-set/rtr blocks — the
+  bgpd.conf(5) MACROS AND SETS and top-level statements) and `rules`
+  (allow/deny/match filter rules), emitted verbatim into the
+  artifact. This is the pf contract applied to bgpd: omnid
+  guarantees the config PARSES (`bgpd -n`), LOADS, the daemon runs
+  it, and every change has a verified rollback — POLICY INTENT is
+  the operator's, exactly as with [firewall] rules and pfctl -n, and
+  exactly what the big iron guarantees (Junos `commit check` /
+  IOS XR `commit confirmed` check the same things and nothing more).
+  Merge semantics are well-defined by bgpd.conf(5) FILTER: rules are
+  evaluated first-to-last and the LAST matching allow/deny decides,
+  so raw rules are emitted AFTER the generated defaults — a raw
+  `deny` overrides a generated `allow`, and bgpd's default-deny
+  stays the floor. Defines are emitted BEFORE the typed globals (a
+  filter referencing a set needs it defined first; `bgpd -n` rejects
+  undefined references with "prefix-set '%s' not defined", parse.y).
+  Ownership and secret discipline, enforced at load time
+  (model::bgpd_raw_line_check) with `bgpd -n` as the semantic gate:
+  - `neighbor`/`AS`/`router-id`/`network`/`fib-update` first-tokens
+    are rejected in defines — those clauses belong to the typed
+    sections (single ownership keeps managed-subset and rollback
+    reasoning sound; bgpd's parser only WARNs on some duplicates);
+  - rules must start with the three FILTER actions (allow/deny/match);
+  - no raw line may contain `md5sig` — TCP-MD5 secrets can appear in
+    neighbor AND rtr blocks in bgpd.conf, and the secret store
+    (`neighbors[].md5_key_file`) is the only path, so the config
+    blob, diff and history stay secret-free by construction;
+  - single-line, printable ASCII, 1..=512 bytes, no comments
+    (clean load-time errors, the audit M9 rule).
+  Also in v0.11: `route_reflector = true` on a neighbor emits the
+  RFC 4456 `route-reflector` clause (the optional cluster-ID variant
+  stays unmodeled — the BGP ID is used, per bgpd.conf(5)). Still
+  unmodeled: IPv6 neighbors (needs v6 address parsing in the model)
+  and the md5-rotation session reset above.
 - **Kernel sysctls** (`[sysctl]`, v0.6; arbitrary entries since
   v0.6.1): any knob sysctl(8) can resolve — `hw.setperf`,
   `kern.somaxconn`, `net.inet.tcp.keepidle`, string knobs like

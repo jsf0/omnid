@@ -220,6 +220,23 @@ if [ ! -f /var/omnid/artifacts/bgpd.conf ]; then
     echo "/etc/bgpd.conf -> /var/omnid/artifacts/bgpd.conf"
 fi
 
+# v0.12: iked. /etc/iked.conf becomes a symlink to the managed
+# artifact (the pf pattern). NOTE: the default config path is
+# /etc/iked.conf — /etc/iked/ is the daemon's OWN directory (ca/,
+# certs/, private/, pubkeys/) and is left to the operator.
+if [ ! -f /var/omnid/artifacts/iked.conf ]; then
+    if [ -f /etc/iked.conf ] && [ ! -L /etc/iked.conf ]; then
+        cp /etc/iked.conf /var/omnid/artifacts/iked.conf
+        echo "seeded iked artifact from existing /etc/iked.conf"
+    else
+        : > /var/omnid/artifacts/iked.conf
+    fi
+    chmod 0600 /var/omnid/artifacts/iked.conf
+    rm -f /etc/iked.conf
+    ln -s /var/omnid/artifacts/iked.conf /etc/iked.conf
+    echo "/etc/iked.conf -> /var/omnid/artifacts/iked.conf"
+fi
+
 # v0.9.0: the managed secret store — 0600 files referenced by config
 # (private_key_file / preshared_key_file / wpakey_file). Managed via
 # `omnid secret set/ls/rm`; the child also ensures the directory.

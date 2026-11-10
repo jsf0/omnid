@@ -26,6 +26,8 @@ pub const UNBOUND: &str = "/usr/sbin/unbound";
 pub const UNBOUNDCHECKCONF: &str = "/usr/sbin/unbound-checkconf";
 pub const BGPD: &str = "/usr/sbin/bgpd";
 pub const BGPCTL: &str = "/usr/sbin/bgpctl";
+pub const IKED: &str = "/sbin/iked";
+pub const IKECTL: &str = "/usr/sbin/ikectl";
 
 /// Privileged operations the child may request. Typed, closed set —
 /// adding privileged surface requires adding a variant here, which is
@@ -130,6 +132,38 @@ pub enum PrivReq {
     /// neighbor options in bgpd.conf(5) only take effect when the
     /// session is reset: ipsec and tcp md5sig." (v0.11.1)
     BgpdNeighborReset { peer: String },
+    // ---- v0.12: IKEv2 daemon ----
+    /// Configtest the given artifact CONTENT: the PARENT writes it to
+    /// its own root-owned validate file and runs `iked -n -f` on it.
+    /// iked's parser (parse.y check_secrecy) REFUSES configs not
+    /// owned by root or the current user — the _omnid child cannot
+    /// own any file iked reads — so the validate file is parent-owned
+    /// end to end. The parser resolves PSK content at parse time, so
+    /// the -n gate validates the real key.
+    IkedTest { content: String },
+    /// Install the artifact content: the PARENT writes
+    /// /var/omnid/artifacts/iked.conf in place (root:wheel 0600 —
+    /// check_secrecy again: iked re-reads the artifact through the
+    /// /etc/iked.conf symlink at start AND on every reload). The
+    /// child cannot write it (the file must stay root-owned and the
+    /// child is not root); the resolv.conf pattern, not tmp+rename.
+    IkedDeploy { content: String },
+    /// Read the installed artifact back (the child cannot read a
+    /// root-owned 0600 file; drift/verify go through here).
+    IkedShow,
+    /// Is an iked process running? (pgrep -x iked — matches the root
+    /// parent and the _iked children.)
+    IkedRunning,
+    /// Stop iked (SIGTERM all processes, bounded wait; the parent
+    /// tears down cleanly and removes its SAs/flows).
+    IkedStop,
+    /// Start iked on the system config (no argv: iked reads
+    /// /etc/iked.conf — the symlink to the managed artifact).
+    IkedStart,
+    /// Reload: `ikectl reload` — NOT SIGHUP (only iked's privileged
+    /// parent handles HUP; its children would take the default action
+    /// and die). Established SAs survive; re-auth happens at rekey.
+    IkedReload,
     // ---- v0.6: sysctl, dhcp ifaces, wireless, resolver ----
     /// Set a kernel sysctl. Served by the unpledged sysctl-setter,
     /// which execs sysctl(8) with a single `name=value` argv — see
@@ -406,6 +440,13 @@ pub fn validate(req: &PrivReq) -> Result<(), String> {
             }
             Ok(())
         }
+        IkedTest { content } | IkedDeploy { content } => {
+            if content.len() > 64 * 1024 {
+                return Err(format!("iked content too large ({} bytes)", content.len()));
+            }
+            Ok(())
+        }
+        IkedShow | IkedRunning | IkedStop | IkedStart | IkedReload => Ok(()),
         SysctlSet { name, value } => {
             valid_sysctl_name(name)?;
             valid_sysctl_value(value)
@@ -574,6 +615,29 @@ pub fn dispatch(req: PrivReq, uid: u32, gid: u32) -> PrivRsp {
         BgpdNeighborReset { peer } => {
             run(BGPCTL, vec!["neighbor".into(), peer, "clear".into()])
         }
+        // v0.12: iked. The PARENT owns the artifact and the validate
+        // file (check_secrecy: root-or-current-user owned configs
+        // only — the _omnid child cannot own them); both paths are
+        // PARENT-chosen constants, never child input. Start: no argv
+        // (reads /etc/iked.conf, the symlink). Reload: ikectl reload
+        // over /var/run/iked.sock (unveiled rw, name-matched like
+        // resolv.conf; ikectl self-pledges to a subset on connect).
+        IkedTest { content } => match sys::iked_validate_write(&content) {
+            Ok(path) => run(IKED, vec!["-n".into(), "-f".into(), path]),
+            Err(e) => PrivRsp::Error { detail: e },
+        },
+        IkedDeploy { content } => match sys::iked_artifact_write(&content) {
+            Ok(()) => PrivRsp::Output { code: 0, stdout: String::new(), stderr: String::new() },
+            Err(e) => PrivRsp::Output { code: 1, stdout: String::new(), stderr: e },
+        },
+        IkedShow => match sys::iked_artifact_read() {
+            Ok(c) => PrivRsp::Output { code: 0, stdout: c, stderr: String::new() },
+            Err(e) => PrivRsp::Output { code: 1, stdout: String::new(), stderr: e },
+        },
+        IkedRunning => run(PGREP, vec!["-x".into(), "iked".into()]),
+        IkedStop => stop_service("iked"),
+        IkedStart => run(IKED, Vec::new()),
+        IkedReload => run(IKECTL, vec!["reload".into()]),
         SysctlShow { .. } | SysctlSet { .. } => PrivRsp::Error {
             detail: "sysctl requests are served by the sysctl-setter, not this dispatch".to_string(),
         },

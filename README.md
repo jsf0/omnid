@@ -24,7 +24,11 @@ neighbor clauses; originated networks; a raw policy surface —
 `[bgpd.policy]` defines and filter rules, `bgpd -n` gated, merged
 after the generated defaults under last-match-wins; md5 rotations
 auto-reset the affected sessions via bgpctl — config changes apply
-by SIGHUP reload, sessions survive), **a managed secret store** (`omnid secret set/ls/rm`;
+by SIGHUP reload, sessions survive), **IKEv2 daemon** (iked: raw
+globals, automatic-keying policies — traffic selectors, local/peer,
+srcid/dstid, ikesa/childsa clauses via raw extras — with PSKs from
+the secret store, `iked -n` gated; config changes apply by
+`ikectl reload`, established SAs survive), **a managed secret store** (`omnid secret set/ls/rm`;
 0600 files under /var/omnid/secrets referenced as
 `private_key_file` / `preshared_key_file` / `wpakey_file`, so key
 material never enters the config blob or the transaction history),

@@ -1540,6 +1540,135 @@ $OMNID secret rm bgp-md5.pw >/dev/null
 rm -f /var/run/bgpd.sock.0
 
 echo
+echo "== T33: iked adapter (v0.12.0: policies, PSK secret store, reload, drift) =="
+echo deadbeefcafe1234 | $OMNID secret set iked-psk1 >/dev/null
+cat > $TDIR/cik1.toml <<'EOF'
+[firewall]
+rules = ["pass out keep state"]
+
+[iked]
+enabled = true
+globals = ["set fragmentation"]
+
+[[iked.policies]]
+name = "site1"
+from = "10.99.0.0/24"
+to = "10.88.0.0/24"
+peer = "203.0.113.10"
+psk_file = "/var/omnid/secrets/iked-psk1"
+
+[[iked.policies]]
+name = "site2"
+from = "10.77.0.0/24"
+to = "10.66.0.0/24"
+local = "192.0.2.1"
+srcid = "gw1.example.com"
+dstid = "gw2.example.com"
+extra = ["tag ipsec-site2", "childsa enc aes-256-gcm"]
+psk_file = "/var/omnid/secrets/iked-psk1"
+EOF
+$OMNID load $TDIR/cik1.toml >/dev/null && $OMNID commit --comment "T33 iked" >/dev/null \
+    && ok "commit with iked policies ok (iked -n accepted)" || bad "T33 commit failed"
+pgrep -x iked >/dev/null && ok "iked running (under the parent pledge/veil set)" || bad "iked not running"
+[ -L /etc/iked.conf ] && ok "/etc/iked.conf is a symlink to the artifact" || bad "/etc/iked.conf not a symlink"
+IART=/var/omnid/artifacts/iked.conf
+grep -q "^set fragmentation$" $IART && ok "raw global line in artifact" || bad "global line missing"
+grep -q 'ikev2 "site1" from 10.99.0.0/24 to 10.88.0.0/24 peer 203.0.113.10 psk 0xdeadbeefcafe1234' $IART \
+    && ok "site1 policy with psk literal in artifact" || bad "site1 policy wrong"
+grep -q 'ikev2 "site2" from 10.77.0.0/24 to 10.66.0.0/24 local 192.0.2.1 childsa enc aes-256-gcm srcid gw1.example.com dstid gw2.example.com psk 0xdeadbeefcafe1234 tag ipsec-site2' $IART \
+    && ok "site2 policy with extras + ids + psk in artifact" || bad "site2 policy wrong"
+if grep -q deadbeefcafe1234 /var/omnid/committed.conf; then
+    bad "psk leaked into the config blob"
+else
+    ok "psk absent from the config blob (reference only)"
+fi
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "iked drift   : false" && ok "audit clean with iked config" || bad "iked drift after T33 commit ($AUD)"
+
+# config change on a RUNNING daemon = ikectl reload; the privileged
+# parent (pexp "iked: parent") must keep its PID.
+P1=$(pgrep -f 'iked: parent' | head -1)
+[ -n "$P1" ] || bad "cannot find the iked parent process"
+sed 's/globals = \["set fragmentation"\]/globals = ["set fragmentation", "set couple"]/' \
+    $TDIR/cik1.toml > $TDIR/cik2.toml
+$OMNID load $TDIR/cik2.toml >/dev/null && $OMNID commit --comment "T33 add global" >/dev/null \
+    && ok "commit with changed iked config ok" || bad "iked config-change commit failed"
+grep -q "^set couple$" $IART && ok "config change landed in the artifact" || bad "artifact not updated"
+sleep 2
+P2=$(pgrep -f 'iked: parent' | head -1)
+[ -n "$P2" ] && [ "$P1" = "$P2" ] \
+    && ok "reload preserved the iked parent (no restart)" || bad "iked parent changed across reload (P1=$P1 P2=$P2)"
+
+# PSK rotation via the secret file: the artifact literal changes and
+# drift fires. NOTE: the 3-second drift watcher may auto-repair the
+# rotation BEFORE the manual audit observes the drift window — that is
+# the feature working, not a failure — so assert eventual convergence
+# (watcher auto-repair OR audit --fix) instead of racing the watcher.
+echo deadbeefcafe9911 | $OMNID secret set iked-psk1 >/dev/null
+ROT=0
+i=0
+while [ $i -lt 20 ]; do
+    if grep -q "psk 0xdeadbeefcafe9911" $IART 2>/dev/null; then ROT=1; break; fi
+    $OMNID audit --fix >/dev/null 2>&1
+    sleep 1
+    i=$((i+1))
+done
+[ $ROT -eq 1 ] && ok "rotated psk converged into the artifact (watcher auto-repair or --fix)" || bad "rotated psk never landed"
+sleep 2
+P3=$(pgrep -f 'iked: parent' | head -1)
+[ -n "$P3" ] && [ "$P1" = "$P3" ] \
+    && ok "rotation reload preserved the iked parent" || bad "iked parent changed across rotation fix (P1=$P1 P3=$P3)"
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "iked drift   : false" && ok "audit clean after rotation fix" || bad "iked drift after rotation fix ($AUD)"
+
+# negatives (model, load-time)
+sed 's/globals = \["set fragmentation", "set couple"\]/globals = ["set fragmentation", "set couple", "user x pw1337"]/' \
+    $TDIR/cik2.toml > $TDIR/cik3.toml
+$OMNID load $TDIR/cik3.toml >/dev/null 2>&1 \
+    && bad "EAP user credentials accepted in raw globals" || ok "user in raw globals rejected at load"
+sed 's/extra = \["tag ipsec-site2", "childsa enc aes-256-gcm"\]/extra = ["from any to any"]/' \
+    $TDIR/cik2.toml > $TDIR/cik4.toml
+$OMNID load $TDIR/cik4.toml >/dev/null 2>&1 \
+    && bad "owned clause in extras accepted" || ok "owned clause in extras rejected at load"
+sed 's/name = "site2"/name = "site1"/' $TDIR/cik2.toml > $TDIR/cik5.toml
+$OMNID load $TDIR/cik5.toml >/dev/null 2>&1 \
+    && bad "duplicate policy names accepted" || ok "duplicate policy names rejected at load"
+
+# negatives (semantic, commit-time): odd-length hex psk and a missing
+# secret both fail at validate (generate resolves the secret,
+# fail-closed; nothing is applied).
+sed 's#psk_file = "/var/omnid/secrets/iked-psk1"#psk_file = "/var/omnid/secrets/iked-psk2"#' \
+    $TDIR/cik2.toml > $TDIR/cik6.toml
+echo deadbee | $OMNID secret set iked-psk2 >/dev/null
+$OMNID load $TDIR/cik6.toml >/dev/null \
+    && ok "odd-hex psk passes the model check (expected)" || bad "load of odd-hex candidate failed"
+if $OMNID commit --comment "T33 must fail" >/dev/null 2>&1; then
+    bad "odd-length hex psk passed generate/iked -n"
+else
+    ok "odd-length hex psk rejected at validate (fail-closed)"
+fi
+sed 's#iked-psk2#iked-psk-missing#' $TDIR/cik6.toml > $TDIR/cik7.toml
+$OMNID load $TDIR/cik7.toml >/dev/null
+if $OMNID commit --comment "T33 must fail" >/dev/null 2>&1; then
+    bad "missing psk secret passed validate"
+else
+    ok "missing psk secret rejected at validate (fail-closed)"
+fi
+pgrep -x iked >/dev/null && ok "iked still running after the failed commits" || bad "iked down after failed commits"
+
+# teardown: unmanage iked
+cat > $TDIR/cik9.toml <<'EOF'
+[firewall]
+rules = ["pass out keep state"]
+EOF
+$OMNID load $TDIR/cik9.toml >/dev/null && $OMNID commit --comment "T33 teardown" >/dev/null \
+    && ok "T33 teardown commit ok" || bad "T33 teardown failed"
+pgrep -x iked >/dev/null && bad "iked running after unmanage" || ok "iked stopped after unmanage"
+$OMNID secret rm iked-psk1 >/dev/null
+$OMNID secret rm iked-psk2 >/dev/null
+rm -f /var/run/iked.sock
+
+echo
 echo "== summary =="
 echo "PASS: $PASS  FAIL: $FAIL"
 echo

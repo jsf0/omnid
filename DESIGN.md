@@ -436,6 +436,66 @@ routes -> pf -> dhcpd** (v0.4).
     bgpd.conf(5) is expressible: typed clauses for the common
     fields, `extra` for the rest of the neighbor language, and
     `[bgpd.policy]` for sets and the filter.
+- **IKEv2 daemon** (`[iked]`, v0.12.0) — the last daemon of the
+  original adapter contract. The pf/dhcpd/unbound/bgpd artifact
+  pattern:
+  - Artifact: /var/omnid/artifacts/iked.conf; **/etc/iked.conf is a
+    symlink to it** (install.sh). NOTE: iked's default config path is
+    /etc/iked.conf — /etc/iked/ is the daemon's OWN directory
+    (ca/, certs/, private/, pubkeys/) and is deliberately left to
+    the operator; omnid manages the conf only.
+  - Managed: `globals` (raw top-level lines: listen/set/couple/...;
+    `user` (EAP plaintext credentials), `psk`, `include` (single
+    source of truth) and `ikev2` banned as first tokens) and
+    `policies` — typed traffic selectors (name/proto/from/to/
+    local/peer/srcid/dstid) with `extra` raw clauses (ikesa/
+    childsa proposal blocks, tag, tap, ...; owned first-tokens and
+    any `psk` banned), the bgpd-completion shape.
+  - Secrets: `policies[].psk_file` → secret store (bare even-length
+    hex, ≤2048 chars, i.e. iked's IKED_PSK_SIZE bound); the literal
+    `psk 0x<hex>` goes ONLY into the 0600 artifact — the bgpd md5
+    pattern. iked's native `psk file <path>` form was considered and
+    REJECTED: with it the artifact is content-invariant under a
+    rotation, so drift detection could not see a rotated PSK while
+    the daemon kept running the old key.
+  - Validate: `iked -n -f <artifact>` (iked.8: "Configtest mode. Only
+    check the configuration file for validity."). The parser
+    resolves PSK content AT PARSE TIME (parse.y keyspec →
+    parsekeyfile), so the -n gate validates the real key; a missing
+    or invalid secret fails validate fail-closed.
+  - Reload: **`ikectl reload`**, never SIGHUP — only iked's
+    privileged parent handles HUP (iked.c parent_sig_handler); its
+    children would take the default action and die. Established SAs
+    survive a reload: re-auth happens at rekey (IKE semantics —
+    no per-segment signature pins a session to the old key, unlike
+    TCP-MD5), so NO session reset is needed on PSK rotation.
+  - **Artifact ownership contract (suite-discovered)**: iked's
+    parser (parse.y check_secrecy) REFUSES config files not owned by
+    root or the parsing user ("owner not root or current user") —
+    and the parser runs as root at start AND on every ikectl reload.
+    The _omnid child can therefore neither own nor write any file
+    iked reads: the iked artifact is PARENT-OWNED end to end
+    (root:wheel 0600 forever) — `IkedDeploy` writes it in place
+    (no tmp+rename: a rename would re-own the file to the child),
+    `IkedShow` reads it back for drift/verify (the child cannot read
+    a root-owned 0600 file), and `IkedTest` content-tests against a
+    parent-written validate file. The unpledged supervisor restores
+    root:wheel after its recursive _omnid chown each generation. No
+    chown(2) from the pledged parent anywhere — chown would have
+    needed the "fattr"+"chown" promises; the parent-owned-file design
+    widens nothing but the veil (two rwc file-level entries).
+  - Pledge/unveil (source- and suite-verified under the exact
+    parent set): iked's privileged parent self-pledges
+    "stdio rpath proc dns inet route **wroute** sendfd" (iked.c) —
+    wroute is the SADB/flow write promise via PF_KEY, and pledge can
+    only tighten, so omnid's parent set gained `wroute` (documented
+    widening: a compromised parent could write routing-socket
+    state directly; the exec'd iked operates the same kernel surface
+    anyway). Veil adds /sbin/iked rx, /usr/sbin/ikectl rx,
+    /var/run/iked.sock rw (name-matched like resolv.conf; ikectl
+    self-pledges "stdio" on the connect path). iked self-daemonizes
+    (iked.8: -d = "Do not daemonize"), so the start pattern matches
+    dhcpd/unbound/bgpd.
 - **Kernel sysctls** (`[sysctl]`, v0.6; arbitrary entries since
   v0.6.1): any knob sysctl(8) can resolve — `hw.setperf`,
   `kern.somaxconn`, `net.inet.tcp.keepidle`, string knobs like

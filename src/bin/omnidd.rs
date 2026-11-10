@@ -122,6 +122,15 @@ fn main() {
                 "/etc/omnid",
             ],
         );
+        // v0.12: the iked artifact must stay root:wheel — iked's
+        // parser (check_secrecy) refuses configs owned by anyone
+        // else, and the child owns everything under /var/omnid by
+        // the line above. Restore it right after (unpledged
+        // supervisor; the file exists after the first iked manage).
+        let _ = sys::run(
+            "/usr/sbin/chown",
+            &["root:wheel", "/var/omnid/artifacts/iked.conf"],
+        );
 
         // The parent<->setter socketpair is created BEFORE either fork
         // so both ends are born in clean (unpledged) processes.

@@ -250,6 +250,7 @@ fn print_ok(op: &str, resp: &Value) {
             println!("dhcpd drift  : {}", resp.get("dhcpd_drift").and_then(|v| v.as_bool()).unwrap_or(false));
             println!("unbound drift: {}", resp.get("unbound_drift").and_then(|v| v.as_bool()).unwrap_or(false));
             println!("bgpd drift   : {}", resp.get("bgpd_drift").and_then(|v| v.as_bool()).unwrap_or(false));
+            println!("iked drift   : {}", resp.get("iked_drift").and_then(|v| v.as_bool()).unwrap_or(false));
             println!("resolv drift : {}", resp.get("resolver_drift").and_then(|v| v.as_bool()).unwrap_or(false));
             if let Some(a) = resp.get("adapters") {
                 if let Some(arr) = a.get("interfaces").and_then(|v| v.as_array()) {

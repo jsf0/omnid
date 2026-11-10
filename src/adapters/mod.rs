@@ -14,6 +14,7 @@ use crate::model::Config;
 use serde_json::{json, Value};
 
 pub mod bgpd;
+pub mod iked;
 pub mod dhcpd;
 pub mod iface;
 pub mod resolver;
@@ -41,6 +42,10 @@ pub fn apply(cfg: &Config, old: &Config, txn_id: &str, store_paths: &StorePaths)
     // the FIB, so the box's own resolution should already be in
     // place when sessions come up.
     bgpd::apply(cfg, old, &store_paths.bgpd_boot_artifact)?;
+    // iked after bgpd: it installs IPsec SAs/flows via PF_KEY; the
+    // same reasoning as bgpd applies (resolution already converged
+    // when the flows land).
+    iked::apply(cfg, old, &store_paths.iked_boot_artifact)?;
     resolver::apply(
         cfg,
         old,
@@ -94,6 +99,7 @@ pub fn validate(cfg: &Config, tmp_dir: &std::path::Path) -> Result<(), String> {
     dhcpd::validate(cfg, tmp_dir)?;
     unbound::validate(cfg, tmp_dir)?;
     bgpd::validate(cfg, tmp_dir)?;
+    iked::validate(cfg, tmp_dir)?;
     Ok(())
 }
 
@@ -107,6 +113,7 @@ pub fn verify(cfg: &Config, txn_id: &str, store_paths: &StorePaths) -> Result<()
     dhcpd::verify(cfg, &store_paths.dhcpd_boot_artifact)?;
     unbound::verify(cfg, &store_paths.unbound_boot_artifact)?;
     bgpd::verify(cfg, &store_paths.bgpd_boot_artifact)?;
+    iked::verify(cfg, &store_paths.iked_boot_artifact)?;
     resolver::verify(cfg, &store_paths.dhcpleased_artifact, &store_paths.resolv_seed)?;
     Ok(())
 }
@@ -179,6 +186,11 @@ pub fn combined_hash_universe(
     ));
     s.push_str(&format!(
         "{}={}\n",
+        "iked",
+        iked::state_line(&store_paths.iked_boot_artifact)?
+    ));
+    s.push_str(&format!(
+        "{}={}\n",
         "sysctl",
         sysctl::state_line(&store_paths.sysctl_boot_artifact)?
     ));
@@ -201,6 +213,7 @@ pub fn drift_report(cfg: &Config, old: &Config, store_paths: &StorePaths) -> Val
         "dhcpd": dhcpd::drift(cfg, old, &store_paths.dhcpd_boot_artifact),
         "unbound": unbound::drift(cfg, old, &store_paths.unbound_boot_artifact),
         "bgpd": bgpd::drift(cfg, old, &store_paths.bgpd_boot_artifact),
+        "iked": iked::drift(cfg, old, &store_paths.iked_boot_artifact),
         "resolver": resolver::drift(cfg, &store_paths.dhcpleased_artifact, &store_paths.resolv_seed),
     })
 }
@@ -212,6 +225,7 @@ pub struct StorePaths {
     pub dhcpd_boot_artifact: std::path::PathBuf,
     pub unbound_boot_artifact: std::path::PathBuf,
     pub bgpd_boot_artifact: std::path::PathBuf,
+    pub iked_boot_artifact: std::path::PathBuf,
     pub sysctl_boot_artifact: std::path::PathBuf,
     pub dhcpleased_artifact: std::path::PathBuf,
     pub resolv_artifact: std::path::PathBuf,

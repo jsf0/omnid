@@ -87,6 +87,7 @@ fn store_paths(store: &Store) -> adapters::StorePaths {
         dhcpd_boot_artifact: dhcpd_boot_artifact(store),
         unbound_boot_artifact: unbound_boot_artifact(store),
         bgpd_boot_artifact: store.artifacts.join(adapters::bgpd::ARTIFACT_NAME),
+        iked_boot_artifact: store.artifacts.join(adapters::iked::ARTIFACT_NAME),
         sysctl_boot_artifact: sysctl_boot_artifact(store),
         dhcpleased_artifact: dhcpleased_artifact(store),
         resolv_artifact: resolv_artifact(store),
@@ -614,6 +615,8 @@ pub fn status(store: &Store) -> Value {
                 arr_nonempty("sysctl"),
                 arr_nonempty("dhcpd"),
                 arr_nonempty("unbound"),
+                arr_nonempty("bgpd"),
+                arr_nonempty("iked"),
                 arr_nonempty("resolver"),
             )
         });
@@ -629,13 +632,15 @@ pub fn status(store: &Store) -> Value {
             _ => true,
         },
         "state_matches_live": matches,
-        "iface_drift": drift.as_ref().map(|(i, _, _, _, _, _, _)| *i).unwrap_or(false),
-        "wg_drift": drift.as_ref().map(|(_, w, _, _, _, _, _)| *w).unwrap_or(false),
-        "route_drift": drift.as_ref().map(|(_, _, r, _, _, _, _)| *r).unwrap_or(false),
-        "sysctl_drift": drift.as_ref().map(|(_, _, _, s, _, _, _)| *s).unwrap_or(false),
-        "dhcpd_drift": drift.as_ref().map(|(_, _, _, _, d, _, _)| *d).unwrap_or(false),
-        "unbound_drift": drift.as_ref().map(|(_, _, _, _, _, u, _)| *u).unwrap_or(false),
-        "resolver_drift": drift.as_ref().map(|(_, _, _, _, _, _, r)| *r).unwrap_or(false),
+        "iface_drift": drift.as_ref().map(|(i, _, _, _, _, _, _, _, _)| *i).unwrap_or(false),
+        "wg_drift": drift.as_ref().map(|(_, w, _, _, _, _, _, _, _)| *w).unwrap_or(false),
+        "route_drift": drift.as_ref().map(|(_, _, r, _, _, _, _, _, _)| *r).unwrap_or(false),
+        "sysctl_drift": drift.as_ref().map(|(_, _, _, s, _, _, _, _, _)| *s).unwrap_or(false),
+        "dhcpd_drift": drift.as_ref().map(|(_, _, _, _, d, _, _, _, _)| *d).unwrap_or(false),
+        "unbound_drift": drift.as_ref().map(|(_, _, _, _, _, u, _, _, _)| *u).unwrap_or(false),
+        "bgpd_drift": drift.as_ref().map(|(_, _, _, _, _, _, b, _, _)| *b).unwrap_or(false),
+        "iked_drift": drift.as_ref().map(|(_, _, _, _, _, _, _, k, _)| *k).unwrap_or(false),
+        "resolver_drift": drift.as_ref().map(|(_, _, _, _, _, _, _, _, r)| *r).unwrap_or(false),
         "pending": pending.map(|p| json!({
             "txn_id": p.txn_id,
             "deadline": p.deadline,
@@ -711,6 +716,7 @@ pub fn audit(store: &Store, fix: bool) -> Value {
         let dhcpd_drift = drift_flag("dhcpd");
         let unbound_drift = drift_flag("unbound");
         let bgpd_drift = drift_flag("bgpd");
+        let iked_drift = drift_flag("iked");
         let resolver_drift = drift_flag("resolver");
 
         let any_drift = file_drift
@@ -722,6 +728,7 @@ pub fn audit(store: &Store, fix: bool) -> Value {
             || dhcpd_drift
             || unbound_drift
             || bgpd_drift
+            || iked_drift
             || resolver_drift;
         if fix && any_drift {
             sys::syslog(5, "audit --fix: re-deploying committed config");
@@ -731,6 +738,8 @@ pub fn audit(store: &Store, fix: bool) -> Value {
                                 "route_drift": route_drift, "sysctl_drift": sysctl_drift,
                                 "dhcpd_drift": dhcpd_drift, "unbound_drift": unbound_drift,
                                 "bgpd_drift": bgpd_drift,
+               "iked_drift": iked_drift,
+                                "iked_drift": iked_drift,
                                 "resolver_drift": resolver_drift,
                                 "adapters": adapter_drift, "fixed": v}),
                 Err(e) => errv("repair", &e),
@@ -755,6 +764,11 @@ pub fn audit(store: &Store, fix: bool) -> Value {
 /// already correct; the pf reload preserves the recorded txn marker;
 /// dhcpd is only restarted if its artifact content changed or the
 /// service is in the wrong state.
+/// iked_show through the ops registry (txn keeps no direct ops import).
+fn ops_get_iked_show() -> Result<Option<String>, String> {
+    crate::ops::get().iked_show()
+}
+
 fn repair_locked(store: &Store) -> Result<Value, String> {
     let committed = store.read_committed()?;
     let cfg = parse_cfg(&committed)?;
@@ -844,7 +858,23 @@ pub fn repair_if_drift(store: &Store) -> Value {
                 adapters::unbound::generate(&cfg),
                 &unbound_boot_artifact(store),
             );
-            if dhcpd_ok == Ok(true) && unbound_ok == Ok(true) {
+            let bgpd_ok = artifacts_match(
+                cfg.bgpd.is_some(),
+                adapters::bgpd::generate(&cfg),
+                &store.artifacts.join(adapters::bgpd::ARTIFACT_NAME),
+            );
+            // iked artifact: root-owned (check_secrecy) — the child
+            // cannot read it; compare through the parent RPC instead.
+            let iked_ok = match (&cfg.iked, adapters::iked::generate(&cfg)) {
+                (None, _) => Ok(true),
+                (Some(_), Ok(want)) => match ops_get_iked_show() {
+                    Ok(Some(have)) => Ok(have == want),
+                    Ok(None) => Ok(false),
+                    Err(e) => Err(e),
+                },
+                (Some(_), Err(e)) => Err(e),
+            };
+            if dhcpd_ok == Ok(true) && unbound_ok == Ok(true) && bgpd_ok == Ok(true) && iked_ok == Ok(true) {
                 return json!({"ok": true, "action": "none"});
             }
             if let Err(e) = dhcpd_ok {
@@ -852,6 +882,12 @@ pub fn repair_if_drift(store: &Store) -> Value {
             }
             if let Err(e) = unbound_ok {
                 return errv("store", &format!("unbound regeneration failed: {}", e));
+            }
+            if let Err(e) = bgpd_ok {
+                return errv("store", &format!("bgpd regeneration failed: {}", e));
+            }
+            if let Err(e) = iked_ok {
+                return errv("store", &format!("iked regeneration failed: {}", e));
             }
         }
         sys::syslog(4, "watcher: a managed artifact drifted from committed config; auto-repairing");

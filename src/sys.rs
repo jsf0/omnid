@@ -367,6 +367,77 @@ pub fn resolv_write(_content: &str) -> Result<(), String> {
     Err("resolv requires OpenBSD".to_string())
 }
 
+/// iked artifact paths — PARENT-owned end to end (v0.12). iked's
+/// parser (parse.y check_secrecy) refuses config files not owned by
+/// root or the parsing user, and the parser runs as root at start AND
+/// on every ikectl reload, so the artifact must be root:wheel 0600
+/// forever — the _omnid child can neither write nor read it. The
+/// parent therefore owns the artifact (in-place write, the
+/// /etc/resolv.conf pattern — no tmp+rename, which would re-own the
+/// file to the writer) and the validate tmp file the same way.
+pub const IKED_ARTIFACT: &str = "/var/omnid/artifacts/iked.conf";
+pub const IKED_VALIDATE_TMP: &str = "/var/omnid/tmp/iked-validate.conf";
+
+/// Write the parent-owned iked validate file (0600 root) and return
+/// its path for `iked -n -f`.
+pub fn iked_validate_write(content: &str) -> Result<String, String> {
+    iked_root_write(IKED_VALIDATE_TMP, content)?;
+    Ok(IKED_VALIDATE_TMP.to_string())
+}
+
+/// Install the artifact content in place (root:wheel 0600 — the
+/// file already exists root-owned from install.sh; O_TRUNC + fsync).
+pub fn iked_artifact_write(content: &str) -> Result<(), String> {
+    iked_root_write(IKED_ARTIFACT, content)
+}
+
+/// Read the installed artifact back (for drift/verify in the child).
+pub fn iked_artifact_read() -> Result<String, String> {
+    std::fs::read_to_string(IKED_ARTIFACT).map_err(|e| format!("read {}: {}", IKED_ARTIFACT, e))
+}
+
+fn iked_root_write(path: &str, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let p = std::path::Path::new(path);
+    // check_secrecy contract: the file must stay owned by root. If a
+    // previous version of the file is owned by someone else (e.g. a
+    // _omnid-owned leftover from an older omnid), recreate it so the
+    // parent — its creator — owns it. Unlink is not veil-gated (the
+    // bgpd control socket is unlinked by exec'd bgpd with no
+    // /var/run unveil, harness-proven), and the recreate window is
+    // microseconds against operator-rare reloads.
+    let wrong_owner = std::fs::metadata(p).map(|m| m.uid() != 0).unwrap_or(false);
+    if wrong_owner {
+        let _ = std::fs::remove_file(p);
+    }
+    let mut f = if wrong_owner || !p.exists() {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o600);
+        match opts.open(p) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // raced; the owner is right by now — truncate in place
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(p)
+                    .map_err(|e| format!("open {}: {}", path, e))?
+            }
+            Err(e) => return Err(format!("open {}: {}", path, e)),
+        }
+    } else {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(p)
+            .map_err(|e| format!("open {}: {}", path, e))?
+    };
+    f.write_all(content.as_bytes())
+        .and_then(|_| f.sync_all())
+        .map_err(|e| format!("write {}: {}", path, e))
+}
+
 /// Privsep: hardening for the unprivileged CHILD process. It parses
 /// all untrusted input (TOML, client JSON, tool output) but can NEVER
 /// exec anything (no `exec` promise), cannot touch network config (no
@@ -459,6 +530,20 @@ pub fn harden_parent() -> Result<(), String> {
             // stale node from an unclean stop is unlinked then).
             ("/usr/sbin/bgpctl", "rx"),
             ("/var/run/bgpd.sock.0", "rw"),
+            // v0.12: iked (IKEv2) + ikectl (reload — SIGHUP is NOT
+            // usable here: only iked's privileged parent handles it,
+            // its children would die) + the control socket ikectl
+            // connects to (file-level, name-matched like resolv.conf).
+            ("/sbin/iked", "rx"),
+            ("/usr/sbin/ikectl", "rx"),
+            ("/var/run/iked.sock", "rw"),
+            // The parent-owned iked artifact + validate file
+            // (check_secrecy requires root ownership; the child can
+            // neither read nor write them — more-specific rwc
+            // unveils replace /var/omnid r for these two names,
+            // resolv.conf-style).
+            ("/var/omnid/artifacts/iked.conf", "rwc"),
+            ("/var/omnid/tmp/iked-validate.conf", "rwc"),
             ("/var/bgpd", "r"),
             ("/usr/bin/pgrep", "rx"),
             ("/usr/bin/pkill", "rx"),
@@ -511,8 +596,16 @@ pub fn harden_parent() -> Result<(), String> {
         }
         libc::unveil(std::ptr::null(), std::ptr::null());
         // "unix" is needed by the parent's own socketpair on respawn;
-        // the v0.4 additions are documented above.
-        let promises = CString::new("stdio rpath wpath cpath exec proc inet route unix ps sendfd id getpw dns").unwrap();
+        // the v0.4 additions are documented above. v0.12 adds "wroute":
+        // iked's privileged parent self-pledges "stdio rpath proc dns
+        // inet route wroute sendfd" (iked.c) — SADB/flow writes via
+        // PF_KEY are gated on wroute, and pledge can only tighten, so
+        // an exec'd iked would die at its own pledge call without it.
+        // Widening note: wroute lets a compromised parent write to
+        // the routing socket (addresses/SAs/flows) directly. Contained
+        // by the fact that the exec'd iked operates the same kernel
+        // surface anyway; every other helper only ever needed reads.
+        let promises = CString::new("stdio rpath wpath cpath exec proc inet route wroute unix ps sendfd id getpw dns").unwrap();
         if libc::pledge(promises.as_ptr(), std::ptr::null()) != 0 {
             return Err("pledge failed".into());
         }

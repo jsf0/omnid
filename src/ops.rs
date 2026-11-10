@@ -70,6 +70,22 @@ pub trait PrivOps: Send + Sync {
     fn unbound_running(&self) -> Result<bool, String>;
     fn unbound_stop(&self) -> Result<(i32, String, String), String>;
     fn unbound_start(&self) -> Result<(i32, String, String), String>;
+    // ---- v0.12: IKEv2 daemon ----
+    /// Configtest artifact CONTENT (the parent writes its own
+    /// root-owned validate file — check_secrecy rejects child-owned
+    /// configs — and runs `iked -n -f` on it).
+    fn iked_test(&self, content: &str) -> Result<(i32, String, String), String>;
+    /// Install artifact content via the parent (the artifact is
+    /// root-owned forever; the child can neither read nor write it).
+    fn iked_deploy(&self, content: &str) -> Result<(i32, String, String), String>;
+    /// Read the installed artifact back through the parent.
+    fn iked_show(&self) -> Result<Option<String>, String>;
+    /// Ok(true) = an iked process exists.
+    fn iked_running(&self) -> Result<bool, String>;
+    fn iked_stop(&self) -> Result<(i32, String, String), String>;
+    fn iked_start(&self) -> Result<(i32, String, String), String>;
+    /// `ikectl reload` — established SAs survive (re-auth at rekey).
+    fn iked_reload(&self) -> Result<(i32, String, String), String>;
     // ---- v0.10: BGP daemon ----
     fn bgpd_test(&self, path: &str) -> Result<(i32, String, String), String>;
     /// Ok(true) = a bgpd process exists.
@@ -249,6 +265,34 @@ impl PrivOps for DirectOps {
     }
     fn bgpd_neighbor_reset(&self, peer: &str) -> Result<(i32, String, String), String> {
         sys::run(crate::privsep::BGPCTL, &["neighbor", peer, "clear"])
+    }
+    fn iked_test(&self, content: &str) -> Result<(i32, String, String), String> {
+        // Direct fallback (unit tests): write a tmp file and run -n.
+        let p = std::env::temp_dir().join("omnid-iked-validate.conf");
+        crate::sys::atomic_write(&p, content, 0o600)?;
+        sys::run(crate::privsep::IKED, &["-n", "-f", &p.to_string_lossy()])
+    }
+    fn iked_deploy(&self, content: &str) -> Result<(i32, String, String), String> {
+        match sys::iked_artifact_write(content) {
+            Ok(()) => Ok((0, String::new(), String::new())),
+            Err(e) => Ok((1, String::new(), e)),
+        }
+    }
+    fn iked_show(&self) -> Result<Option<String>, String> {
+        sys::iked_artifact_read().map(Some).or_else(|_| Ok(None))
+    }
+    fn iked_running(&self) -> Result<bool, String> {
+        let (code, _out, _err) = sys::run(PGREP, &["-x", "iked"])?;
+        Ok(code == 0)
+    }
+    fn iked_stop(&self) -> Result<(i32, String, String), String> {
+        sys::run(PKILL, &["-x", "iked"])
+    }
+    fn iked_start(&self) -> Result<(i32, String, String), String> {
+        sys::run(crate::privsep::IKED, &[])
+    }
+    fn iked_reload(&self) -> Result<(i32, String, String), String> {
+        sys::run(crate::privsep::IKECTL, &["reload"])
     }
     fn sysctl_set(&self, name: &str, value: &str) -> Result<(i32, String, String), String> {
         match sys::sysctl_set(name, value) {
@@ -499,6 +543,29 @@ impl PrivOps for RpcOps {
     }
     fn bgpd_neighbor_reset(&self, peer: &str) -> Result<(i32, String, String), String> {
         self.exec_rsp(PrivReq::BgpdNeighborReset { peer: peer.to_string() })
+    }
+    fn iked_test(&self, content: &str) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::IkedTest { content: content.to_string() })
+    }
+    fn iked_deploy(&self, content: &str) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::IkedDeploy { content: content.to_string() })
+    }
+    fn iked_show(&self) -> Result<Option<String>, String> {
+        let (code, out, _err) = self.exec_rsp(PrivReq::IkedShow)?;
+        Ok(if code == 0 { Some(out) } else { None })
+    }
+    fn iked_running(&self) -> Result<bool, String> {
+        let (code, _out, _err) = self.exec_rsp(PrivReq::IkedRunning)?;
+        Ok(code == 0)
+    }
+    fn iked_stop(&self) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::IkedStop)
+    }
+    fn iked_start(&self) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::IkedStart)
+    }
+    fn iked_reload(&self) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::IkedReload)
     }
     fn sysctl_set(&self, name: &str, value: &str) -> Result<(i32, String, String), String> {
         self.exec_rsp(PrivReq::SysctlSet {

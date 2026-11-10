@@ -40,6 +40,11 @@ pub struct Config {
     /// RELOAD (sessions survive).
     #[serde(default)]
     pub bgpd: Option<BgpdCfg>,
+    /// The IKEv2 daemon (`iked(8)`, v0.12.0). Same managed-subset
+    /// semantics; config changes apply by `ikectl reload` (established
+    /// SAs survive).
+    #[serde(default)]
+    pub iked: Option<IkedCfg>,
     /// Kernel sysctls (v0.6), keyed by name ("net.inet.ip.forwarding").
     /// Values are numeric (decimal). Empty/absent = the section is
     /// unmanaged and the artifact (the installer-seeded
@@ -385,6 +390,80 @@ pub struct BgpdPolicy {
     pub rules: Vec<String>,
 }
 
+/// The IKEv2 daemon section (`[iked]`, v0.12.0). Site-to-site IPsec in
+/// the transactional control plane — the last daemon of the original
+/// adapter contract. Same managed-subset semantics as dhcpd/unbound/
+/// bgpd: absent = never touched; `enabled = false` = artifact managed,
+/// daemon kept stopped; section removed after being managed = stopped.
+///
+/// Config changes on a running daemon apply by `ikectl reload`
+/// (iked's parent handles the re-read; established SAs are not
+/// dropped — re-auth happens at rekey, unlike TCP-MD5 where every
+/// segment is signed, so no session reset is needed).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct IkedCfg {
+    /// Start (and keep running) iked when true; manage the config
+    /// artifact but keep the daemon stopped when false.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Raw top-level iked.conf lines (v0.12.0): listen/set/couple/
+    /// fragmentation/... — one per entry, `iked -n` gated. `user`
+    /// (EAP credentials — plaintext passwords), `psk` (use
+    /// policies[].psk_file + the secret store), `include` (single
+    /// source of truth) and `ikev2` (policies are typed) are banned
+    /// first-tokens at load time.
+    #[serde(default)]
+    pub globals: Vec<String>,
+    /// Automatic keying policies (traffic selectors + PSK auth).
+    #[serde(default)]
+    pub policies: Vec<IkedPolicy>,
+}
+
+/// One IKEv2 policy (`[[iked.policies]]`). Emitted as a single-line
+/// `ikev2 "<name>" [proto] from <src> to <dst> [local ..] [peer ..]
+/// [srcid ..] [dstid ..] [extras...] [psk 0x<hex>]` statement — the
+/// same contract as bgpd policy rules: `iked -n` is the semantic
+/// gate, intent is the operator's. One traffic selector per policy
+/// (from/to); selectors accept the iked.conf(5) forms — CIDR,
+/// hostnames, interface and group names, `any`, `dynamic`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct IkedPolicy {
+    /// Policy name; unique in the config (iked.conf(5): "The name
+    /// should only occur once").
+    pub name: String,
+    /// `esp` (the default) or `ah`.
+    #[serde(default)]
+    pub proto: Option<String>,
+    /// Traffic selector source (`from`).
+    pub from: String,
+    /// Traffic selector destination (`to`).
+    pub to: String,
+    /// Local endpoint address or FQDN (`local`).
+    #[serde(default)]
+    pub local: Option<String>,
+    /// Remote endpoint address or FQDN (`peer`).
+    #[serde(default)]
+    pub peer: Option<String>,
+    /// Local identity (`srcid`).
+    #[serde(default)]
+    pub srcid: Option<String>,
+    /// Peer identity (`dstid`).
+    #[serde(default)]
+    pub dstid: Option<String>,
+    /// PSK secret from the store (v0.12.0): the file must contain an
+    /// even-length HEX string (iked.conf(5) keyspec: hex PSKs take the
+    /// 0x prefix). The literal goes ONLY into the 0600 artifact — the
+    /// bgpd md5 pattern; the config blob and history carry the path.
+    #[serde(default)]
+    pub psk_file: Option<String>,
+    /// Raw policy clauses (ikesa/childsa proposal blocks, tag, tap,
+    /// ikecfg, ...): one clause per entry, single line (continuations
+    /// are not needed — the generator emits one-line policies),
+    /// `iked -n` gated.
+    #[serde(default)]
+    pub extra: Vec<String>,
+}
+
 /// The BGP daemon section (`[bgpd]`, v0.10.0). Config generation +
 /// service lifecycle like dhcpd/unbound, with one crucial
 /// difference: a config change is applied by SIGHUP RELOAD, not a
@@ -574,29 +653,31 @@ pub fn valid_hostname(s: &str) -> bool {
     true
 }
 
-/// Shared lexeme discipline for every raw bgpd surface (policy
-/// defines/rules and neighbor extras): single line, printable ASCII,
-/// 1..=512 bytes, no comments, and NO md5sig — TCP-MD5 secrets can
-/// appear in neighbor AND rtr blocks in bgpd.conf, so the secret
-/// store (md5_key_file / md5_password_file) is the only path.
-fn bgpd_raw_line_lexeme(line: &str) -> Result<(), String> {
+/// Shared lexeme discipline for every raw per-daemon surface (bgpd
+/// policy defines/rules, bgpd neighbor extras, iked globals/policy
+/// extras): single line, printable ASCII, 1..=512 bytes, no
+/// comments. `secret_word` additionally bans a secret-bearing keyword
+/// anywhere in the line (None = no per-line secret ban here).
+pub(crate) fn raw_line_lexeme(line: &str, what: &str, secret_word: Option<&str>) -> Result<(), String> {
     if line.is_empty() || line.len() > 512 {
-        return Err(format!("bgpd raw line: must be 1..=512 bytes (got {})", line.len()));
+        return Err(format!("{}: must be 1..=512 bytes (got {})", what, line.len()));
     }
     if line.contains('\n') || line.contains('\r') {
-        return Err("bgpd raw line: one statement per entry (no embedded newlines)".to_string());
+        return Err(format!("{}: one statement per entry (no embedded newlines)", what));
     }
     if !line.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
-        return Err("bgpd raw line: printable ASCII only".to_string());
+        return Err(format!("{}: printable ASCII only", what));
     }
     if line.starts_with('#') || line.starts_with('-') {
-        return Err("bgpd raw line: no comment or dash-leading lines".to_string());
+        return Err(format!("{}: no comment or dash-leading lines", what));
     }
-    if line.contains("md5sig") {
-        return Err(
-            "bgpd raw line: tcp md5sig secrets must use neighbors[].md5_key_file / md5_password_file (secret store), never raw lines"
-                .to_string(),
-        );
+    if let Some(w) = secret_word {
+        if line.contains(w) {
+            return Err(format!(
+                "{}: the {:?} keyword is banned in raw lines — secrets travel via the secret store only",
+                what, w
+            ));
+        }
     }
     Ok(())
 }
@@ -609,7 +690,9 @@ fn bgpd_raw_line_lexeme(line: &str) -> Result<(), String> {
 /// - `neighbor` / `AS` / `router-id` / `network` / `fib-update`
 ///   first-tokens are owned by the typed sections (defines only).
 pub fn bgpd_raw_line_check(line: &str, is_rule: bool) -> Result<(), String> {
-    bgpd_raw_line_lexeme(line)?;
+    // TCP-MD5 secrets can appear in neighbor AND rtr blocks in
+    // bgpd.conf; the secret store is the only path.
+    raw_line_lexeme(line, "bgpd raw line", Some("md5sig"))?;
     let first = line.split_whitespace().next().unwrap_or("");
     if is_rule {
         // bgpd.conf(5) FILTER: the actions are allow, deny and match.
@@ -628,6 +711,57 @@ pub fn bgpd_raw_line_check(line: &str, is_rule: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate one raw iked global line ([iked].globals): lexeme
+/// discipline; `user` (EAP plaintext credentials), `psk` (secret
+/// store only), `include` (single source of truth) and `ikev2`
+/// (policies are typed) are banned first-tokens.
+pub fn iked_global_check(line: &str) -> Result<(), String> {
+    raw_line_lexeme(line, "iked globals", None)?;
+    let first = line.split_whitespace().next().unwrap_or("");
+    if matches!(first, "user" | "psk" | "include" | "ikev2") {
+        return Err(format!(
+            "iked.globals: {:?} is not allowed as a raw global (user/psk are secrets — use the secret store; policies are typed)",
+            first
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one raw iked policy clause (policies[].extra): lexeme
+/// discipline plus the `psk` secret ban (the secret store is the only
+/// PSK path), and a POSITIVE first-token list — iked.conf(5) is
+/// strictly positional (parse.y ikev2rule), so only clauses with a
+/// known grammar position are accepted; the adapter buckets and
+/// orders them. Typed clauses (ikev2/from/to/local/peer/srcid/dstid/
+/// proto) are excluded by the same list.
+pub fn iked_extra_check(line: &str) -> Result<(), String> {
+    raw_line_lexeme(line, "iked policy clause", Some("psk"))?;
+    let first = line.split_whitespace().next().unwrap_or("");
+    if !matches!(first, "ikesa" | "childsa" | "lifetime" | "config" | "iface" | "tag" | "tap") {
+        return Err(format!(
+            "iked.policies extra: {:?} is not a known iked policy clause position (want ikesa|childsa|lifetime|config|iface|tag|tap)",
+            first
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve an iked PSK from the secret store: the file must contain
+/// an even-length HEX string (iked.conf(5) keyspec — hex PSKs take the
+/// `0x` prefix in the artifact; the store holds the bare hex). The
+/// decoded key is bounded by iked's IKED_PSK_SIZE (1024 bytes), so the
+/// hex form is 2..=2048 chars. Fail-closed at generate time.
+pub fn resolve_iked_psk(f: &str) -> Result<String, String> {
+    let v = read_secret_file(f)?;
+    if v.len() % 2 != 0 || v.len() > 2048 {
+        return Err(format!("{}: psk must be an even-length hex string of up to 2048 chars ({} got)", f, v.len()));
+    }
+    if !v.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("{}: psk must contain only hex digits (bare hex; the 0x prefix is added by omnid)", f));
+    }
+    Ok(v)
+}
+
 /// Validate one raw neighbor-block clause (v0.11.1,
 /// `neighbors[].extra`): same lexeme discipline; clauses owned by the
 /// typed neighbor fields are rejected so single ownership (and with
@@ -636,7 +770,7 @@ pub fn bgpd_raw_line_check(line: &str, is_rule: bool) -> Result<(), String> {
 /// allow/deny/match filter rules, ... — is passed through verbatim
 /// and gated by `bgpd -n`.
 pub fn bgpd_neighbor_extra_check(line: &str) -> Result<(), String> {
-    bgpd_raw_line_lexeme(line)?;
+    raw_line_lexeme(line, "bgpd raw line", Some("md5sig"))?;
     let first = line.split_whitespace().next().unwrap_or("");
     if matches!(first, "remote-as" | "descr" | "local-address" | "multihop" | "route-reflector") {
         return Err(format!(
@@ -1158,6 +1292,69 @@ impl Config {
                 bgpd_raw_line_check(r, true).map_err(|e| format!("bgpd.policy.rules[{}]: {}", i, e))?;
             }
         }
+        // iked (v0.12.0): path/charset validation only — PSK CONTENT
+        // (even-length hex) is enforced at generate/apply time via
+        // resolve_psk + `iked -n` (fail-closed), keeping check()
+        // I/O-free.
+        if let Some(i) = &self.iked {
+            for (j, g) in i.globals.iter().enumerate() {
+                iked_global_check(g).map_err(|e| format!("iked.globals[{}]: {}", j, e))?;
+            }
+            let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            // iked.conf(5) selector forms: CIDR, hostnames, interface
+            // and group names, any, dynamic — bounded charset, `iked -n`
+            // is the semantic gate.
+            let selector_ok = |s: &str| -> Result<(), String> {
+                if s.is_empty() || s.len() > 64 || s.starts_with('-') {
+                    return Err(format!("bad selector {:?}", s));
+                }
+                if !s
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '/' | '-' | '_'))
+                {
+                    return Err(format!("bad selector {:?}", s));
+                }
+                Ok(())
+            };
+            for (k, pol) in i.policies.iter().enumerate() {
+                if pol.name.is_empty()
+                    || pol.name.len() > 64
+                    || !pol.name.chars().all(|c| c.is_ascii_graphic() && c != '"')
+                {
+                    return Err(format!("iked.policies[{}]: bad name {:?}", k, pol.name));
+                }
+                if !names.insert(pol.name.clone()) {
+                    return Err(format!("iked.policies[{}]: duplicate policy name {:?}", k, pol.name));
+                }
+                match &pol.proto {
+                    Some(p) if p != "esp" && p != "ah" => {
+                        return Err(format!("iked.policies[{}]: proto must be \"esp\" or \"ah\"", k));
+                    }
+                    _ => {}
+                }
+                selector_ok(&pol.from).map_err(|e| format!("iked.policies[{}]: from: {}", k, e))?;
+                selector_ok(&pol.to).map_err(|e| format!("iked.policies[{}]: to: {}", k, e))?;
+                for field in ["local", "peer", "srcid", "dstid"] {
+                    let v = match field {
+                        "local" => &pol.local,
+                        "peer" => &pol.peer,
+                        "srcid" => &pol.srcid,
+                        _ => &pol.dstid,
+                    };
+                    if let Some(v) = v {
+                        selector_ok(v).map_err(|e| format!("iked.policies[{}]: {}: {}", k, field, e))?;
+                    }
+                }
+                if let Some(f) = &pol.psk_file {
+                    if let Err(e) = valid_secret_path(f) {
+                        return Err(format!("iked.policies[{}]: {}", k, e));
+                    }
+                }
+                for (j, e) in pol.extra.iter().enumerate() {
+                    iked_extra_check(e).map_err(|err| format!("iked.policies[{}].extra[{}]: {}", k, j, err))?;
+                }
+            }
+        }
         if let Some(d) = &self.dhcpd {
             if d.enabled {
                 if d.listen.is_empty() {
@@ -1376,6 +1573,7 @@ impl Config {
             dhcpd: None,
             unbound: None,
             bgpd: None,
+            iked: None,
             sysctl: BTreeMap::new(),
         }
     }

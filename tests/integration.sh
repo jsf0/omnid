@@ -1046,6 +1046,14 @@ fi
 AUD=$($OMNID audit)
 echo "$AUD" | grep -q "dhcpd drift  : false" && echo "$AUD" | grep -q "unbound drift: false" \
     && ok "audit clean for shared-network + DoT" || bad "drift dirty ($AUD)"
+# v0.10.1: RFC5011 requires the anchor + its dir owned by _unbound
+# (unbound.conf(5)); install.sh arranges it
+[ "$(stat -f '%Su:%Sg' /var/unbound/db/root.key)" = "_unbound:_unbound" ] \
+    && ok "DNSSEC anchor is _unbound-owned (RFC5011 updates can write)" \
+    || bad "anchor owner: $(stat -f '%Su:%Sg' /var/unbound/db/root.key)"
+[ "$(stat -f '%Su' /var/unbound/db)" = "_unbound" ] \
+    && ok "anchor directory is _unbound-owned (temp file creation)" \
+    || bad "anchor dir owner: $(stat -f '%Su' /var/unbound/db)"
 # teardown: back to the plain baseline (services unmanage/stop)
 cat > $TDIR/csn2.toml <<'EOF'
 [firewall]
@@ -1254,6 +1262,13 @@ pgrep -x bgpd >/dev/null && ok "bgpd started (4-process privsep tree)" || bad "b
 grep -q "^AS 65000$" /var/omnid/artifacts/bgpd.conf \
     && grep -q "neighbor 127.0.0.2 {" /var/omnid/artifacts/bgpd.conf \
     && ok "artifact has AS/router-id/neighbor" || bad "artifact content wrong"
+# v0.10.1: generated filter rules — without them bgpd's default-deny
+# would announce nothing and accept nothing (bgpd.conf(5) FILTER)
+grep -q "^allow to any prefix 203.0.113.0/24$" /var/omnid/artifacts/bgpd.conf \
+    && grep -q "^allow from 127.0.0.2$" /var/omnid/artifacts/bgpd.conf \
+    && ok "generated export/import allow rules present" || bad "filter rules missing"
+bgpctl show rib 2>/dev/null | grep -q "203.0.113.0/24" \
+    && ok "originated prefix is in the RIB" || bad "network prefix not in RIB"
 ls -la /etc/bgpd.conf | grep -q "/var/omnid/artifacts/bgpd.conf" \
     && ok "/etc/bgpd.conf symlinks to the managed artifact" || bad "bgpd.conf symlink wrong"
 bgpctl show summary 2>/dev/null | grep -q "suite peer" \

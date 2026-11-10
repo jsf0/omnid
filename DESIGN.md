@@ -315,16 +315,27 @@ routes -> pf -> dhcpd** (v0.4).
   `local-zone ... static` + `local-data` A records with the zone
   derived from each record's last two labels. DNSSEC (v0.8.0):
   `dnssec = true` emits `auto-trust-anchor-file` pointing at
-  /var/unbound/db/root.key — seeded by install.sh via
-  unbound-anchor(8) (a missing anchor fails unbound-checkconf, so
-  the commit fails cleanly; root KSK rollovers are rare — re-run
-  install.sh to refresh). DoT (v0.8.0): `tls_upstream = true`
-  switches the forward-zone to `forward-tls-upstream: yes` with
+  /var/unbound/db/root.key. v0.10.1, per unbound.conf(5): the RFC5011
+  anchor is WRITTEN by the daemon on every probe — "the Unbound user
+  must have write permission. Write permission to the file, but also
+  to the directory it is in (to create a temporary file)" — so
+  install.sh owns db/ and root.key as _unbound (a plain
+  unbound-anchor run, including the one /etc/rc.d/unbound performs,
+  leaves root:wheel and silently breaks RFC5011 updates on a stock
+  box too), and the parent unveils /var/unbound/db "rwc" (a
+  more-specific nested unveil replaces the parent "r" for that
+  subtree — unveil(2) "if and only if no more specific matching
+  unveil exists at a lower level", harness-verified). A missing
+  anchor fails unbound-checkconf, so the commit fails cleanly. DoT
+  (v0.8.0): `tls_upstream = true` switches the forward-zone to
+  `forward-tls-upstream: yes` with
   `tls-cert-bundle: /etc/ssl/cert.pem` and per-forwarder
-  `"ip#tls-name"` entries emitted as `forward-addr: ip@853#tls-name`;
+  `"ip#tls-name"` entries emitted as `forward-addr: ip@853#tls-name`
+  (unbound.conf(5) forward-addr: "@" port first, then "#" name);
   the model check REQUIRES a tls-name on every forwarder when
-  tls_upstream is set (without a name unbound does not validate the
-  server certificate — a silent MITM downgrade). Same absent/false/
+  tls_upstream is set (the man page allows omitting the name — "any
+  name is accepted" — which means NO certificate validation; omnid
+  is deliberately stricter). Same absent/false/
   removed semantics as dhcpd.
 - **BGP daemon** (`[bgpd]`, v0.10.0): the pf/dhcpd/unbound artifact
   pattern with one crucial difference — a config change on a RUNNING
@@ -350,7 +361,15 @@ routes -> pf -> dhcpd** (v0.4).
   picked up: the regeneration re-reads the secret, drift triggers,
   `audit --fix` reloads) and the process state — NOT neighbor session
   state, which depends on the peer being up (normal operation, not
-  drift). CAVEAT from bgpd.conf(5): "After changing keys, a session
+  drift). v0.10.1, per bgpd.conf(5) FILTER ("filters all BGP
+  messages, including its own announcements, and blocks them by
+  default"): the generator emits the minimal default policy —
+  `allow to any prefix <p>` for every originated network and
+  `allow from <neighbor>` for every configured neighbor — without
+  which the network statements would originate NOTHING and no
+  neighbor route would ever be accepted; bgpd's default-deny still
+  covers everything else (no accidental transit by omission).
+  CAVEAT from bgpd.conf(5): "After changing keys, a session
   needs to be reset to use the new keys" — a reload reconfigures
   bgpd, but an ESTABLISHED session keeps running on the old key until
   it is reset. A deliberate md5 rotation should therefore be

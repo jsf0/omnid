@@ -19,11 +19,15 @@ if ! [ -x /usr/local/bin/wg ]; then
 fi
 
 # v0.8.0: DNSSEC root KSK trust anchor for [unbound] dnssec = true.
-# unbound-anchor(8) fetches the current root anchor; if it is absent,
-# unbound-checkconf fails the commit cleanly. Root KSK rollovers are
-# rare — re-run this installer to refresh the anchor.
+# unbound.conf(5): the RFC5011 anchor file is WRITTEN by the daemon on
+# every probe — "the Unbound user must have write permission. Write
+# permission to the file, but also to the directory it is in (to
+# create a temporary file...)". So db/ and root.key are owned by
+# _unbound, not left root-owned as a plain unbound-anchor run does
+# (including the one /etc/rc.d/unbound performs — same root-owned
+# result, which silently breaks RFC5011 updates on a stock box too).
 if [ ! -f /var/unbound/db/root.key ]; then
-    mkdir -p /var/unbound/db
+    install -d -o _unbound -g _unbound -m 0755 /var/unbound/db
     if unbound-anchor -a /var/unbound/db/root.key; then
         echo "seeded DNSSEC root anchor (/var/unbound/db/root.key)"
     else
@@ -31,6 +35,9 @@ if [ ! -f /var/unbound/db/root.key ]; then
         echo "commits will fail until this installer is re-run with network."
     fi
 fi
+# upgrade path: fix ownership of an existing anchor + directory
+install -d -o _unbound -g _unbound -m 0755 /var/unbound/db 2>/dev/null
+[ -f /var/unbound/db/root.key ] && chown _unbound:_unbound /var/unbound/db/root.key
 
 cargo build --release
 install -m 0755 target/release/omnidd /usr/local/sbin/omnidd

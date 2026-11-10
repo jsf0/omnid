@@ -439,6 +439,17 @@ pub fn harden_parent() -> Result<(), String> {
             ("/var/db", "rwc"),  // dhcpd lease database
             ("/var/empty", "r"), // dhcpd chroot target
             ("/var/unbound", "r"), // unbound chroot target + config symlink dir
+            // v0.10.1: unbound.conf(5) requires the RFC5011 anchor
+            // file AND ITS DIRECTORY to be writable by the unbound
+            // user (it creates a temp file and replaces the anchor on
+            // every probe). A more-specific lower-level unveil fully
+            // replaces the parent's permissions for this subtree
+            // (unveil(2): "if and only if no more specific matching
+            // unveil exists at a lower level") — harness-verified
+            // live: create+write under /var/unbound/db works with
+            // exactly this nesting. install.sh chowns db/ and
+            // root.key to _unbound for the DAC side.
+            ("/var/unbound/db", "rwc"),
             // resolv.conf: file-level unveil. kern_unveil.c matches the
             // terminal component BY NAME within the parent directory
             // (unveil_namelookup), so this keeps working even after

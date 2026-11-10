@@ -97,6 +97,24 @@ pub fn generate(cfg: &Config) -> Result<String, String> {
     for p in &b.networks {
         s.push_str(&format!("\nnetwork {}\n", p));
     }
+    // bgpd.conf(5), FILTER: "filters all BGP messages, including its
+    // own announcements, and blocks them by default." Without these
+    // allow rules the network statements originate NOTHING and no
+    // neighbor route is ever accepted. The rules below are the
+    // minimal correct policy for the modeled subset — announce our
+    // own prefixes to everyone, accept everything our configured
+    // neighbors send — while bgpd's default-deny covers everything
+    // else (no accidental transit or route leak by omission).
+    if !b.networks.is_empty() || !b.neighbors.is_empty() {
+        s.push_str("\n# -- filter (generated): announce our networks and accept our\n");
+        s.push_str("# neighbors; bgpd's default-deny covers all else --\n");
+        for p in &b.networks {
+            s.push_str(&format!("allow to any prefix {}\n", p));
+        }
+        for n in &b.neighbors {
+            s.push_str(&format!("allow from {}\n", n.remote));
+        }
+    }
     Ok(s)
 }
 
@@ -285,6 +303,11 @@ mod tests {
         // no md5 without the key reference
         assert!(!text.contains("md5sig"));
         assert!(text.contains("\nnetwork 203.0.113.0/24\n"));
+        // v0.10.1: generated filter rules — bgpd's default-deny would
+        // otherwise originate nothing and accept nothing
+        assert!(text.contains("allow to any prefix 203.0.113.0/24\n"));
+        assert!(text.contains("allow from 203.0.113.10\n"));
+        assert!(text.contains("allow from 198.51.100.7\n"));
         // deterministic
         let again = generate(&Config::parse(t).unwrap()).unwrap();
         assert_eq!(text, again);

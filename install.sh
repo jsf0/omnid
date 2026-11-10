@@ -178,10 +178,15 @@ if [ ! -f /var/omnid/artifacts/resolv.conf.seed ]; then
     else
         printf 'lookup file bind\n' > /var/omnid/artifacts/resolv.conf.seed
     fi
-    chmod 0600 /var/omnid/artifacts/resolv.conf.seed
 fi
+# v0.13.2 (self-audit): idempotent mode normalization. A seed created
+# by an older installer was observed 0644; /var/omnid is 0750 so world
+# cannot reach it, but 0600 like every sibling is the contract — and
+# the first-run guard above must not shield a stale mode.
+chmod 0600 /var/omnid/artifacts/resolv.conf.seed /var/omnid/artifacts/resolv.conf 2>/dev/null || true
 if [ ! -f /var/omnid/artifacts/resolv.conf ]; then
     cp /var/omnid/artifacts/resolv.conf.seed /var/omnid/artifacts/resolv.conf
+    chmod 0600 /var/omnid/artifacts/resolv.conf
 fi
 
 # v0.7.2: wireless interfaces. /etc/hostname.<if> for every

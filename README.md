@@ -255,7 +255,7 @@ continuously: artifact contents every 3s, full live state every 30s.
 - `cargo test` — unit tests (crypto RFC 7748 vectors, model, store,
   adapters, privsep validators)
 - `tests/integration.sh` — root integration suite on a live pf system
-  (337 assertions); independently verifies via `pfctl`, `ifconfig`,
+  (356 assertions); independently verifies via `pfctl`, `ifconfig`,
   `route`, `sysctl` and `pgrep` that every claim holds — including
   end-to-end WireGuard key agreement against the wg(4) driver,
   interface-route renumber convergence, dhcpd works-or-reverts, unbound

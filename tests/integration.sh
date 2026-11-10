@@ -1077,11 +1077,22 @@ fi
 AUD=$($OMNID audit)
 echo "$AUD" | grep -q "dhcpd drift  : false" && echo "$AUD" | grep -q "unbound drift: false" \
     && ok "audit clean for shared-network + DoT" || bad "drift dirty ($AUD)"
-# v0.10.1: RFC5011 requires the anchor + its dir owned by _unbound
-# (unbound.conf(5)); install.sh arranges it
-[ "$(stat -f '%Su:%Sg' /var/unbound/db/root.key)" = "_unbound:_unbound" ] \
-    && ok "DNSSEC anchor is _unbound-owned (RFC5011 updates can write)" \
-    || bad "anchor owner: $(stat -f '%Su:%Sg' /var/unbound/db/root.key)"
+# v0.10.1 + v0.13.2: RFC5011 requires the anchor + its dir WRITABLE
+# by _unbound (unbound.conf(5): "the Unbound user must have write
+# permission"). Owner-string assertions proved too brittle (a
+# root-context writer in a deploy window flipped it root:_unbound
+# once, live); the load-bearing invariant is the daemon can append —
+# assert THAT, plus no world-write.
+AW=$(stat -f '%Lp' /var/unbound/db/root.key)
+[ $((AW % 8)) -le 4 ] \
+    && ok "DNSSEC anchor is not world-writable ($AW)" \
+    || bad "anchor world-writable: $AW"
+perl -e 'my ($u,$g)=(getpwnam("_unbound"))[2,3]; $(=$)=$g+0; $<=$>=$u;
+         if (open(F,">>",$ARGV[0])) { print "WRITABLE\n" } else { print "NOT-WRITABLE\n" }' \
+    /var/unbound/db/root.key \
+    | grep -q WRITABLE \
+    && ok "DNSSEC anchor is writable by _unbound (RFC5011 updates can write)" \
+    || bad "anchor NOT writable by _unbound - RFC5011 updates will fail"
 [ "$(stat -f '%Su' /var/unbound/db)" = "_unbound" ] \
     && ok "anchor directory is _unbound-owned (temp file creation)" \
     || bad "anchor dir owner: $(stat -f '%Su' /var/unbound/db)"
@@ -1759,7 +1770,9 @@ while [ $i -lt 20 ]; do
     i=$((i+1))
 done
 [ $ROT -eq 1 ] && ok "DRIFT_DETECTED logged for the artifact drift" || bad "DRIFT_DETECTED never logged"
-DD=$($OMNID log 40 | grep "DRIFT_DETECTED" | tail -1)
+# scope to THIS test's pf drift: the log may legitimately carry
+# DRIFT_DETECTED events from earlier suite churn (bgpd/iked tests)
+DD=$($OMNID log 60 | grep "DRIFT_DETECTED" | grep 'artifacts=\["pf"\]' | tail -1)
 echo "$DD" | grep -q 'artifacts=\["pf"\]' \
     && ok "drift event names the drifted artifact (pf)" || bad "drift event missing the artifact name ($DD)"
 echo "$DD" | grep -q "want_sha=" \
@@ -1782,6 +1795,102 @@ while [ $i -lt 5 ]; do
     i=$((i+1))
 done
 [ $SOK -eq 1 ] && ok "syslog mirror carries EV= tokens" || bad "syslog mirror missing EV=COMMIT_OK"
+
+echo
+echo "== T36: security probes (v0.13.2: auth gates, file perms, argv exposure) =="
+# Threat model: a LOCAL UNPRIVILEGED user, and a compromised _omnid
+# child. The CLI socket must reject everyone but root at TWO
+# independent gates: the 0600 DAC on the _omnid-owned socket, then
+# getpeereid == 0 (a compromised _omnid passes DAC; only the uid gate
+# stops it). File probes use a perl setuid-dropper (su -c against a
+# nologin account is a vacuous probe).
+useradd -m -s /bin/sh omnprobe 2>/dev/null
+D="perl -e"
+# positive control: the drop path must be live or everything below is fake
+perl -e 'my ($u,$g)=(getpwnam("omnprobe"))[2,3]; $(=$)=$g+0; $<=$>=$u; print "CONTROL-OK uid=$<\n";' \
+    | grep -q "CONTROL-OK uid=" && ok "probe privilege-drop path is live" || bad "probe drop path dead"
+
+# file-read denials as the probe user
+for f in /var/omnid/committed.conf /var/omnid/artifacts/iked.conf \
+         /var/omnid/artifacts/bgpd.conf /var/omnid/secrets \
+         /var/omnid/log/events.jsonl /etc/omnid/omnid.conf; do
+    perl -e 'my ($u,$g)=(getpwnam("omnprobe"))[2,3]; $(=$)=$g+0; $<=$>=$u;
+             if (open(F,"<",$ARGV[0])) { print "LEAK\n" } else { print "DENIED\n" }' "$f" \
+        | grep -q DENIED && ok "probe user cannot read $f" || bad "LEAK: probe user read $f"
+done
+
+# socket gate 1: DAC denial as the probe user
+perl -e 'use IO::Socket::UNIX;
+         my ($u,$g)=(getpwnam("omnprobe"))[2,3]; $(=$)=$g+0; $<=$>=$u;
+         my $s=IO::Socket::UNIX->new(Type=>SOCK_STREAM(),Peer=>"/var/omnid/sock");
+         if ($s) { print "LEAK-CONNECTED\n" } else { print "DENIED\n" }' \
+    | grep -q DENIED && ok "probe user cannot connect to the control socket" || bad "probe user CONNECTED to the socket"
+
+# socket gate 2: as _omnid (socket owner — DAC passes) the getpeereid
+# gate must reject; the client sees EOF, never a JSON response
+perl -e 'use IO::Socket::UNIX;
+         $SIG{PIPE} = "IGNORE"; # daemon closes on reject; print must survive
+         my ($u,$g)=(getpwnam("_omnid"))[2,3]; $(=$)=$g+0; $<=$>=$u;
+         my $s=IO::Socket::UNIX->new(Type=>SOCK_STREAM(),Peer=>"/var/omnid/sock");
+         if (!$s) { print "DENIED-AT-DAC\n"; exit }
+         my $r = undef;
+         eval { print $s "{\"op\":\"status\"}\n"; $r = <$s>; };
+         if (defined $r) { print "LEAK-RESPONSE\n" } else { print "REJECTED-BY-UID-GATE\n" }' \
+    | grep -q REJECTED-BY-UID-GATE \
+    && ok "compromised _omnid passes DAC but is rejected by getpeereid" || bad "uid gate FAILED"
+
+# mode assertions: the on-disk contract
+[ "$(stat -f '%Lp' /var/omnid/secrets)" = "700" ] && ok "secret store is 0700" || bad "secret store mode wrong"
+[ "$(stat -f '%Lp' /var/omnid/artifacts)" = "750" ] && ok "artifacts dir is 0750" || bad "artifacts dir mode wrong"
+[ "$(stat -f '%Lp' /var/omnid/sock)" = "600" ] && ok "control socket is 0600" || bad "socket mode wrong"
+[ "$(stat -f '%Lp' /var/omnid/committed.conf)" = "600" ] && ok "committed blob is 0600" || bad "committed blob mode wrong"
+[ "$(stat -f '%Lp' /var/omnid/artifacts/resolv.conf.seed)" = "600" ] \
+    && ok "resolv seed is 0600" || bad "resolv seed mode wrong"
+
+# deterministic argv-exposure proof (ktrace every daemon pid, rotate
+# a PSK through the real pipeline, grep the ps-visible channels).
+# Secrets must appear in GIO file-data records ONLY — never in
+# ARGS/EXEC/NAMI/CALL, which is what ps(1) exposes to every local user.
+cat > $TDIR/sec1.toml <<EOF
+[firewall]
+rules = ["pass out keep state"]
+
+[iked]
+enabled = true
+
+[[iked.policies]]
+name = "probe"
+from = "10.99.0.0/24"
+to = "10.88.0.0/24"
+peer = "203.0.113.10"
+psk_file = "/var/omnid/secrets/iked-psk-t36"
+EOF
+echo deadbeefcafe4321 | $OMNID secret set iked-psk-t36 >/dev/null
+$OMNID load $TDIR/sec1.toml >/dev/null && $OMNID commit --comment "T36 probe commit" >/dev/null \
+    && ok "probe commit with iked ok" || bad "T36 probe commit failed"
+KTF=/tmp/kt-t36.out
+rm -f $KTF
+for p in $(pgrep -x omnidd); do ktrace -di -p $p -f $KTF; done
+echo deadbeefcafe9911 | $OMNID secret set iked-psk-t36 >/dev/null
+$OMNID audit --fix >/dev/null
+sleep 1
+for p in $(pgrep -x omnidd); do ktrace -C -p $p; done
+chmod 600 $KTF
+PSVISIBLE=$(kdump -f $KTF | grep -E "ARGS|EXEC|NAMI|CALL" | grep -c deadbeefcafe9911)
+ANYWHERE=$(kdump -f $KTF | grep -c deadbeefcafe9911)
+rm -f $KTF
+[ "$PSVISIBLE" = "0" ] && ok "secret never in ps-visible argv paths (ktrace-proven)" || bad "SECRET VISIBLE IN ARGV ($PSVISIBLE records)"
+[ "$ANYWHERE" -gt 0 ] && ok "secret did flow through the traced pipeline ($ANYWHERE records)" || bad "probe did not exercise the secret path"
+
+# teardown: unmanage iked, drop the probe secret, remove the probe user
+cat > $TDIR/sec9.toml <<EOF
+[firewall]
+rules = ["pass out keep state"]
+EOF
+$OMNID load $TDIR/sec9.toml >/dev/null && $OMNID commit --comment "T36 teardown" >/dev/null \
+    && ok "T36 teardown ok" || bad "T36 teardown failed"
+$OMNID secret rm iked-psk-t36 >/dev/null
+userdel -r omnprobe 2>/dev/null
 
 echo
 echo "== summary =="

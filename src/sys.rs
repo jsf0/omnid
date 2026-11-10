@@ -102,9 +102,39 @@ pub fn peer_is_root(stream: &std::os::unix::net::UnixStream) -> bool {
     unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) == 0 && uid == 0 }
 }
 
+/// v0.13.2 (self-audit): the non-OpenBSD fallback used to return
+/// true unconditionally — a silent no-op auth gate on any port. Every
+/// Unix we build for has a peer-credential lookup; use it instead of
+/// weakening the gate to "trusted" outside OpenBSD.
 #[cfg(not(target_os = "openbsd"))]
-pub fn peer_is_root(_stream: &std::os::unix::net::UnixStream) -> bool {
-    true
+pub fn peer_is_root(stream: &std::os::unix::net::UnixStream) -> bool {
+    use std::os::unix::io::AsRawFd;
+    // Linux ucred (SO_PEERCRED); other Unices at least fail closed.
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct Ucred {
+            pid: i32,
+            uid: libc::uid_t,
+            gid: libc::gid_t,
+        }
+        let mut cred = Ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<Ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                &mut cred as *mut Ucred as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        rc == 0 && cred.uid == 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false // unknown platform: fail closed
+    }
 }
 
 /// Atomic durable write: temp file in the same directory, fsync, chmod,

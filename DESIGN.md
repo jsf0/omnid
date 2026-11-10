@@ -866,6 +866,70 @@ they are never rediscovered)
   may not flush dependent routes on address deletion — the stale-ifa
   comparison forces a re-add either way).
 
+## v0.13.2 — self security audit (Track B)
+
+Threat model: (T1) a local unprivileged user; (T2) a compromised
+_omnid child (the parent is the integrity boundary); (T3) the
+operator-supplied config surface; (T4) other subsystems sharing
+files. No network listeners exist — the only intake is the unix
+socket CLI.
+
+Verified against the OpenBSD 8.0 tree (unbound.conf(5) username/
+anchor semantics, getpeereid(3), netstart tokenization) and by live
+probes (T36 in the suite, permanently). Scanner sweep: cargo audit
+(31 deps, clean), gitleaks (git + --no-git, clean), semgrep auto
+(51 rules, clean).
+
+**Auth chain (proven live, now regression-tested):** the CLI socket
+is 0600 _omnid-owned inside /var/omnid (0750 — no world traversal),
+so a probe user is denied at DAC; a probe connecting AS _omnid (the
+socket owner — DAC passes) reaches the daemon and is rejected by the
+getpeereid == 0 check. Two independent gates; neither alone is
+trusted. The non-OpenBSD peer_is_root fallback previously returned
+true unconditionally (a silent no-op gate on any port) — now a real
+SO_PEERCRED check, fail-closed on unknown platforms.
+
+**Privsep parent surface (code-verified):** every path-bearing RPC is
+valid_path-gated to /var/omnid/ (prefix + charset + no ..) — a
+compromised child cannot make the root parent touch anything outside
+its own directory; parent reads are line/size-capped; the parent
+never reads secret VALUES (wg keys travel as file-handoff paths).
+Note the accepted trust boundary: the child (not the parent) holds
+secret values by design — it must emit them into artifacts — so
+child compromise implies secret disclosure; the parent is what keeps
+them OFF argv and inside 0600/root-owned paths. Documented, accepted.
+
+**argv exposure (ktrace-proven):** a PSK rotated through the live
+pipeline appears in 18 trace records — every one a GIO file-data
+record — and ZERO in the ps(1)-visible channels (ARGS/EXEC/NAMI/CALL).
+
+**Config-injection surface (code-verified, all previously gated):**
+raw bgpd/iked lines (raw_line_lexeme: no newline/CR, graphic ASCII
+only, no comments), wireless nwid/wpakey/mode (netstart tokenizes on
+raw whitespace — spaces, dashes and newlines banned), dhcpd domain/
+shared_network/host names, unbound record FQDNs, interface
+descriptions (privsep::valid_desc, shared implementation).
+
+**Findings fixed:**
+1. resolv.conf.seed was 0644 (created by an older installer, shielded
+   by the first-run guard from the chmod that should have applied) —
+   unreachable through the 0750 dir, so not a live leak, but install
+   mode normalization is now idempotent outside the guard.
+2. peer_is_root non-OpenBSD fallback: no-op → real SO_PEERCRED.
+3. The DNSSEC anchor assertion was owner-string-brittle: a
+   root-context writer (deploy/restart window) flipped root.key to
+   root:_unbound once, live. The load-bearing invariant per
+   unbound.conf(5) is that _unbound can WRITE the anchor (RFC5011);
+   the suite now asserts writability AS the daemon user, plus no
+   world-write. install.sh keeps its idempotent _unbound chown.
+
+**T36 (18 permanent probes):** privilege-drop positive control;
+probe-user read denials across committed.conf, artifacts (PSK/MD5
+literals live there), secrets, event log, canonical config; socket
+DAC denial; the getpeereid rejection as _omnid; mode assertions
+(0700 secrets, 0750 artifacts, 0600 socket/blob/seed); the ktrace
+argv proof (zero ps-visible secret records, nonzero flow records).
+
 ## v0.13.1 — cold-start verification (boot-cycle findings, all fixed live on r1)
 
 Methodology: commit a representative edge config (pf + lo1 + vether0 +

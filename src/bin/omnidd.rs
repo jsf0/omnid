@@ -43,6 +43,7 @@ use omnid::ops::{self, RpcOps};
 use omnid::privsep::{self, PrivReq, PrivRsp};
 use omnid::proto;
 use omnid::store::Store;
+use omnid::event::{self, Sev};
 use omnid::sys;
 use omnid::txn;
 use serde_json::{json, Value};
@@ -522,7 +523,9 @@ fn run_child(fd: RawFd) {
     // Refuse to double-start.
     if store.sock.exists() {
         if UnixStream::connect(&store.sock).is_ok() {
-            sys::syslog(3, "child: another daemon already listening; exiting");
+            event::emit(Sev::Warn, "DAEMON_DUPLICATE",
+                "another daemon is already listening; exiting",
+                json!({}));
             exit(1);
         }
         let _ = fs::remove_file(&store.sock);
@@ -530,12 +533,16 @@ fn run_child(fd: RawFd) {
 
     // v0.1 layout migration.
     if store.migrate() {
-        sys::syslog(6, "child: migrated committed config to /var/omnid/committed.conf");
+        event::emit(Sev::Info, "MIGRATED",
+                "migrated the committed config to /var/omnid/committed.conf",
+                json!({}));
     }
 
     // Crash recovery: leftover WAL = interrupted commit.
     let rec = txn::crash_recovery(&store);
-    sys::syslog(6, &format!("child: up; recovery: {}", rec));
+    event::emit(Sev::Info, "DAEMON_UP",
+        &format!("daemon up; startup recovery: {}", rec),
+        json!({"recovery": rec}));
 
     // Continuous drift enforcement (kqueue watcher).
     omnid::watcher::spawn(store.clone());
@@ -645,7 +652,12 @@ fn dispatch(req: Value, store: &Store) -> Value {
                         json!({"ok": false, "stage": "secret", "detail": "secret too large (max 4096 bytes)"})
                     } else {
                         match sys::atomic_write(&path, content, 0o600) {
-                            Ok(()) => json!({"ok": true, "name": name, "bytes": content.trim().len()}),
+                            Ok(()) => {
+                                event::emit(Sev::Info, "SECRET_SET",
+                                    &format!("secret '{}' stored ({} bytes); rotate-dependent configs re-resolve at next commit or repair", name, content.trim().len()),
+                                    json!({"name": name, "bytes": content.trim().len()}));
+                                json!({"ok": true, "name": name, "bytes": content.trim().len()})
+                            }
                             Err(e) => json!({"ok": false, "stage": "secret", "detail": e}),
                         }
                     }
@@ -669,10 +681,25 @@ fn dispatch(req: Value, store: &Store) -> Value {
             let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("");
             match store.secret_path(name) {
                 Ok(path) => match std::fs::remove_file(&path) {
-                    Ok(()) => json!({"ok": true, "removed": name}),
+                    Ok(()) => {
+                        event::emit(Sev::Info, "SECRET_RM",
+                            &format!("secret '{}' removed; configs referencing it will fail closed at next generate", name),
+                            json!({"name": name}));
+                        json!({"ok": true, "removed": name})
+                    }
                     Err(e) => json!({"ok": false, "stage": "secret", "detail": format!("remove {}: {}", name, e)}),
                 },
                 Err(e) => json!({"ok": false, "stage": "secret", "detail": e}),
+            }
+        }
+        // v0.13: read the structured event log (3am triage path).
+        "log" => {
+            let n = req.get("n").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
+            let min_sev = req.get("min_sev").and_then(|v| v.as_str()).and_then(event::Sev::from_name);
+            let raw = req.get("json").and_then(|v| v.as_bool()).unwrap_or(false);
+            match event::tail(n, min_sev, raw) {
+                Ok(lines) => json!({"ok": true, "lines": lines}),
+                Err(e) => json!({"ok": false, "stage": "log", "detail": e}),
             }
         }
         _ => json!({"ok": false, "stage": "dispatch", "detail": format!("unknown op {:?}", op)}),

@@ -26,9 +26,18 @@ usage:
   omnid secret set <name>               store a secret from stdin (0600)
   omnid secret ls                       list stored secrets (names only)
   omnid secret rm <name>               remove a stored secret
+  omnid log [N] [-f] [-j] [-w|-e|-c]    the event log tail (3am triage):
+                                           N lines (default 25), -f follow,
+                                           -j raw JSONL, -w warn and up,
+                                           -e err and up, -c crit only
 ";
 
 fn main() {
+    // Unix CLI hygiene: die quietly on SIGPIPE (e.g. `omnid log | head`
+    // or `| grep -q`), instead of panicking on EPIPE mid-println.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         eprint!("{}", USAGE);
@@ -151,6 +160,39 @@ fn main() {
             }
         }
         "status" | "confirm" | "check" | "diff" | "history" => {}
+        "log" => {
+            // v0.13: the 3am triage path. Renders the daemon's
+            // structured event log (see src/event.rs for the
+            // vocabulary and severity discipline).
+            let mut n: u64 = 25;
+            let mut min_sev: Option<String> = None;
+            let mut jsonl = false;
+            let mut follow = false;
+            for a in &args[1..] {
+                match a.as_str() {
+                    "-f" | "--follow" => follow = true,
+                    "-j" | "--json" => jsonl = true,
+                    "-w" | "--warn" => min_sev = Some("warn".to_string()),
+                    "-e" | "--err" => min_sev = Some("err".to_string()),
+                    "-c" | "--crit" => min_sev = Some("crit".to_string()),
+                    s => match s.parse::<u64>() {
+                        Ok(v) => n = v,
+                        Err(_) => {
+                            eprintln!("omnid: unknown log flag {:?}", s);
+                            exit(2);
+                        }
+                    },
+                }
+            }
+            if follow {
+                log_follow(n, min_sev.as_deref(), jsonl);
+                exit(0); // unreachable; log_follow loops
+            }
+            req = json!({"op": "log", "n": n, "json": jsonl});
+            if let Some(s) = min_sev {
+                req["min_sev"] = json!(s);
+            }
+        }
         s => {
             eprintln!("omnid: unknown op {:?}", s);
             eprint!("{}", USAGE);
@@ -227,6 +269,13 @@ fn print_ok(op: &str, resp: &Value) {
                     p.get("txn_id").and_then(|v| v.as_str()).unwrap_or("?"));
             }
         }
+        "log" => {
+            if let Some(lines) = resp.get("lines").and_then(|v| v.as_array()) {
+                for l in lines {
+                    println!("{}", l.as_str().unwrap_or(""));
+                }
+            }
+        }
         "diff" => {
             print!("{}", resp.get("detail").and_then(|v| v.as_str()).unwrap_or(""));
         }
@@ -289,5 +338,42 @@ fn print_ok(op: &str, resp: &Value) {
             r.as_object_mut().map(|m| m.remove("ok"));
             println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
         }
+    }
+}
+
+/// `omnid log -f`: poll the event log and print only lines never seen
+/// this run. Survives daemon restarts (a blip is a stderr note, not
+/// an exit) — at 3am the operator keeps the window open and watches.
+fn log_follow(n: u64, min_sev: Option<&str>, jsonl: bool) -> ! {
+    use std::collections::HashSet;
+    let mut seen: HashSet<String> = HashSet::new();
+    loop {
+        let mut req = json!({"op": "log", "n": n, "json": jsonl});
+        if let Some(s) = min_sev {
+            req["min_sev"] = json!(s);
+        }
+        let resp: Option<Value> = (|| {
+            let mut stream = UnixStream::connect(SOCK).ok()?;
+            sys::set_socket_timeouts(&stream, 5);
+            stream.write_all(format!("{}\n", req).as_bytes()).ok()?;
+            let _ = stream.flush();
+            let mut reader = BufReader::new(stream);
+            let line = sys::read_line_capped(&mut reader, 16 << 20).ok()?;
+            serde_json::from_str(line.trim()).ok()
+        })();
+        match resp {
+            Some(v) if v.get("ok").and_then(|o| o.as_bool()).unwrap_or(false) => {
+                if let Some(lines) = v.get("lines").and_then(|l| l.as_array()) {
+                    for l in lines {
+                        let s = l.as_str().unwrap_or("");
+                        if seen.insert(s.to_string()) {
+                            println!("{}", s);
+                        }
+                    }
+                }
+            }
+            _ => eprintln!("omnid: log follow: daemon unreachable; retrying"),
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
     }
 }

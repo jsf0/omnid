@@ -9,6 +9,8 @@
 //!    and restore the committed blob (hand edits are never silently
 //!    applied — they must go through `omnid load` + `commit`).
 
+use crate::event::{self, Sev};
+use serde_json::json;
 use crate::store::Store;
 use crate::sys;
 use crate::txn;
@@ -44,10 +46,14 @@ fn add_vnode_watch(kq: i32, fd: i32) -> bool {
 fn watcher_loop(store: Store) {
     let kq = unsafe { libc::kqueue() };
     if kq < 0 {
-        sys::syslog(3, "watcher: kqueue() failed; continuous drift enforcement disabled");
+        event::emit(Sev::Warn, "WATCHER_DISABLED",
+            "kqueue() failed; continuous drift enforcement is OFF until the daemon restarts",
+            json!({}));
         return;
     }
-    sys::syslog(6, "watcher: continuous drift enforcement armed");
+    event::emit(Sev::Info, "WATCHER_ARMED",
+        "continuous drift enforcement armed (3s worst-case reaction)",
+        json!({"watched": "pf-boot.conf, canonical config"}));
     loop {
         // (Re)arm vnode watches. Fds live only for this cycle: closing
         // them detaches the watches, and we re-open next cycle. This
@@ -86,13 +92,10 @@ fn watcher_loop(store: Store) {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
 
-        let ra = txn::repair_if_drift(&store);
-        let rc = txn::quarantine_canonical(&store);
-        if ra.get("action").and_then(|a| a.as_str()) == Some("repair") {
-            sys::syslog(6, &format!("watcher: repair result: {}", ra));
-        }
-        if rc.get("action").and_then(|a| a.as_str()) == Some("quarantine") {
-            sys::syslog(6, &format!("watcher: quarantine result: {}", rc));
-        }
+        // Clean cycles log NOTHING (the 3am log is not a heartbeat).
+        // Drift and quarantine emit their own structured events from
+        // txn::repair_if_drift / txn::quarantine_canonical.
+        let _ = txn::repair_if_drift(&store);
+        let _ = txn::quarantine_canonical(&store);
     }
 }

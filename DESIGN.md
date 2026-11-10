@@ -866,6 +866,41 @@ they are never rediscovered)
   may not flush dependent routes on address deletion — the stale-ifa
   comparison forces a re-add either way).
 
+## v0.13 — event logging (the 3am contract)
+
+Persona: a tired network engineer, paged at 3am, needs to know in
+under a minute what omnid did, whether it worked, and whether human
+hands are required. Design consequences:
+
+- **Stable tokens**: every event has one (`COMMIT_OK`, `APPLY_FAIL`,
+  `DRIFT_DETECTED`, ...), identical across `omnid log` and the syslog
+  mirror (`EV=COMMIT_OK ...`), so grep triage never depends on prose.
+- **One-line human message + next action**: "auto-revert succeeded;
+  box is at the previous committed state; no action needed" vs
+  "MANUAL CONSOLE INTERVENTION MAY BE REQUIRED" (crit).
+- **Structured data** for correlation: commit seq, state hash, rung,
+  drifted-artifact NAMES, sha256 12-char prefixes, durations.
+- **Severity discipline** (debug < info < note < warn < err < crit):
+  crit = needs a human now; err = operation failed, safety net held;
+  warn = something changed that omnid did not ask for; note = state
+  change; info = routine. Clean watcher cycles log NOTHING (a 3am log
+  is not a heartbeat).
+- **Secret-free by construction**: artifact contents are never
+  logged (PSK/MD5 literals live in them); drift events carry names +
+  hash prefixes. The suite greps the event log for known test
+  secrets as a hard assertion.
+- **Dual sink**: JSONL at /var/omnid/log/events.jsonl (child-owned,
+  1 MiB x 5 rotation, queried by `omnid log [N] [-f] [-j] [-w|-e|-c]`,
+  best-effort — an unwritable event log NEVER fails a commit) plus a
+  tokened syslog mirror line. The parent/supervisor writes syslog
+  only (veil on /var/omnid is "r") — lifecycle (respawn, crash-loop
+  backoff) lives in /var/log/daemon; all business events (emitted by
+  the child, where every state decision happens) reach both sinks.
+- **Failure-path asymmetry**: APPLY_FAIL (err) is emitted BEFORE the
+  revert starts, so the failure timestamp precedes the revert events;
+  AUTO_REVERTED (note) / AUTO_REVERT_FAILED (crit) close the story.
+  `omnid log -f` survives daemon restarts (a blip is a stderr note).
+
 ## v0.10.2 — second man-page sweep (libraries, syscalls, parsers)
 
 Method: re-audit of every daemon / ctl-utility / library / syscall

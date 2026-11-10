@@ -16,6 +16,7 @@
 
 use crate::adapters;
 use crate::diff;
+use crate::event::{self, Sev};
 use crate::model::{Config, Firewall, Management};
 use crate::pf;
 use crate::store::{HistEntry, Pending, StateFile, Store};
@@ -215,7 +216,9 @@ fn run_deploy(
                     format!("cannot write WAL {}: {} (crash-recovery evidence is part of the deploy contract)", wal_path.display(), e),
                 ));
             }
-            sys::syslog(4, &format!("wal write failed; continuing revert deploy without it: {}", e));
+            event::emit(Sev::Warn, "WAL_WRITE_FAIL",
+                &format!("revert rung: WAL write failed; continuing without crash-recovery evidence: {}", e),
+                json!({"wal": wal_path.display().to_string()}));
         }
     }
 
@@ -283,15 +286,21 @@ fn revert_ladder(store: &Store, rungs: Vec<(String, String, Option<String>, Stri
             false, // revert rungs never block on a WAL write failure
         ) {
             Ok(out) => {
-                sys::syslog(5, &format!("revert ladder: rung '{}' deployed and verified", label));
+                event::emit(Sev::Note, "REVERT_OK",
+                    &format!("revert rung '{}' deployed and verified", label),
+                    json!({"rung": label, "seq": out.seq, "txn_id": out.txn_id, "state_hash": out.post_hash}));
                 return json!({"ok": true, "rung": label, "seq": out.seq, "txn_id": out.txn_id, "state_hash": out.post_hash});
             }
             Err((stage, detail)) => {
-                sys::syslog(4, &format!("revert ladder: rung '{}' failed at {}: {}", label, stage, detail));
+                event::emit(Sev::Warn, "REVERT_RUNG_FAIL",
+                    &format!("revert rung '{}' failed at {}: {}", label, stage, detail),
+                    json!({"rung": label, "stage": stage, "detail": detail}));
             }
         }
     }
-    sys::syslog(2, "ALL revert rungs failed - MANUAL CONSOLE INTERVENTION REQUIRED");
+    event::emit(Sev::Crit, "REVERT_FAILED_ALL",
+        "ALL revert rungs failed - MANUAL CONSOLE INTERVENTION MAY BE REQUIRED",
+        json!({"reason": reason}));
     json!({"ok": false, "rung": "none", "detail": "all revert rungs failed; manual intervention required"})
 }
 
@@ -299,6 +308,7 @@ fn revert_ladder(store: &Store, rungs: Vec<(String, String, Option<String>, Stri
 /// the deadline lives in pending.json so it survives SSH loss *and*
 /// daemon restarts.
 pub fn commit(store: &Store, confirm_secs: Option<u64>, comment: &str) -> Value {
+    let t0 = std::time::Instant::now();
     let inner = store.with_lock(|| {
         let cand = match store.read_candidate() {
             Ok(c) => c,
@@ -308,7 +318,10 @@ pub fn commit(store: &Store, confirm_secs: Option<u64>, comment: &str) -> Value 
 
         match run_deploy(store, &cand, &old, comment, None, true) {
             Err((stage, detail)) => {
-                sys::syslog(3, &format!("commit failed at {}: {}", stage, detail));
+                let short: String = detail.chars().take(200).collect();
+                event::emit(Sev::Err, "APPLY_FAIL",
+                    &format!("commit failed at stage {}; auto-revert engaged: {}", stage, short),
+                    json!({"stage": stage, "detail": detail}));
                 // Revert through the same pipeline. old_blob for the
                 // revert is the CANDIDATE: anything it half-applied is
                 // candidate-managed and must be removed.
@@ -318,9 +331,24 @@ pub fn commit(store: &Store, confirm_secs: Option<u64>, comment: &str) -> Value 
                     vec![(old.clone(), cand.clone(), None, "previous".to_string())]
                 };
                 let rb = revert_ladder(store, rungs, "commit failure");
+                if rb.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    event::emit(Sev::Note, "AUTO_REVERTED",
+                        "auto-revert succeeded; box is at the previous committed state; no action needed",
+                        json!({"rung": rb.get("rung").cloned().unwrap_or(json!("?")),
+                               "seq": rb.get("seq").cloned().unwrap_or(json!(0))}));
+                } else {
+                    event::emit(Sev::Crit, "AUTO_REVERT_FAILED",
+                        "auto-revert failed - MANUAL CONSOLE INTERVENTION MAY BE REQUIRED",
+                        json!({}));
+                }
                 json!({"ok": false, "stage": stage, "detail": detail, "revert": rb})
             }
-            Ok(out) => match confirm_secs {
+            Ok(out) => {
+                event::emit(Sev::Note, "COMMIT_OK",
+                    &format!("commit seq {} applied and verified in {:.1}s", out.seq, t0.elapsed().as_secs_f64()),
+                    json!({"seq": out.seq, "txn_id": out.txn_id, "state_hash": out.post_hash,
+                           "duration_s": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0}));
+                match confirm_secs {
                 Some(n) => {
                     let p = Pending {
                         txn_id: out.txn_id.clone(),
@@ -332,7 +360,9 @@ pub fn commit(store: &Store, confirm_secs: Option<u64>, comment: &str) -> Value 
                     if let Err(e) = store.write_pending(&p) {
                         return errv("store", &e);
                     }
-                    sys::syslog(6, &format!("commit seq {} txn {} armed commit-confirm ({}s)", out.seq, out.txn_id, n));
+                    event::emit(Sev::Info, "CONFIRM_ARMED",
+                        &format!("commit-confirm armed: run 'omnid confirm' within {} s or it auto-reverts", n),
+                        json!({"seq": out.seq, "txn_id": out.txn_id, "confirm_secs": n, "deadline": p.deadline}));
                     json!({"ok": true, "seq": out.seq, "txn_id": out.txn_id, "state_hash": out.post_hash, "confirm_deadline": p.deadline, "confirm_secs": n})
                 }
                 None => {
@@ -340,6 +370,7 @@ pub fn commit(store: &Store, confirm_secs: Option<u64>, comment: &str) -> Value 
                         return errv("store", &e);
                     }
                     json!({"ok": true, "seq": out.seq, "txn_id": out.txn_id, "state_hash": out.post_hash})
+                }
                 }
             },
         }
@@ -359,7 +390,9 @@ pub fn confirm(store: &Store) -> Value {
             if let Err(e) = store.clear_pending() {
                 return errv("store", &e);
             }
-            sys::syslog(6, &format!("commit-confirm {} confirmed", p.txn_id));
+            event::emit(Sev::Info, "CONFIRM_ACK",
+                &format!("commit-confirm {} confirmed; timer disarmed", p.txn_id),
+                json!({"txn_id": p.txn_id}));
             json!({"ok": true, "confirmed": p.txn_id, "was_deadline": p.deadline})
         }
     });
@@ -378,14 +411,22 @@ pub fn rollback(store: &Store, n: Option<u64>) -> Value {
                 Err(e) => errv("store", &e),
                 Ok(None) => json!({"ok": false, "stage": "rollback", "detail": "no pending commit and no N given"}),
                 Ok(Some(p)) => {
-                    sys::syslog(6, "rollback: reverting pending commit-confirm");
+                    event::emit(Sev::Info, "ROLLBACK_PENDING",
+                        "rollback: reverting the pending commit-confirm now",
+                        json!({"txn_id": p.txn_id}));
                     let cur_committed = store.read_committed().unwrap_or_default();
                     match run_deploy(store, &p.prev_blob, &cur_committed, "manual rollback of pending commit", Some(&p.prev_state_hash), true) {
                         Ok(out) => {
                             let _ = store.clear_pending();
+                            event::emit(Sev::Note, "ROLLBACK_OK",
+                                "rollback of the pending commit applied and verified",
+                                json!({"seq": out.seq, "state_hash": out.post_hash}));
                             json!({"ok": true, "revert_verified": true, "seq": out.seq, "txn_id": out.txn_id, "state_hash": out.post_hash})
                         }
                         Err((stage, detail)) => {
+                            event::emit(Sev::Err, "ROLLBACK_FAIL",
+                                &format!("rollback of pending commit failed at stage {}", stage),
+                                json!({"stage": stage, "detail": detail}));
                             let rb = revert_ladder(
                                 store,
                                 vec![(p.prev_blob.clone(), cur_committed, Some(p.prev_state_hash.clone()), "pending-previous".to_string())],
@@ -419,9 +460,15 @@ pub fn rollback(store: &Store, n: Option<u64>) -> Value {
         match run_deploy(store, &blob, &cur_committed, &comment, None, true) {
             Ok(out) => {
                 let _ = store.clear_pending();
+                event::emit(Sev::Note, "ROLLBACK_OK",
+                    &format!("rollback {} applied; box is at seq {}", n, entry.seq),
+                    json!({"seq": out.seq, "rolled_back_to_seq": entry.seq, "state_hash": out.post_hash}));
                 json!({"ok": true, "rolled_back_to_seq": entry.seq, "revert_verified": true, "seq": out.seq, "txn_id": out.txn_id, "state_hash": out.post_hash})
             }
             Err((stage, detail)) => {
+                event::emit(Sev::Err, "ROLLBACK_FAIL",
+                    &format!("rollback {} failed at stage {}", n, stage),
+                    json!({"stage": stage, "detail": detail}));
                 let rb = revert_ladder(
                     store,
                     vec![(cur_committed.clone(), cur_committed, None, "LKG".to_string())],
@@ -448,17 +495,24 @@ pub fn expiry_revert(store: &Store) -> Value {
             if p.deadline > sys::now() {
                 return json!({"ok": false, "stage": "expiry", "detail": "not yet due"});
             }
-            sys::syslog(6, &format!("commit-confirm {} expired; reverting", p.txn_id));
+            event::emit(Sev::Warn, "CONFIRM_EXPIRED",
+                &format!("commit-confirm {} expired without 'omnid confirm'; reverting to the pre-commit state", p.txn_id),
+                json!({"txn_id": p.txn_id}));
             // old_blob = current committed (what the unconfirmed commit
             // made true): everything it manages and prev doesn't is removed.
             let cur_committed = store.read_committed().unwrap_or_default();
             match run_deploy(store, &p.prev_blob, &cur_committed, "commit-confirm expiry", Some(&p.prev_state_hash), true) {
                 Ok(out) => {
                     let _ = store.clear_pending();
-                    sys::syslog(5, "commit-confirm expiry revert applied and VERIFIED");
+                    event::emit(Sev::Note, "EXPIRY_REVERT_OK",
+                        "expiry revert applied and verified; box is at the pre-commit state",
+                        json!({"seq": out.seq, "state_hash": out.post_hash}));
                     json!({"ok": true, "revert_verified": true, "seq": out.seq, "txn_id": out.txn_id, "state_hash": out.post_hash})
                 }
                 Err((stage, detail)) => {
+                    event::emit(Sev::Err, "EXPIRY_REVERT_FAILED",
+                        &format!("expiry revert failed at stage {}", stage),
+                        json!({"stage": stage, "detail": detail}));
                     let rb = revert_ladder(
                         store,
                         vec![(p.prev_blob.clone(), cur_committed, Some(p.prev_state_hash.clone()), "pending-previous".to_string())],
@@ -493,7 +547,9 @@ pub fn crash_recovery(store: &Store) -> Value {
     for p in &leftovers {
         let _ = fs::remove_file(p);
     }
-    sys::syslog(4, &format!("crash recovery: {} leftover WAL entries; re-deploying committed", leftovers.len()));
+    event::emit(Sev::Warn, "CRASH_RECOVERY",
+        &format!("startup crash recovery: {} leftover WAL entries - re-deploying the committed config", leftovers.len()),
+        json!({"wal_entries": leftovers.len()}));
     // A child that died mid-apply may have left wg(8) key/PSK handoff
     // files in tmp — they are 0600 but must not outlive the deploy.
     adapters::wg::sweep_secrets(&store.tmp);
@@ -731,7 +787,12 @@ pub fn audit(store: &Store, fix: bool) -> Value {
             || iked_drift
             || resolver_drift;
         if fix && any_drift {
-            sys::syslog(5, "audit --fix: re-deploying committed config");
+            event::emit(Sev::Warn, "AUDIT_FIX",
+                "audit --fix: live state drifted from committed; re-deploying the committed config",
+                json!({"file_drift": file_drift, "running_drift": running_drift, "iface_drift": iface_drift,
+                       "wg_drift": wg_drift, "route_drift": route_drift, "sysctl_drift": sysctl_drift,
+                       "dhcpd_drift": dhcpd_drift, "unbound_drift": unbound_drift, "bgpd_drift": bgpd_drift,
+                       "iked_drift": iked_drift, "resolver_drift": resolver_drift}));
             return match repair_locked(store) {
                 Ok(v) => json!({"ok": true, "file_drift": file_drift, "running_drift": running_drift,
                                 "iface_drift": iface_drift, "wg_drift": wg_drift,
@@ -739,10 +800,14 @@ pub fn audit(store: &Store, fix: bool) -> Value {
                                 "dhcpd_drift": dhcpd_drift, "unbound_drift": unbound_drift,
                                 "bgpd_drift": bgpd_drift,
                "iked_drift": iked_drift,
-                                "iked_drift": iked_drift,
                                 "resolver_drift": resolver_drift,
                                 "adapters": adapter_drift, "fixed": v}),
-                Err(e) => errv("repair", &e),
+                Err(e) => {
+                    event::emit(Sev::Err, "AUDIT_FIX_FAILED",
+                        &format!("audit --fix re-deploy failed: {}", e),
+                        json!({"detail": e}));
+                    errv("repair", &e)
+                }
             };
         }
         json!({"ok": true, "file_drift": file_drift, "running_drift": running_drift,
@@ -806,7 +871,9 @@ fn repair_locked(store: &Store) -> Result<Value, String> {
         universe_prefixes: up,
         universe_wg: uw,
     })?;
-    sys::syslog(5, "repair: committed config re-deployed and verified");
+    event::emit(Sev::Note, "REPAIR_OK",
+        "committed config re-deployed and verified; live state matches committed",
+        json!({"live_hash_after_fix": post}));
     Ok(json!({"fixed": true, "live_hash_after_fix": post}))
 }
 
@@ -832,7 +899,18 @@ pub fn repair_if_drift(store: &Store) -> Value {
         let expected = pf::generate(&cfg, &txn_id);
         // Read the artifact directly (child cannot read /etc).
         let actual = fs::read_to_string(boot_artifact(store)).unwrap_or_default();
-        if actual == expected {
+        // WHICH artifact drifted — the first 3am question. The event
+        // carries NAMES and sha256 prefixes, never contents: managed
+        // artifacts embed PSK/MD5 literals.
+        let mut drifted: Vec<&str> = Vec::new();
+        let mut want_sha = String::new();
+        let mut have_sha = String::new();
+        if actual != expected {
+            drifted.push("pf");
+            want_sha = sys::sha256_hex(&expected)[..12].to_string();
+            have_sha = sys::sha256_hex(&actual)[..12].to_string();
+        }
+        if drifted.is_empty() {
             // The dhcpd and unbound artifacts are equally managed,
             // watched artifacts — but only while their sections are
             // actually managed. An unmanaged daemon's config (seeded
@@ -874,27 +952,37 @@ pub fn repair_if_drift(store: &Store) -> Value {
                 },
                 (Some(_), Err(e)) => Err(e),
             };
-            if dhcpd_ok == Ok(true) && unbound_ok == Ok(true) && bgpd_ok == Ok(true) && iked_ok == Ok(true) {
+            let checks: Vec<(&str, Result<bool, String>)> = vec![
+                ("dhcpd", dhcpd_ok),
+                ("unbound", unbound_ok),
+                ("bgpd", bgpd_ok),
+                ("iked", iked_ok),
+            ];
+            for (name, r) in checks {
+                match r {
+                    Ok(true) => {}
+                    Ok(false) => drifted.push(name),
+                    Err(e) => return errv("store", &format!("{} regeneration failed: {}", name, e)),
+                }
+            }
+            if drifted.is_empty() {
                 return json!({"ok": true, "action": "none"});
             }
-            if let Err(e) = dhcpd_ok {
-                return errv("store", &format!("dhcpd regeneration failed: {}", e));
-            }
-            if let Err(e) = unbound_ok {
-                return errv("store", &format!("unbound regeneration failed: {}", e));
-            }
-            if let Err(e) = bgpd_ok {
-                return errv("store", &format!("bgpd regeneration failed: {}", e));
-            }
-            if let Err(e) = iked_ok {
-                return errv("store", &format!("iked regeneration failed: {}", e));
-            }
         }
-        sys::syslog(4, "watcher: a managed artifact drifted from committed config; auto-repairing");
+        let mut data = json!({"artifacts": drifted});
+        if !want_sha.is_empty() {
+            data["want_sha"] = json!(want_sha);
+            data["have_sha"] = json!(have_sha);
+        }
+        event::emit(Sev::Warn, "DRIFT_DETECTED",
+            &format!("managed artifact drift: {}; auto-repairing to committed", drifted.join("+")),
+            data);
         match repair_locked(store) {
             Ok(v) => json!({"ok": true, "action": "repair", "result": v}),
             Err(e) => {
-                sys::syslog(3, &format!("watcher auto-repair failed: {}", e));
+                event::emit(Sev::Err, "DRIFT_REPAIR_FAILED",
+                    &format!("drift auto-repair failed: {}", e),
+                    json!({"detail": e}));
                 json!({"ok": false, "action": "repair", "detail": e})
             }
         }
@@ -929,10 +1017,9 @@ pub fn quarantine_canonical(store: &Store) -> Value {
         if let Err(e) = sys::atomic_write(&store.conf, &committed, 0o600) {
             return json!({"ok": false, "detail": e});
         }
-        sys::syslog(
-            4,
-            &format!("canonical config hand-modified; reverted (hand copy stashed at {})", qpath.display()),
-        );
+        event::emit(Sev::Warn, "QUARANTINE",
+            &format!("canonical config was hand-modified; committed version restored; your edits are stashed at {}", qpath.display()),
+            json!({"stash": qpath.display().to_string()}));
         json!({"ok": true, "action": "quarantine", "stashed": qpath.display().to_string()})
     });
     match inner {

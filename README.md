@@ -190,6 +190,39 @@ or the daemon dies.
 - `[dhcpd]` absent = the service is never touched. Present with
   `enabled = false` = artifact managed, daemon kept stopped.
 
+## Logging: the 3am contract
+
+omnid logs for a tired engineer who just got paged: every event has a
+stable token, a one-line human message, and (when a human action is
+possible) the next action. No heartbeats — clean cycles log nothing.
+
+`omnid log [N] [-f] [-j] [-w|-e|-c]` renders the structured event log
+(`/var/omnid/log/events.jsonl`, rotated at 1 MiB x 5). `-f` follows,
+`-j` prints raw JSONL, `-w/-e/-c` filter to warn/err/crit and above.
+The same events are mirrored to syslog with `EV=<TOKEN>` so
+`grep EV=APPLY_FAIL /var/log/daemon` works from any shell.
+
+Severity discipline (what pages you vs what you can read at brunch):
+
+| sev  | token (examples)                                              |
+|------|---------------------------------------------------------------|
+| crit | REVERT_FAILED_ALL, AUTO_REVERT_FAILED — console intervention  |
+| err  | APPLY_FAIL, ROLLBACK_FAIL, EXPIRY_REVERT_FAILED, DRIFT_REPAIR_FAILED |
+| warn | DRIFT_DETECTED (names the artifact + sha prefixes), CONFIRM_EXPIRED, AUDIT_FIX, QUARANTINE, CRASH_RECOVERY |
+| note | COMMIT_OK (seq + state hash + duration), REVERT_OK, AUTO_REVERTED ("no action needed"), ROLLBACK_OK, REPAIR_OK |
+| info | CONFIRM_ARMED, CONFIRM_ACK, DAEMON_UP, WATCHER_ARMED, SECRET_SET/SECRET_RM (names only) |
+
+Secret hygiene is enforced in the design: artifact contents are NEVER
+logged (managed configs carry PSK/MD5 literals) — drift events carry
+names and 12-char sha256 prefixes only, and the integration suite
+greps the event log for known test secrets as a hard assertion.
+
+The pledged parent/supervisor writes syslog only (its veil on
+/var/omnid is read-only) — lifecycle lines like supervisor respawn
+and crash-loop backoff live in /var/log/daemon, not in `omnid log`;
+every business event (commit, revert, drift, repair, secrets) is
+emitted by the child and lands in both places.
+
 ## Layout
 
 - `/etc/omnid/omnid.conf` — the one canonical config (back this up)
@@ -200,7 +233,7 @@ or the daemon dies.
 - `/etc/resolv.conf` — managed in place by the privileged parent (NOT a
   symlink; resolvd renames over the path); the operator's original is
   saved as the restore seed at install time
-- `/var/omnid/` — history, WAL, pending, state, socket, artifacts
+- `/var/omnid/` — history, WAL, pending, state, socket, artifacts, event log (`log/events.jsonl`)
 - `/var/db/dhcpd.leases` — dhcpd's lease database (touched at
   install; dhcpd owns it afterwards)
 
@@ -209,7 +242,7 @@ or the daemon dies.
 - `cargo test` — unit tests (crypto RFC 7748 vectors, model, store,
   adapters, privsep validators)
 - `tests/integration.sh` — root integration suite on a live pf system
-  (253 assertions); independently verifies via `pfctl`, `ifconfig`,
+  (335 assertions); independently verifies via `pfctl`, `ifconfig`,
   `route`, `sysctl` and `pgrep` that every claim holds — including
   end-to-end WireGuard key agreement against the wg(4) driver,
   interface-route renumber convergence, dhcpd works-or-reverts, unbound

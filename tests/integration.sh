@@ -1669,6 +1669,87 @@ $OMNID secret rm iked-psk2 >/dev/null
 rm -f /var/run/iked.sock
 
 echo
+echo "== T34: event logging (v0.13: omnid log, stable tokens, secrets-free) =="
+ELOG=/var/omnid/log/events.jsonl
+[ -f $ELOG ] && ok "event log exists at /var/omnid/log/events.jsonl" || bad "event log missing"
+LO=$($OMNID log 100)
+echo "$LO" | grep -q "DAEMON_UP" && ok "log carries DAEMON_UP" || bad "DAEMON_UP missing from log"
+echo "$LO" | grep -q "WATCHER_ARMED" && ok "log carries WATCHER_ARMED" || bad "WATCHER_ARMED missing from log"
+echo "$LO" | grep -q "COMMIT_OK" && ok "log carries COMMIT_OK" || bad "COMMIT_OK missing from log"
+echo "$LO" | grep -q "state_hash=" && ok "COMMIT_OK carries the state hash" || bad "COMMIT_OK missing state hash"
+[ "$($OMNID log 3 | wc -l | tr -d ' ')" -le 3 ] \
+    && ok "log N bound respected" || bad "log tail exceeded N"
+$OMNID log -j 3 | grep -q '"ev":' && ok "log -j emits JSONL" || bad "log -j is not JSONL"
+
+# a validate-stage failure must leave APPLY_FAIL + AUTO_REVERTED
+cat > $TDIR/clog1.toml <<EOF
+[bgpd]
+enabled = true
+local_as = 65000
+router_id = "192.0.2.1"
+networks = ["203.0.113.0/24"]
+
+[bgpd.policy]
+rules = [
+    "allow from 203.0.113.10 prefix-set t34-undefined",
+]
+EOF
+$OMNID load $TDIR/clog1.toml >/dev/null
+if $OMNID commit --comment "T34 must fail" >/dev/null 2>&1; then
+    bad "T34 negative commit unexpectedly succeeded"
+else
+    ok "negative commit rejected at validate (undefined prefix-set)"
+fi
+LO2=$($OMNID log 20)
+echo "$LO2" | grep -q "APPLY_FAIL" && ok "APPLY_FAIL logged for the failed commit" || bad "APPLY_FAIL missing from log"
+echo "$LO2" | grep -q "AUTO_REVERTED" && ok "AUTO_REVERTED logged after the safety net held" || bad "AUTO_REVERTED missing from log"
+E=$($OMNID log 50 -e)
+if echo "$E" | grep -E " (info|note|warn|debug) " >/dev/null; then
+    bad "-e filter let low-severity lines through"
+else
+    ok "-e filters to err and above"
+fi
+[ -n "$E" ] && echo "$E" | grep -q "APPLY_FAIL" \
+    && ok "-e tail shows the APPLY_FAIL" || bad "-e tail is empty (no APPLY_FAIL)"
+$OMNID load /var/omnid/committed.conf >/dev/null \
+    && ok "candidate restored to committed after the negative commit" || bad "candidate restore failed"
+
+# pf artifact drift -> DRIFT_DETECTED with artifact names + hash
+# prefixes (never contents) + REPAIR_OK
+echo "# rogue line" >> /var/omnid/artifacts/pf-boot.conf
+ROT=0
+i=0
+while [ $i -lt 20 ]; do
+    if $OMNID log 40 | grep -q "DRIFT_DETECTED"; then ROT=1; break; fi
+    sleep 1
+    i=$((i+1))
+done
+[ $ROT -eq 1 ] && ok "DRIFT_DETECTED logged for the artifact drift" || bad "DRIFT_DETECTED never logged"
+DD=$($OMNID log 40 | grep "DRIFT_DETECTED" | tail -1)
+echo "$DD" | grep -q 'artifacts=\["pf"\]' \
+    && ok "drift event names the drifted artifact (pf)" || bad "drift event missing the artifact name ($DD)"
+echo "$DD" | grep -q "want_sha=" \
+    && ok "drift event carries hash prefixes, not contents" || bad "drift event missing hashes ($DD)"
+$OMNID log 40 | grep -q "REPAIR_OK" && ok "REPAIR_OK logged after the auto-repair" || bad "REPAIR_OK missing from log"
+
+# secret hygiene: no key material may EVER appear in the event log
+if grep -q "psk 0x" $ELOG || grep -q "deadbeef" $ELOG; then
+    bad "SECRET MATERIAL FOUND IN THE EVENT LOG"
+else
+    ok "event log is secret-free (no psk values)"
+fi
+
+# the syslog mirror carries the same tokens for grep-based triage
+SOK=0
+i=0
+while [ $i -lt 5 ]; do
+    if grep -q "EV=COMMIT_OK" /var/log/daemon; then SOK=1; break; fi
+    sleep 1
+    i=$((i+1))
+done
+[ $SOK -eq 1 ] && ok "syslog mirror carries EV= tokens" || bad "syslog mirror missing EV=COMMIT_OK"
+
+echo
 echo "== summary =="
 echo "PASS: $PASS  FAIL: $FAIL"
 echo

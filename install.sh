@@ -241,6 +241,10 @@ fi
 # (private_key_file / preshared_key_file / wpakey_file). Managed via
 # `omnid secret set/ls/rm`; the child also ensures the directory.
 mkdir -p /var/omnid/secrets
+# v0.13: the structured event log (`omnid log`); owned by the child
+# like everything under /var/omnid.
+mkdir -p /var/omnid/log
+chown _omnid:_omnid /var/omnid/log 2>/dev/null || true
 chmod 700 /var/omnid/secrets
 
 rcctl enable omnid

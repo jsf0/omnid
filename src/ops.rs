@@ -78,6 +78,10 @@ pub trait PrivOps: Send + Sync {
     fn bgpd_start(&self) -> Result<(i32, String, String), String>;
     /// SIGHUP reload — sessions survive.
     fn bgpd_reload(&self) -> Result<(i32, String, String), String>;
+    /// Reset one neighbor's session (`bgpctl neighbor <peer> clear`).
+    /// Required after a TCP-MD5 key change (bgpctl(8): md5sig changes
+    /// only take effect when the session is reset).
+    fn bgpd_neighbor_reset(&self, peer: &str) -> Result<(i32, String, String), String>;
     // ---- v0.6 ----
     fn sysctl_set(&self, name: &str, value: &str) -> Result<(i32, String, String), String>;
     /// Ok(Some(v)) = sysctl value read back; Ok(None) = no such knob.
@@ -242,6 +246,9 @@ impl PrivOps for DirectOps {
     }
     fn bgpd_reload(&self) -> Result<(i32, String, String), String> {
         sys::run(PKILL, &["-HUP", "-x", "bgpd"])
+    }
+    fn bgpd_neighbor_reset(&self, peer: &str) -> Result<(i32, String, String), String> {
+        sys::run(crate::privsep::BGPCTL, &["neighbor", peer, "clear"])
     }
     fn sysctl_set(&self, name: &str, value: &str) -> Result<(i32, String, String), String> {
         match sys::sysctl_set(name, value) {
@@ -489,6 +496,9 @@ impl PrivOps for RpcOps {
     }
     fn bgpd_reload(&self) -> Result<(i32, String, String), String> {
         self.exec_rsp(PrivReq::BgpdReload)
+    }
+    fn bgpd_neighbor_reset(&self, peer: &str) -> Result<(i32, String, String), String> {
+        self.exec_rsp(PrivReq::BgpdNeighborReset { peer: peer.to_string() })
     }
     fn sysctl_set(&self, name: &str, value: &str) -> Result<(i32, String, String), String> {
         self.exec_rsp(PrivReq::SysctlSet {

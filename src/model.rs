@@ -448,6 +448,27 @@ pub struct BgpdNeighbor {
     /// unmodeled — the BGP ID is used, per bgpd.conf(5)).
     #[serde(default)]
     pub route_reflector: bool,
+    /// Route-reflector cluster ID (bgpd.conf(5): "An optional cluster
+    /// ID can be specified; otherwise the BGP ID will be used").
+    /// An IPv4; only meaningful with route_reflector = true.
+    #[serde(default)]
+    pub cluster_id: Option<String>,
+    /// TCP-MD5 secret in the PASSWORD form: bgpd.conf(5) accepts
+    /// `tcp md5sig password <secret>` alongside the hex `key` form.
+    /// The referenced secret file may hold any printable passphrase
+    /// (not hex-checked). Exactly one of md5_key_file /
+    /// md5_password_file.
+    #[serde(default)]
+    pub md5_password_file: Option<String>,
+    /// Raw neighbor-block clauses (v0.11.1) — the long tail of bgpd
+    /// neighbor options (max-prefix, announce, holdtime, add-path,
+    /// per-neighbor allow/deny filter rules, ...): one clause per
+    /// entry, `bgpd -n` gated, same lexeme discipline as
+    /// [bgpd.policy]. Clauses owned by the typed fields (remote-as,
+    /// descr, local-address, multihop, route-reflector) and any
+    /// md5sig secret are rejected at load time.
+    #[serde(default)]
+    pub extra: Vec<String>,
 }
 
 /// Validate and normalize a MAC address ("aa:bb:cc:dd:ee:ff").
@@ -491,6 +512,18 @@ pub fn parse_ipv4(s: &str) -> Option<u32> {
         v = (v << 8) | n;
     }
     Some(v)
+}
+
+/// Strict IPv6 literal via the std parser (full and compressed forms,
+/// v4-mapped tails; no scope zones — bgpd(8) neighbor addresses take
+/// none). Used for [bgpd] neighbors and local addresses (v0.11.1).
+pub fn parse_ipv6(s: &str) -> Option<std::net::Ipv6Addr> {
+    s.parse().ok()
+}
+
+/// IPv4 or IPv6 literal (bgpd(8) accepts both for neighbors).
+pub fn valid_ip46(s: &str) -> bool {
+    parse_ipv4(s).is_some() || parse_ipv6(s).is_some()
 }
 
 /// "a.b.c.d:port" or "hostname:port" (WireGuard peer endpoint form,
@@ -541,36 +574,42 @@ pub fn valid_hostname(s: &str) -> bool {
     true
 }
 
+/// Shared lexeme discipline for every raw bgpd surface (policy
+/// defines/rules and neighbor extras): single line, printable ASCII,
+/// 1..=512 bytes, no comments, and NO md5sig — TCP-MD5 secrets can
+/// appear in neighbor AND rtr blocks in bgpd.conf, so the secret
+/// store (md5_key_file / md5_password_file) is the only path.
+fn bgpd_raw_line_lexeme(line: &str) -> Result<(), String> {
+    if line.is_empty() || line.len() > 512 {
+        return Err(format!("bgpd raw line: must be 1..=512 bytes (got {})", line.len()));
+    }
+    if line.contains('\n') || line.contains('\r') {
+        return Err("bgpd raw line: one statement per entry (no embedded newlines)".to_string());
+    }
+    if !line.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+        return Err("bgpd raw line: printable ASCII only".to_string());
+    }
+    if line.starts_with('#') || line.starts_with('-') {
+        return Err("bgpd raw line: no comment or dash-leading lines".to_string());
+    }
+    if line.contains("md5sig") {
+        return Err(
+            "bgpd raw line: tcp md5sig secrets must use neighbors[].md5_key_file / md5_password_file (secret store), never raw lines"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Validate one raw bgpd policy line (v0.11, [bgpd.policy]). The
 /// discipline: single line, printable ASCII, bounded; no comments.
 /// `bgpd -n` is the semantic gate — this is the load-time front line
 /// so a bad line fails with a clean error instead of mid-commit, per
-/// the house rule (audit M9). Two ownership rules beyond syntax:
+/// the house rule (audit M9). Ownership beyond syntax:
 /// - `neighbor` / `AS` / `router-id` / `network` / `fib-update`
 ///   first-tokens are owned by the typed sections (defines only).
-/// - no line may contain `md5sig`: TCP-MD5 secrets may appear in
-///   neighbor AND rtr blocks in bgpd.conf, and the secret store
-///   (`neighbors[].md5_key_file`) is the ONLY path — the config blob
-///   and its diff/history stay secret-free by construction.
 pub fn bgpd_raw_line_check(line: &str, is_rule: bool) -> Result<(), String> {
-    if line.is_empty() || line.len() > 512 {
-        return Err(format!("bgpd.policy: lines must be 1..=512 bytes (got {})", line.len()));
-    }
-    if line.contains('\n') || line.contains('\r') {
-        return Err("bgpd.policy: one statement per entry (no embedded newlines)".to_string());
-    }
-    if !line.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
-        return Err("bgpd.policy: printable ASCII only".to_string());
-    }
-    if line.starts_with('#') || line.starts_with('-') {
-        return Err("bgpd.policy: no comment or dash-leading lines".to_string());
-    }
-    if line.contains("md5sig") {
-        return Err(
-            "bgpd.policy: tcp md5sig secrets must use neighbors[].md5_key_file (secret store), never raw lines"
-                .to_string(),
-        );
-    }
+    bgpd_raw_line_lexeme(line)?;
     let first = line.split_whitespace().next().unwrap_or("");
     if is_rule {
         // bgpd.conf(5) FILTER: the actions are allow, deny and match.
@@ -589,6 +628,25 @@ pub fn bgpd_raw_line_check(line: &str, is_rule: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate one raw neighbor-block clause (v0.11.1,
+/// `neighbors[].extra`): same lexeme discipline; clauses owned by the
+/// typed neighbor fields are rejected so single ownership (and with
+/// it managed-subset/rollback reasoning) holds. Everything else —
+/// max-prefix, announce, holdtime, add-path, per-neighbor
+/// allow/deny/match filter rules, ... — is passed through verbatim
+/// and gated by `bgpd -n`.
+pub fn bgpd_neighbor_extra_check(line: &str) -> Result<(), String> {
+    bgpd_raw_line_lexeme(line)?;
+    let first = line.split_whitespace().next().unwrap_or("");
+    if matches!(first, "remote-as" | "descr" | "local-address" | "multihop" | "route-reflector") {
+        return Err(format!(
+            "bgpd.neighbors extra: {:?} is owned by the typed neighbor fields",
+            first
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve a neighbor's TCP-MD5 key from the secret store: the file
 /// must contain a HEX string (bgpd parses `tcp md5sig key` as hex —
 /// even length, hex digits only; "test-md5-secret" is REJECTED by
@@ -601,6 +659,30 @@ pub fn resolve_md5_key(f: &str) -> Result<String, String> {
     if !v.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!("{}: md5 key must contain only hex digits", f));
     }
+    Ok(v)
+}
+
+/// Validate md5 password CONTENT (pure, unit-testable — the same
+/// split as valid_md5_content): printable graphic ASCII, no
+/// quotes/backslashes (emitted inside a quoted bgpd.conf string),
+/// 1..=80 bytes (the RFC 2385 key bound).
+pub fn valid_md5_password(v: &str) -> Result<(), String> {
+    if v.is_empty() || v.len() > 80 {
+        return Err("md5 password must be 1..=80 bytes".to_string());
+    }
+    if !v.chars().all(|c| c.is_ascii_graphic() && c != '"' && c != '\\') {
+        return Err("md5 password must be printable ASCII without quotes or backslashes".to_string());
+    }
+    Ok(())
+}
+
+/// Resolve a neighbor's TCP-MD5 secret in the PASSWORD form
+/// (bgpd.conf(5): `tcp md5sig password <secret>` — any passphrase,
+/// unlike the hex-only `key` form). The secret store path is enforced
+/// by read_secret_file; content by valid_md5_password.
+pub fn resolve_md5_password(f: &str) -> Result<String, String> {
+    let v = read_secret_file(f)?;
+    valid_md5_password(&v).map_err(|e| format!("{}: {}", f, e))?;
     Ok(v)
 }
 
@@ -996,8 +1078,8 @@ impl Config {
             }
             let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
             for (i, n) in b.neighbors.iter().enumerate() {
-                if parse_ipv4(&n.remote).is_none() {
-                    return Err(format!("bgpd.neighbors[{}]: bad remote address {:?}", i, n.remote));
+                if !valid_ip46(&n.remote) {
+                    return Err(format!("bgpd.neighbors[{}]: bad remote address {:?} (want IPv4 or IPv6)", i, n.remote));
                 }
                 if n.remote_as == 0 {
                     return Err(format!("bgpd.neighbors[{}]: bad remote_as {}", i, n.remote_as));
@@ -1014,9 +1096,26 @@ impl Config {
                         return Err(format!("bgpd.neighbors[{}]: bad description", i));
                     }
                 }
-                if let Some(f) = &n.md5_key_file {
-                    if let Err(e) = valid_secret_path(f) {
-                        return Err(format!("bgpd.neighbors[{}]: {}", i, e));
+                // TCP-MD5: exactly one of md5_key_file (hex) /
+                // md5_password_file (any passphrase). Both set is a
+                // config error; neither is fine.
+                match (&n.md5_key_file, &n.md5_password_file) {
+                    (Some(k), None) => {
+                        if let Err(e) = valid_secret_path(k) {
+                            return Err(format!("bgpd.neighbors[{}]: {}", i, e));
+                        }
+                    }
+                    (None, Some(p)) => {
+                        if let Err(e) = valid_secret_path(p) {
+                            return Err(format!("bgpd.neighbors[{}]: {}", i, e));
+                        }
+                    }
+                    (None, None) => {}
+                    (Some(_), Some(_)) => {
+                        return Err(format!(
+                            "bgpd.neighbors[{}]: exactly one of md5_key_file / md5_password_file (both set)",
+                            i
+                        ));
                     }
                 }
                 if let Some(t) = n.multihop {
@@ -1025,9 +1124,23 @@ impl Config {
                     }
                 }
                 if let Some(a) = &n.local_address {
-                    if parse_ipv4(a).is_none() {
-                        return Err(format!("bgpd.neighbors[{}]: bad local_address {:?}", i, a));
+                    if !valid_ip46(a) {
+                        return Err(format!("bgpd.neighbors[{}]: bad local_address {:?} (want IPv4 or IPv6)", i, a));
                     }
+                }
+                if let Some(cid) = &n.cluster_id {
+                    if parse_ipv4(cid).is_none() {
+                        return Err(format!("bgpd.neighbors[{}]: bad cluster_id {:?} (want an IPv4)", i, cid));
+                    }
+                    if !n.route_reflector {
+                        return Err(format!(
+                            "bgpd.neighbors[{}]: cluster_id is only meaningful with route_reflector = true",
+                            i
+                        ));
+                    }
+                }
+                for (j, e) in n.extra.iter().enumerate() {
+                    bgpd_neighbor_extra_check(e).map_err(|err| format!("bgpd.neighbors[{}].extra[{}]: {}", i, j, err))?;
                 }
             }
             for (i, p) in b.networks.iter().enumerate() {
@@ -1805,5 +1918,95 @@ range = [\"10.10.0.100\", \"10.10.0.200\"]
         Config::parse(&rr).unwrap().check().unwrap();
         // old configs (no policy section) still parse — serde default
         Config::parse(base).unwrap().check().unwrap();
+    }
+
+    #[test]
+    fn bgpd_v6_and_completion_checks() {
+        // v0.11.1: valid_ip46 accepts both families, rejects garbage
+        assert!(valid_ip46("2001:db8::10"));
+        assert!(valid_ip46("203.0.113.10"));
+        assert!(valid_ip46("::ffff:203.0.113.10"));
+        assert!(!valid_ip46("banana"));
+        assert!(!valid_ip46("2001:db8::%zone0"));
+        assert!(!valid_ip46("1.2.3.4:5.6.7.8"));
+
+        let base = "[bgpd]\nenabled = false\nrouter_id = \"192.0.2.1\"\nlocal_as = 65000\n";
+        // IPv6 neighbor + v6 local address passes
+        let t = format!(
+            "{}[[bgpd.neighbors]]\nremote = \"2001:db8::10\"\nremote_as = 65010\nlocal_address = \"2001:db8::1\"\n",
+            base
+        );
+        Config::parse(&t).unwrap().check().unwrap();
+        // bad v6 neighbor rejected
+        let t = format!("{}[[bgpd.neighbors]]\nremote = \"2001:db8::zz\"\nremote_as = 65010\n", base);
+        assert!(Config::parse(&t).unwrap().check().is_err());
+        // md5 both forms set -> rejected
+        let t = format!(
+            "{}[[bgpd.neighbors]]\nremote = \"1.2.3.4\"\nremote_as = 1\nmd5_key_file = \"/var/omnid/secrets/k\"\nmd5_password_file = \"/var/omnid/secrets/p\"\n",
+            base
+        );
+        let err = Config::parse(&t).unwrap().check().unwrap_err();
+        assert!(err.contains("exactly one of md5_key_file / md5_password_file"), "got: {}", err);
+        // password form alone passes (path-only check at load)
+        let t = format!(
+            "{}[[bgpd.neighbors]]\nremote = \"1.2.3.4\"\nremote_as = 1\nmd5_password_file = \"/var/omnid/secrets/p\"\n",
+            base
+        );
+        Config::parse(&t).unwrap().check().unwrap();
+        // cluster_id: bad IPv4, and without route_reflector -> both rejected
+        let t = format!(
+            "{}[[bgpd.neighbors]]\nremote = \"1.2.3.4\"\nremote_as = 1\ncluster_id = \"not-an-ip\"\nroute_reflector = true\n",
+            base
+        );
+        assert!(Config::parse(&t).unwrap().check().is_err());
+        let t = format!(
+            "{}[[bgpd.neighbors]]\nremote = \"1.2.3.4\"\nremote_as = 1\ncluster_id = \"192.0.2.99\"\n",
+            base
+        );
+        let err = Config::parse(&t).unwrap().check().unwrap_err();
+        assert!(err.contains("cluster_id is only meaningful"), "got: {}", err);
+        // neighbor extras: valid clauses pass, owned clause rejected
+        let t = format!(
+            "{}[[bgpd.neighbors]]\nremote = \"1.2.3.4\"\nremote_as = 1\nextra = [\"max-prefix 1000 restart 5\", \"announce IPv4 unicast\"]\n",
+            base
+        );
+        Config::parse(&t).unwrap().check().unwrap();
+        let t = format!(
+            "{}[[bgpd.neighbors]]\nremote = \"1.2.3.4\"\nremote_as = 1\nextra = [\"remote-as 1\"]\n",
+            base
+        );
+        let err = Config::parse(&t).unwrap().check().unwrap_err();
+        assert!(err.contains("bgpd.neighbors[0].extra[0]"), "got: {}", err);
+        // extras can carry per-neighbor filter rules (bgpd.conf(5)
+        // NEIGHBORS), but never md5sig
+        let t = format!(
+            "{}[[bgpd.neighbors]]\nremote = \"1.2.3.4\"\nremote_as = 1\nextra = [\"allow from any\"]\n",
+            base
+        );
+        Config::parse(&t).unwrap().check().unwrap();
+        let t = format!(
+            "{}[[bgpd.neighbors]]\nremote = \"1.2.3.4\"\nremote_as = 1\nextra = [\"tcp md5sig key deadbeef\"]\n",
+            base
+        );
+        assert!(Config::parse(&t).unwrap().check().is_err());
+    }
+
+    #[test]
+    fn md5_password_content_validation() {
+        // The secret-store PATH rule is enforced by read_secret_file
+        // (strictly /var/omnid/secrets — already covered by the
+        // secret-store tests); here the CONTENT rules:
+        assert!(valid_md5_password("mekmitasdigoat").is_ok());
+        // hex is also a legal password (it is just a passphrase)
+        assert!(valid_md5_password("deadbeefcafe0102").is_ok());
+        // quote smuggling rejected (emitted inside a quoted string)
+        assert!(valid_md5_password("goat\"junk").is_err());
+        assert!(valid_md5_password("back\\slash").is_err());
+        // too long (RFC 2385 bound) and empty
+        assert!(valid_md5_password(&"x".repeat(81)).is_err());
+        assert_eq!(valid_md5_password(&"x".repeat(80)), Ok(()));
+        assert!(valid_md5_password("").is_err());
+        // non-printable rejected
+        assert!(valid_md5_password("with space").is_err());
     }
 }

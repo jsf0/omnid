@@ -1456,6 +1456,90 @@ pgrep -x bgpd >/dev/null && bad "bgpd running after T31 unmanage" || ok "bgpd st
 rm -f /var/run/bgpd.sock.0
 
 echo
+echo "== T32: bgpd completion (v0.11.1: v6 neighbors, md5 password form, cluster ID, neighbor extras, rotation reset) =="
+echo sekritgoat99 | $OMNID secret set bgp-md5.pw >/dev/null
+cat > $TDIR/cbgp6.toml <<'EOF'
+[firewall]
+rules = ["pass out keep state"]
+
+[bgpd]
+enabled = true
+router_id = "192.0.2.1"
+local_as = 65000
+networks = ["203.0.113.0/24"]
+
+[[bgpd.neighbors]]
+remote = "2001:db8::10"
+remote_as = 65010
+extra = ["max-prefix 1000 restart 5", "announce IPv4 unicast"]
+
+[[bgpd.neighbors]]
+remote = "198.51.100.7"
+remote_as = 65000
+local_address = "192.0.2.1"
+route_reflector = true
+cluster_id = "192.0.2.99"
+md5_password_file = "/var/omnid/secrets/bgp-md5.pw"
+EOF
+$OMNID load $TDIR/cbgp6.toml >/dev/null && $OMNID commit --comment "T32 completion" >/dev/null \
+    && ok "commit with v6 neighbor + password + cluster id + extras ok" || bad "T32 commit failed"
+pgrep -x bgpd >/dev/null && ok "bgpd running on the v0.11.1 config" || bad "bgpd not running after T32"
+ART=/var/omnid/artifacts/bgpd.conf
+grep -q "neighbor 2001:db8::10 {" $ART && ok "IPv6 neighbor block present" || bad "IPv6 neighbor missing"
+grep -q "	max-prefix 1000 restart 5" $ART && ok "neighbor extra clause present" || bad "neighbor extra missing"
+grep -q "	route-reflector 192.0.2.99" $ART && ok "route-reflector cluster ID present" || bad "cluster ID missing"
+grep -q 'tcp md5sig password "sekritgoat99"' $ART && ok "md5 password form in artifact" || bad "md5 password form missing"
+if grep -q sekritgoat99 /var/omnid/committed.conf; then
+    bad "md5 password leaked into the config blob"
+else
+    ok "md5 password absent from the config blob (reference only)"
+fi
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "bgpd drift   : false" && ok "audit clean with v0.11.1 config" || bad "bgpd drift after T32 commit ($AUD)"
+
+# md5 rotation via the SECRET FILE (config unchanged): audit --fix
+# re-deploys, the adapter detects the changed artifact clause, reloads
+# and RESETS the affected session (bgpctl(8): md5sig changes only take
+# effect when the session is reset). The reset attempt is observable in
+# /var/log/messages (daemon.notice).
+echo newgoat77 | $OMNID secret set bgp-md5.pw >/dev/null
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "bgpd drift   : true" && ok "artifact drift detected after secret rotation" || bad "rotation drift not detected ($AUD)"
+$OMNID audit --fix >/dev/null \
+    && ok "audit --fix re-deployed the rotated key" || bad "audit --fix failed after rotation"
+grep -q 'tcp md5sig password "newgoat77"' $ART && ok "artifact carries the rotated password" || bad "artifact still has the old password"
+sleep 2
+if grep -q "md5 changed for 198.51.100.7; session reset" /var/log/messages; then
+    ok "md5 rotation triggered the bgpctl session reset"
+elif grep -q "md5 changed for 198.51.100.7" /var/log/messages; then
+    bad "rotation detected but reset FAILED (see messages)"
+else
+    bad "no rotation reset attempt logged"
+fi
+AUD=$($OMNID audit)
+echo "$AUD" | grep -q "bgpd drift   : false" && ok "audit clean after rotation fix" || bad "bgpd drift after rotation fix ($AUD)"
+
+# negatives (model, load-time)
+sed 's/extra = \["max-prefix 1000 restart 5", "announce IPv4 unicast"\]/extra = ["remote-as 1"]/' \
+    $TDIR/cbgp6.toml > $TDIR/cbgp7.toml
+$OMNID load $TDIR/cbgp7.toml >/dev/null 2>&1 \
+    && bad "owned clause in neighbor extras accepted" || ok "owned clause in extras rejected at load"
+sed '/^route_reflector = true$/d' $TDIR/cbgp6.toml > $TDIR/cbgp8.toml
+$OMNID load $TDIR/cbgp8.toml >/dev/null 2>&1 \
+    && bad "cluster_id without route_reflector accepted" || ok "cluster_id without route_reflector rejected at load"
+sed 's/md5_password_file = "\/var\/omnid\/secrets\/bgp-md5.pw"/md5_password_file = "\/var\/omnid\/secrets\/bgp-md5.pw"\nmd5_key_file = "\/var\/omnid\/secrets\/bgp-md5.key"/' \
+    $TDIR/cbgp6.toml > $TDIR/cbgp9.toml
+$OMNID load $TDIR/cbgp9.toml >/dev/null 2>&1 \
+    && bad "both md5 forms accepted" || ok "both md5 forms rejected at load"
+
+# teardown: unmanage bgpd again
+$OMNID load $TDIR/cbg5.toml >/dev/null && $OMNID commit --comment "T32 teardown" >/dev/null \
+    && ok "T32 teardown commit ok" || bad "T32 teardown failed"
+pgrep -x bgpd >/dev/null && bad "bgpd running after T32 unmanage" || ok "bgpd stopped after T32 unmanage"
+$OMNID secret rm bgp-md5.pw >/dev/null
+rm -f /var/run/bgpd.sock.0
+
+echo
 echo "== summary =="
 echo "PASS: $PASS  FAIL: $FAIL"
 echo

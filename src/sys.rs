@@ -451,6 +451,14 @@ pub fn harden_parent() -> Result<(), String> {
             // just these two entries; unix-socket bind needs no
             // /var/run unveil.
             ("/usr/sbin/bgpd", "rx"),
+            // v0.11.1: bgpctl (neighbor session reset after md5
+            // rotation) plus the bgpd control socket it connects to
+            // (file-level, name-matched like resolv.conf — connect(2)
+            // to a unix socket resolves the path through the veil;
+            // the socket is recreated by bgpd on every start, and a
+            // stale node from an unclean stop is unlinked then).
+            ("/usr/sbin/bgpctl", "rx"),
+            ("/var/run/bgpd.sock.0", "rw"),
             ("/var/bgpd", "r"),
             ("/usr/bin/pgrep", "rx"),
             ("/usr/bin/pkill", "rx"),

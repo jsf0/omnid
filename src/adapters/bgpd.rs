@@ -33,7 +33,7 @@
 //! running without the chroot dir would silently degrade its own
 //! sandbox, so validate() fails closed when it is missing.
 
-use crate::model::{resolve_md5_key, BgpdCfg, BgpdNeighbor, Config};
+use crate::model::{BgpdCfg, BgpdNeighbor, Config};
 use crate::ops;
 use crate::sys;
 use serde_json::{json, Value};
@@ -53,7 +53,7 @@ pub fn valid_md5_content(v: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn emit_neighbor(n: &BgpdNeighbor, md5: Option<&str>) -> String {
+fn emit_neighbor(n: &BgpdNeighbor, md5_clause: Option<&str>) -> String {
     let mut s = format!("\nneighbor {} {{\n", n.remote);
     s.push_str(&format!("\tremote-as {}\n", n.remote_as));
     if let Some(d) = &n.description {
@@ -68,11 +68,20 @@ fn emit_neighbor(n: &BgpdNeighbor, md5: Option<&str>) -> String {
     if n.route_reflector {
         // bgpd.conf(5): "Act as an RFC 4456 route-reflector for this
         // neighbor. An optional cluster ID can be specified; otherwise
-        // the BGP ID will be used." Cluster ID stays unmodeled.
-        s.push_str("\troute-reflector\n");
+        // the BGP ID will be used."
+        match &n.cluster_id {
+            Some(cid) => s.push_str(&format!("\troute-reflector {}\n", cid)),
+            None => s.push_str("\troute-reflector\n"),
+        }
     }
-    if let Some(k) = md5 {
-        s.push_str(&format!("\ttcp md5sig key \"{}\"\n", k));
+    if let Some(c) = md5_clause {
+        s.push_str(&format!("\t{}\n", c));
+    }
+    // v0.11.1: raw neighbor-block clauses (max-prefix, announce, ...),
+    // validated at load time (model::bgpd_neighbor_extra_check) and
+    // gated by `bgpd -n`.
+    for e in &n.extra {
+        s.push_str(&format!("\t{}\n", e));
     }
     s.push_str("}\n");
     s
@@ -104,11 +113,16 @@ pub fn generate(cfg: &Config) -> Result<String, String> {
     s.push_str(&format!("router-id {}\n", b.router_id));
     s.push_str(&format!("fib-update {}\n", if b.fib_update { "yes" } else { "no" }));
     for n in &b.neighbors {
-        let md5 = match &n.md5_key_file {
-            Some(f) => Some(resolve_md5_key(f)?),
-            None => None,
+        let md5_clause = match (&n.md5_key_file, &n.md5_password_file) {
+            // bgpd.conf(5): "The shared secret can either be given as
+            // a password or hexadecimal key." Resolution is fail-closed
+            // (unreadable/invalid secret fails generation, hence the
+            // commit); the literal lives only in the 0600 artifact.
+            (Some(f), None) => Some(format!("tcp md5sig key \"{}\"", crate::model::resolve_md5_key(f)?)),
+            (None, Some(f)) => Some(format!("tcp md5sig password \"{}\"", crate::model::resolve_md5_password(f)?)),
+            _ => None,
         };
-        s.push_str(&emit_neighbor(n, md5.as_deref()));
+        s.push_str(&emit_neighbor(n, md5_clause.as_deref()));
     }
     for p in &b.networks {
         s.push_str(&format!("\nnetwork {}\n", p));
@@ -210,6 +224,41 @@ fn reload_service() -> Result<(), String> {
     Ok(())
 }
 
+/// The `tcp md5sig ...` clause inside the `neighbor <addr> { ... }`
+/// block of a generated artifact, if any. Used to detect key
+/// rotations: the artifact carries the literal, so comparing the
+/// clause between the old and new artifact text is the one signal
+/// that catches BOTH a config change AND a secret-file rotation
+/// picked up by `audit --fix` (where old config == new config but
+/// the file content changed).
+fn md5_clause_of(text: &str, addr: &str) -> Option<String> {
+    let header = format!("neighbor {} {{", addr);
+    let mut in_block = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if !in_block {
+            if t == header {
+                in_block = true;
+            }
+        } else if t == "}" {
+            return None;
+        } else if t.starts_with("tcp md5sig ") {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+/// Neighbors whose md5 clause differs between the old and new
+/// artifact (rotation, key added, key removed, form change).
+fn changed_md5_peers(old_text: &str, new_text: &str, b: &BgpdCfg) -> Vec<String> {
+    b.neighbors
+        .iter()
+        .filter(|n| md5_clause_of(old_text, &n.remote) != md5_clause_of(new_text, &n.remote))
+        .map(|n| n.remote.clone())
+        .collect()
+}
+
 /// Apply: write the artifact, converge the service. A config change
 /// on a running daemon is a SIGHUP RELOAD — sessions survive.
 pub fn apply(cfg: &Config, old: &Config, boot_artifact: &Path) -> Result<(), String> {
@@ -237,6 +286,37 @@ pub fn apply(cfg: &Config, old: &Config, boot_artifact: &Path) -> Result<(), Str
                     // RELOAD, not restart: established sessions and
                     // learned routes survive the config change.
                     reload_service()?;
+                    // v0.11.1: bgpctl(8) reload — "Changes to the
+                    // following neighbor options in bgpd.conf(5) only
+                    // take effect when the session is reset: ipsec
+                    // and tcp md5sig." A reload reconfigures bgpd but
+                    // an ESTABLISHED session keeps signing with the
+                    // old key, so reset the affected sessions via
+                    // `bgpctl neighbor <peer> clear`. Best-effort: a
+                    // failed clear is logged, not fatal — the session
+                    // drops on its own at the next signed segment
+                    // either way, and nothing else about the applied
+                    // config is wrong.
+                    for peer in changed_md5_peers(&current, &text, b) {
+                        match ops::get().bgpd_neighbor_reset(&peer) {
+                            Ok((0, _, _)) => {
+                                sys::syslog(5, &format!("bgpd: md5 changed for {}; session reset", peer));
+                            }
+                            Ok((code, out, e)) => {
+                                let mut detail = e.trim().to_string();
+                                if detail.is_empty() {
+                                    detail = out.trim().to_string();
+                                }
+                                sys::syslog(
+                                    4,
+                                    &format!("bgpd: md5 changed for {} but session reset failed (exit {}: {})", peer, code, detail),
+                                );
+                            }
+                            Err(e) => {
+                                sys::syslog(4, &format!("bgpd: md5 changed for {} but session reset failed: {}", peer, e));
+                            }
+                        }
+                    }
                 }
             } else if is_running {
                 stop_service()?;
@@ -379,6 +459,81 @@ mod tests {
     }
 
     #[test]
+    fn generates_v6_password_cluster_extra() {
+        // v0.11.1: IPv6 neighbor, md5 password form, route-reflector
+        // cluster ID, and raw neighbor clauses.
+        let t = "[bgpd]\nenabled = true\nrouter_id = \"192.0.2.1\"\nlocal_as = 65000\n\
+                  [[bgpd.neighbors]]\nremote = \"2001:db8::10\"\nremote_as = 65010\n\
+                  extra = [\"max-prefix 1000 restart 5\", \"allow from any\"]\n\
+                  [[bgpd.neighbors]]\nremote = \"198.51.100.7\"\nremote_as = 65000\nlocal_address = \"192.0.2.1\"\n\
+                  route_reflector = true\ncluster_id = \"192.0.2.99\"\n";
+        let cfg = Config::parse(t).unwrap();
+        cfg.check().unwrap();
+        let text = generate(&cfg).unwrap();
+        assert!(text.contains("neighbor 2001:db8::10 {\n"));
+        assert!(text.contains("\tmax-prefix 1000 restart 5\n"));
+        assert!(text.contains("\tallow from any\n"));
+        assert!(text.contains("\troute-reflector 192.0.2.99\n"));
+        // the password CLAUSE emission (content resolution itself is
+        // covered by the model tests — resolve paths must live under
+        // /var/omnid/secrets, so it is not unit-testable from tmp)
+        let n = BgpdNeighbor {
+            remote: "2001:db8::10".into(),
+            remote_as: 65010,
+            description: None,
+            md5_key_file: None,
+            md5_password_file: None,
+            multihop: None,
+            local_address: None,
+            route_reflector: false,
+            cluster_id: None,
+            extra: Vec::new(),
+        };
+        let block = emit_neighbor(&n, Some("tcp md5sig password \"mekmitasdigoat\""));
+        assert!(block.contains("\ttcp md5sig password \"mekmitasdigoat\"\n"));
+    }
+
+    #[test]
+    fn md5_rotation_detection_from_artifacts() {
+        // v0.11.1: changed_md5_peers must detect a rotated key from the
+        // artifact delta — the signal that also catches secret-file
+        // rotation picked up by `audit --fix` (old config == new
+        // config, but the artifact literal changed).
+        let b = BgpdCfg {
+            enabled: true,
+            router_id: "192.0.2.1".into(),
+            local_as: 65000,
+            fib_update: true,
+            neighbors: vec![BgpdNeighbor {
+                remote: "203.0.113.10".into(),
+                remote_as: 65010,
+                description: None,
+                md5_key_file: None,
+                md5_password_file: None,
+                multihop: None,
+                local_address: None,
+                route_reflector: false,
+                cluster_id: None,
+                extra: Vec::new(),
+            }],
+            networks: vec![],
+            policy: Default::default(),
+        };
+        let old_art = "AS 65000\n\nneighbor 203.0.113.10 {\n\tremote-as 65010\n\ttcp md5sig key \"deadbeefcafe0102\"\n}\n";
+        let new_art = "AS 65000\n\nneighbor 203.0.113.10 {\n\tremote-as 65010\n\ttcp md5sig key \"deadbeefcafe9911\"\n}\n";
+        assert_eq!(changed_md5_peers(old_art, new_art, &b), vec!["203.0.113.10".to_string()]);
+        // unchanged clause -> no reset
+        assert!(changed_md5_peers(old_art, old_art, &b).is_empty());
+        // key removed -> reset
+        let nokey_art = "AS 65000\n\nneighbor 203.0.113.10 {\n\tremote-as 65010\n}\n";
+        assert_eq!(changed_md5_peers(old_art, nokey_art, &b), vec!["203.0.113.10".to_string()]);
+        // an unrelated neighbor block with the same clause must not
+        // mark the tracked peer (its own clause is unchanged)
+        let other_art = "AS 65000\n\nneighbor 203.0.113.10 {\n\tremote-as 65010\n\ttcp md5sig key \"deadbeefcafe0102\"\n}\n\nneighbor 203.0.113.99 {\n\tremote-as 65010\n\ttcp md5sig key \"deadbeefcafe0102\"\n}\n";
+        assert!(changed_md5_peers(old_art, other_art, &b).is_empty());
+    }
+
+    #[test]
     fn md5_content_is_hex_only() {
         assert!(valid_md5_content("deadbeefcafe0102").is_ok());
         assert!(valid_md5_content("ABCDE").is_err()); // odd length
@@ -392,11 +547,14 @@ mod tests {
             remote_as: 65010,
             description: None,
             md5_key_file: None,
+            md5_password_file: None,
             multihop: None,
             local_address: None,
             route_reflector: false,
+            cluster_id: None,
+            extra: Vec::new(),
         };
-        let block = emit_neighbor(&n, Some("deadbeefcafe0102"));
+        let block = emit_neighbor(&n, Some("tcp md5sig key \"deadbeefcafe0102\""));
         assert!(block.contains("\ttcp md5sig key \"deadbeefcafe0102\"\n"));
     }
 

@@ -370,16 +370,22 @@ routes -> pf -> dhcpd** (v0.4).
   neighbor route would ever be accepted; bgpd's default-deny still
   covers everything else (no accidental transit by omission).
   CAVEAT from bgpd.conf(5): "After changing keys, a session
-  needs to be reset to use the new keys" — a reload reconfigures
-  bgpd, but an ESTABLISHED session keeps running on the old key until
-  it is reset. A deliberate md5 rotation should therefore be
-  followed by a session reset (bgpctl, or a bgpd restart) once the
-  reload has landed; teaching the adapter to detect md5-content
-  changes and reset affected sessions is future work. The
-  `tcp md5sig password <secret>` form (any passphrase — bgpd.conf(5))
-  exists alongside the hex `key` form omnid currently emits; the
-  password form is the friendlier secret-store shape and a natural
-  addition.
+  needs to be reset to use the new keys" — HANDLED since v0.11.1:
+  after a reload, the adapter diffs the md5 clause per neighbor
+  between the old and new artifact (the one signal that catches
+  both a config change AND a secret-file rotation picked up by
+  `audit --fix`, where old config == new config) and resets the
+  affected sessions with `bgpctl neighbor <peer> clear` (bgpctl(8):
+  "Stop and restart the BGP session"; and "Changes to the following
+  neighbor options ... only take effect when the session is reset:
+  ipsec and tcp md5sig"). The reset is best-effort and logged, not
+  fatal — the established session drops on its own at the next
+  signed segment either way. bgpctl is exec'd from the parent
+  (BGPCTL rx in the veil, /var/run/bgpd.sock.0 rw name-matched);
+  it self-pledges to a subset of the parent's set. The
+  `tcp md5sig password <secret>` form shipped in v0.11.1 as
+  `md5_password_file` (any passphrase; exactly-one-of with the hex
+  `md5_key_file`).
 - **Raw policy surface** (`[bgpd.policy]`, v0.11): operator-authored
   `defines` (prefix-set/as-set/origin-set/roa-set/rtr blocks — the
   bgpd.conf(5) MACROS AND SETS and top-level statements) and `rules`
@@ -411,10 +417,25 @@ routes -> pf -> dhcpd** (v0.4).
   - single-line, printable ASCII, 1..=512 bytes, no comments
     (clean load-time errors, the audit M9 rule).
   Also in v0.11: `route_reflector = true` on a neighbor emits the
-  RFC 4456 `route-reflector` clause (the optional cluster-ID variant
-  stays unmodeled — the BGP ID is used, per bgpd.conf(5)). Still
-  unmodeled: IPv6 neighbors (needs v6 address parsing in the model)
-  and the md5-rotation session reset above.
+  RFC 4456 `route-reflector` clause (iBGP-only per bgpd; the
+  optional cluster ID is `cluster_id = "<IPv4>"`, bgpd.conf(5):
+  "An optional cluster ID can be specified; otherwise the BGP ID
+  will be used"). v0.11.1 completes the neighbor model:
+  - **IPv6 neighbors**: `remote` and `local_address` accept IPv4 or
+    IPv6 (strict std-parser literals; bgpd(8) takes both).
+  - **`md5_password_file`**: the `tcp md5sig password` secret form
+    (any printable passphrase, RFC 2385-bounded; exactly-one-of with
+    the hex `md5_key_file`).
+  - **`extra = [...]`**: raw neighbor-block clauses — the long tail
+    of bgpd neighbor options (max-prefix, announce, holdtime,
+    add-path, per-neighbor allow/deny/match filter rules). Same
+    lexeme discipline as [bgpd.policy]; clauses owned by the typed
+    fields (remote-as, descr, local-address, multihop,
+    route-reflector) and any md5sig secret are rejected at load
+    time; `bgpd -n` is the gate. With this, every construct in
+    bgpd.conf(5) is expressible: typed clauses for the common
+    fields, `extra` for the rest of the neighbor language, and
+    `[bgpd.policy]` for sets and the filter.
 - **Kernel sysctls** (`[sysctl]`, v0.6; arbitrary entries since
   v0.6.1): any knob sysctl(8) can resolve — `hw.setperf`,
   `kern.somaxconn`, `net.inet.tcp.keepidle`, string knobs like

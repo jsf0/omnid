@@ -17,12 +17,14 @@ reservations, with service control), **DNS forwarder** (unbound:
 listen ACLs, upstream forwarders — plain UDP or DNS-over-TLS with
 per-forwarder certificate names, DNSSEC validation, static LAN
 records, with service
-control), **BGP daemon** (bgpd: router-id/AS, neighbors with
-multihop/local-address, route-reflector and secret-store TCP-MD5
-keys, originated networks, plus a raw policy surface —
+control), **BGP daemon** (bgpd: router-id/AS, neighbors — IPv4 or
+IPv6 — with multihop/local-address, route-reflector with cluster
+ID, secret-store TCP-MD5 keys in hex or password form, and raw
+neighbor clauses; originated networks; a raw policy surface —
 `[bgpd.policy]` defines and filter rules, `bgpd -n` gated, merged
-after the generated defaults under last-match-wins — config changes
-apply by SIGHUP reload, sessions survive), **a managed secret store** (`omnid secret set/ls/rm`;
+after the generated defaults under last-match-wins; md5 rotations
+auto-reset the affected sessions via bgpctl — config changes apply
+by SIGHUP reload, sessions survive), **a managed secret store** (`omnid secret set/ls/rm`;
 0600 files under /var/omnid/secrets referenced as
 `private_key_file` / `preshared_key_file` / `wpakey_file`, so key
 material never enters the config blob or the transaction history),

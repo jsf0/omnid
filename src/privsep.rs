@@ -25,6 +25,7 @@ pub const PKILL: &str = "/usr/bin/pkill";
 pub const UNBOUND: &str = "/usr/sbin/unbound";
 pub const UNBOUNDCHECKCONF: &str = "/usr/sbin/unbound-checkconf";
 pub const BGPD: &str = "/usr/sbin/bgpd";
+pub const BGPCTL: &str = "/usr/sbin/bgpctl";
 
 /// Privileged operations the child may request. Typed, closed set —
 /// adding privileged surface requires adding a variant here, which is
@@ -123,6 +124,12 @@ pub enum PrivReq {
     /// bgpd running on the OLD config (its own fail-safe), which
     /// verify would then catch.
     BgpdReload,
+    /// Reset one neighbor's session: `bgpctl neighbor <peer> clear`
+    /// ("Stop and restart the BGP session", bgpctl(8)). Needed after
+    /// a TCP-MD5 key change — bgpctl(8): "Changes to the following
+    /// neighbor options in bgpd.conf(5) only take effect when the
+    /// session is reset: ipsec and tcp md5sig." (v0.11.1)
+    BgpdNeighborReset { peer: String },
     // ---- v0.6: sysctl, dhcp ifaces, wireless, resolver ----
     /// Set a kernel sysctl. Served by the unpledged sysctl-setter,
     /// which execs sysctl(8) with a single `name=value` argv — see
@@ -393,6 +400,12 @@ pub fn validate(req: &PrivReq) -> Result<(), String> {
         UnboundRunning | UnboundStop | UnboundStart => Ok(()),
         BgpdTest { path } => valid_path(path),
         BgpdRunning | BgpdStop | BgpdStart | BgpdReload => Ok(()),
+        BgpdNeighborReset { peer } => {
+            if !crate::model::valid_ip46(peer) {
+                return Err(format!("bad peer address {:?}", peer));
+            }
+            Ok(())
+        }
         SysctlSet { name, value } => {
             valid_sysctl_name(name)?;
             valid_sysctl_value(value)
@@ -551,6 +564,15 @@ pub fn dispatch(req: PrivReq, uid: u32, gid: u32) -> PrivRsp {
             // pkill -HUP -x bgpd: exit 0 = signaled, 1 = no process
             // (died in between; verify catches the state mismatch).
             run(PKILL, vec!["-HUP".into(), "-x".into(), "bgpd".into()])
+        }
+        // bgpctl neighbor <peer> clear: "Stop and restart the BGP
+        // session to the specified neighbor" (bgpctl(8)). bgpctl
+        // self-pledges ("stdio rpath wpath cpath unix inet dns",
+        // then tighter) — a subset of this process's set, so it runs
+        // directly; the control socket is /var/run/bgpd.sock.0,
+        // unveiled below (file-level, name-matched).
+        BgpdNeighborReset { peer } => {
+            run(BGPCTL, vec!["neighbor".into(), peer, "clear".into()])
         }
         SysctlShow { .. } | SysctlSet { .. } => PrivRsp::Error {
             detail: "sysctl requests are served by the sysctl-setter, not this dispatch".to_string(),

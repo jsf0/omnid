@@ -667,6 +667,18 @@ fn dispatch(req: Value, store: &Store) -> Value {
         "confirm" => txn::confirm(store),
         "rollback" => txn::rollback(store, req.get("n").and_then(|v| v.as_u64())),
         "check" => txn::check(store),
+        // v0.13.5 (gNMI northbound): the committed + candidate blobs
+        // for the gateway's Get(/config) surface — EMBEDDED secret
+        // values are redacted (same rules as diff): reads must never
+        // disclose values; pushes carry them through the root-only
+        // transport into `load`, which never echoes content.
+        "config" => {
+            let committed = store.read_committed().unwrap_or_default();
+            let candidate = store.read_candidate().unwrap_or_default();
+            json!({"ok": true,
+                   "committed": txn::redact_secrets(&committed),
+                   "candidate": txn::redact_secrets(&candidate)})
+        }
         "diff" => txn::diff(store),
         "status" => txn::status(store),
         "history" => txn::history(store),

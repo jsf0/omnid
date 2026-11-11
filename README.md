@@ -279,12 +279,45 @@ datagram arrived at a remote collector, facility daemon):
        # root crontab — daily 03:30, mail only on drift/repair
        30 3 * * * /usr/local/bin/omnid audit --fix --quiet
 
+## gNMI northbound (omnid-gnmi)
+
+`omnid-gnmi` is a SEPARATE gateway process speaking the canonical
+openconfig/gnmi proto (Capabilities/Get/Set/Subscribe, JSON
+encoding) — the fat gRPC stack deliberately stays out of the pledged,
+network-silent daemon. The gateway talks to the daemon over the
+root-only control socket (the same JSON protocol as the CLI), pledges
+itself ("stdio unix inet proc"), unveils nothing but the socket, and
+binds 127.0.0.1:57400 by default. Remote automation reaches it
+through `ssh -L 57400:127.0.0.1:57400` (the v1 surface is plaintext;
+TLS is future work — the tunnel is the transport).
+
+The schema is the omnid-native path tree (vendor-defined; omnid does
+not pretend to be OpenConfig-complete):
+
+    gnmic -a 127.0.0.1:57400 --insecure capabilities
+    gnmic -a ... get --path /status
+    gnmic -a ... get --path /config          # secret-redacted reads
+    gnmic -a ... get --path /log/50
+    gnmic -a ... subscribe --path /events --mode once
+    gnmic -a ... set --update-path /config --update-file edge.toml
+
+**Set maps to `load` + `commit --confirm N`** (default 300s): a push
+lands with omnid's native revert-on-lockout — if the pushed config
+breaks your management path, it rolls back automatically. This is
+the reason the gateway exists: programmatic pushes with the safety
+net built in. Reads never disclose secret values (embedded keys are
+redacted at the op layer).
+
+Enable: `rcctl enable omnidgnmi` (after install.sh; not started at
+boot by default). Proto bindings are vendored — target hosts never
+need protoc (see gateway/README-gnmi.md).
+
 ## Tests
 
 - `cargo test` — unit tests (crypto RFC 7748 vectors, model, store,
   adapters, privsep validators)
 - `tests/integration.sh` — root integration suite on a live pf system
-  (374 assertions); independently verifies via `pfctl`, `ifconfig`,
+  (381 assertions); independently verifies via `pfctl`, `ifconfig`,
   `route`, `sysctl` and `pgrep` that every claim holds — including
   end-to-end WireGuard key agreement against the wg(4) driver,
   interface-route renumber convergence, dhcpd works-or-reverts, unbound

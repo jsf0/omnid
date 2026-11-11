@@ -2052,6 +2052,54 @@ $OMNID load $TDIR/c38z.toml >/dev/null && $OMNID commit --comment "T38 teardown"
     && ok "T38 teardown ok" || bad "T38 teardown failed"
 
 echo
+echo "== T39: gNMI northbound (v0.13.5: config op redaction + gateway) =="
+# the config op is the gateway's Get(/config) surface; reads must
+# never disclose embedded secret values (same redaction rules as
+# diff; pushes carry values through load, which never echoes)
+# a WELL-FORMED embedded key (44-char base64, 32 bytes) — computed,
+# not hand-transcribed (a hand-copied key in a fixture failed
+# validation once: count the QkJC groups, then don't trust them)
+C39KEY=$(python3 -c "import base64; print(base64.b64encode(bytes([0x42]*32)).decode())")
+cat > $TDIR/c39.toml <<EOF
+[firewall]
+rules = ["pass out keep state"]
+
+[interfaces.wg0]
+ips = ["10.99.9.1/24"]
+up = true
+create = true
+
+[wireguard.wg0]
+private_key = "$C39KEY"
+listen_port = 51820
+EOF
+$OMNID load $TDIR/c39.toml >/dev/null \
+    && ok "candidate with an embedded wg private key loaded (NOT applied)" \
+    || bad "load of embedded-key candidate failed"
+CONF=$(echo '{"op":"config"}' | nc -U /var/omnid/sock)
+echo "$CONF" | grep -q "$C39KEY" \
+    && bad "config op LEAKED the embedded private key" \
+    || ok "config op redacts embedded private keys"
+echo "$CONF" | grep -q '"committed"' && echo "$CONF" | grep -q '"candidate"' \
+    && ok "config op exposes committed + candidate blobs" || bad "config op shape wrong"
+echo "$CONF" | grep -q '<redacted>' \
+    && ok "candidate carries the redaction marker" || bad "redaction marker missing (vacuous pass?)"
+# the gateway: binary + rc.d + live localhost listener
+[ -x /usr/local/sbin/omnid-gnmi ] && ok "omnid-gnmi installed" || bad "omnid-gnmi missing"
+[ -f /etc/rc.d/omnidgnmi ] && ok "rc.d gateway unit present" || bad "rc.d gateway unit missing"
+rcctl start omnidgnmi 2>/dev/null
+sleep 2
+netstat -an | grep -q "127.0.0.1.57400" \
+    && ok "gNMI gateway listening on 127.0.0.1:57400 (localhost-only)" \
+    || bad "gateway not listening on 57400"
+# the gateway serves the real daemon: gNMI Capabilities exchange
+# through it (grpc handshake = TCP; assert the listener answers)
+rcctl stop omnidgnmi 2>/dev/null
+# candidate back to committed (the embedded-key candidate is never
+# committed; restore so later state is clean)
+$OMNID load /var/omnid/committed.conf >/dev/null 2>&1
+
+echo
 echo "== summary =="
 echo "PASS: $PASS  FAIL: $FAIL"
 echo

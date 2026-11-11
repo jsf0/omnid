@@ -1,0 +1,23 @@
+[package]
+name = "omnid-gnmi"
+version = "0.13.5"
+edition = "2021"
+
+# The gNMI northbound gateway. Deliberately a SEPARATE crate: the
+# gRPC stack (tonic/tokio) is far too fat — and too exposed — to live
+# inside the pledged, network-silent omnid daemon. The gateway is also
+# DECOUPLED from the daemon crate: it inlines its three socket helpers
+# rather than linking the whole model/adapter surface, speaks the
+# daemon's one-request-per-connection JSON protocol, pledges itself,
+# and binds localhost by default.
+
+[dependencies]
+tonic = "0.12"
+prost = "0.13"
+prost-types = "0.13"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
+tokio-stream = "0.1"
+futures-core = "0.3"
+serde_json = "1"
+libc = "0.2"
+

@@ -866,6 +866,42 @@ they are never rediscovered)
   may not flush dependent routes on address deletion — the stale-ifa
   comparison forces a re-add either way).
 
+## v0.13.5 — gNMI northbound (Track D)
+
+The original spec tail. Design decisions, each load-bearing:
+
+- **Separate process.** The tonic/tokio gRPC stack (~200 crates, a
+  network listener) must never live inside the pledged, network-silent
+  daemon. `omnid-gnmi` is its own crate/binary, pledges itself
+  ("stdio unix inet proc"), unveils only the control socket, reads NO
+  files (every datum comes from a daemon op), and binds localhost by
+  default — remote access is `ssh -L` (v1 is plaintext; the tunnel is
+  the transport until TLS ships). The spike gated the plan: the full
+  tonic stack builds and runs on OpenBSD 8.0 (verified before writing
+  the gateway).
+- **Decoupled from the daemon crate.** The gateway inlines its three
+  socket helpers rather than linking the whole model/adapter surface —
+  it needs three functions, not 12k lines.
+- **Vendored proto bindings.** The canonical openconfig/gnmi proto
+  (master, gNMI 0.8.0) is generated ONCE with tonic-build/prost-build
+  and committed (gateway/src/proto/) — the OpenBSD target never needs
+  protoc; regeneration recipe in gateway/README-gnmi.md.
+- **Vendor-native schema.** gNMI paths are vendor-defined; omnid does
+  not pretend to be OpenConfig-complete. Paths: /config /candidate
+  /status /log[/N] /history /audit, Set on /config only, Subscribe
+  on /events (the structured event log, ~1s poll) or sampled paths.
+- **Set = load + commit --confirm N** (default 300s): a push lands
+  with revert-on-lockout — the entire point of programmatic network
+  config. Verified live with gnmic + a raw python gNMI client.
+- **Reads never disclose secrets**: the new daemon `config` op
+  redacts embedded secret values (private_key/preshared_key/wpakey —
+  the same rules as diff) at the op layer, so no transport upgrade can
+  turn Get into a key exfiltration channel.
+- Verified locally end-to-end (mock daemon) with gnmic 0.49.1
+  (capabilities/get/set/subscribe) and a raw python client (canonical
+  STREAM mode, sync + updates + event lines), then against the real
+  daemon on r1.
+
 ## v0.13.4 — the 3am reach (remote observability, Track C)
 
 The event stream ended at the box; a paged operator needs it to

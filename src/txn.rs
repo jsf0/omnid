@@ -596,7 +596,7 @@ pub fn check(store: &Store) -> Value {
 /// NOT redacted (they are paths, not secrets). The `changed` flag is
 /// computed by the caller BEFORE redaction, so a key rotation still
 /// shows as a change — the value just never reaches the terminal.
-fn redact_secrets(text: &str) -> String {
+pub fn redact_secrets(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
         // Diff markers (+/-) and TOML indentation must survive.

@@ -42,6 +42,27 @@ install -d -o _unbound -g _unbound -m 0755 /var/unbound/db 2>/dev/null
 cargo build --release
 install -m 0755 target/release/omnidd /usr/local/sbin/omnidd
 install -m 0755 target/release/omnid  /usr/local/bin/omnid
+# v0.13.5: the gNMI northbound gateway (separate crate/process; NOT
+# enabled by default — rcctl enable omnidgnmi when automation needs
+# it). Localhost-only bind by default; remote access = SSH -L.
+if [ -x target/release/omnid-gnmi ]; then
+    install -m 0755 target/release/omnid-gnmi /usr/local/sbin/omnid-gnmi
+    cat > /etc/rc.d/omnidgnmi <<'RC'
+#!/bin/ksh
+
+daemon="/usr/local/sbin/omnid-gnmi"
+
+. /etc/rc.d/rc.subr
+
+rc_bg=YES
+pexp="${daemon}.*"
+rc_reload=NO
+
+rc_cmd "$1"
+RC
+    chmod 0555 /etc/rc.d/omnidgnmi
+    echo "installed omnid-gnmi (rcctl enable omnidgnmi to start at boot)"
+fi
 
 # Unprivileged user for the child process (privsep).
 if ! id _omnid >/dev/null 2>&1; then

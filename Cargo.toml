@@ -1,6 +1,6 @@
 [package]
 name = "omnid"
-version = "0.13.4"
+version = "0.13.5"
 edition = "2021"
 description = "omnid - transactional unified control plane for OpenBSD (mgd-style commit/verify/rollback)"
 license = "MIT"
@@ -19,3 +19,8 @@ path = "src/bin/omnidd.rs"
 [[bin]]
 name = "omnid"
 path = "src/bin/omnid.rs"
+
+# v0.13.5: the gNMI gateway is a separate crate (the fat gRPC stack
+# must stay out of the pledged daemon) but builds in one workspace.
+[workspace]
+members = ["gateway"]

@@ -2100,6 +2100,52 @@ rcctl stop omnidgnmi 2>/dev/null
 $OMNID load /var/omnid/committed.conf >/dev/null 2>&1
 
 echo
+echo "== T40: gNMI gateway auth (v0.14.0: token required — pentest regression) =="
+# v0.13.5 shipped the root gateway with NO client auth — an
+# unprivileged local user's unauthenticated Set changed the committed
+# config and created an interface (live-proven, then rolled back).
+# Every RPC now requires the token; these prove the gate per-method.
+useradd -m -s /bin/sh omnprobe 2>/dev/null
+rcctl start omnidgnmi 2>/dev/null
+sleep 2
+netstat -an | grep -q "127.0.0.1.57400" \
+    && ok "gateway listening" || bad "gateway not listening"
+printf "\x00\x00\x00\x00\x00" > /tmp/grpc-empty.bin
+chmod 644 /tmp/grpc-empty.bin
+for m in Capabilities Get Set Subscribe; do
+    su - omnprobe -c "curl -s --http2-prior-knowledge -X POST -H 'content-type: application/grpc' -H 'te: trailers' --data-binary @/tmp/grpc-empty.bin -o /dev/null -D /tmp/t40-h.txt http://127.0.0.1:57400/gnmi.gNMI/$m" >/dev/null 2>&1
+    grep -q "grpc-status: 7" /tmp/t40-h.txt \
+        && ok "unauthenticated $m denied (PERMISSION_DENIED)" \
+        || bad "unauthenticated $m NOT denied"
+done
+su - omnprobe -c "curl -s --http2-prior-knowledge -X POST -H 'content-type: application/grpc' -H 'te: trailers' -H 'authorization: Bearer WRONG' --data-binary @/tmp/grpc-empty.bin -o /dev/null -D /tmp/t40-h2.txt http://127.0.0.1:57400/gnmi.gNMI/Capabilities" >/dev/null 2>&1
+grep -q "grpc-status: 7" /tmp/t40-h2.txt \
+    && ok "wrong token denied" || bad "wrong token accepted"
+# the box must be untouched by all those attempts
+$OMNID status | grep -q "PENDING" && bad "an unauthenticated push landed!" \
+    || ok "no push landed (commit state untouched)"
+# token invariants across a daemon restart: the supervisor chown -R
+# would claim the token for _omnid; the restore must hold
+rcctl restart omnid >/dev/null 2>&1
+sleep 3
+[ "$(stat -f '%Su' /var/omnid/gnmi-token)" = "root" ] \
+    && ok "token stays root-owned across daemon restarts" \
+    || bad "token ownership lost to the supervisor chown loop"
+[ "$(stat -f '%Lp' /var/omnid/gnmi-token)" = "600" ] \
+    && ok "token stays 0600" || bad "token mode wrong"
+# the token must never appear in argv (ps(1) is world-readable)
+ps -axww -o command | grep "[o]mnid-gnmi" | grep -q "$(cat /var/omnid/gnmi-token)" \
+    && bad "TOKEN VISIBLE IN ARGV" || ok "token never in argv (file-based)"
+# a world-readable token file must be refused at startup
+cp /var/omnid/gnmi-token /tmp/t40-bad && chmod 644 /tmp/t40-bad
+/usr/local/sbin/omnid-gnmi --auth-file /tmp/t40-bad 2>&1 | grep -q "REFUSING TO SERVE" \
+    && ok "gateway refuses a world-readable token file" \
+    || bad "gateway served with a bad token file"
+rm -f /tmp/t40-bad
+userdel -r omnprobe 2>/dev/null
+rcctl stop omnidgnmi 2>/dev/null
+
+echo
 echo "== summary =="
 echo "PASS: $PASS  FAIL: $FAIL"
 echo

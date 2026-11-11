@@ -132,6 +132,15 @@ fn main() {
             "/usr/sbin/chown",
             &["root:wheel", "/var/omnid/artifacts/iked.conf"],
         );
+        // v0.14.0: the gNMI gateway token is the same class of
+        // root-ownership island inside the _omnid tree — the gateway
+        // (root process) refuses to serve from a non-root-owned
+        // token file, and the recursive chown above would hand the
+        // root control plane's key to the unprivileged uid.
+        let _ = sys::run(
+            "/usr/sbin/chown",
+            &["root:wheel", "/var/omnid/gnmi-token"],
+        );
 
         // The parent<->setter socketpair is created BEFORE either fork
         // so both ends are born in clean (unpledged) processes.

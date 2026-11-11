@@ -52,6 +52,53 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:57400";
 
 struct GnmiService {
     confirm_secs: u64,
+    /// v0.14.0 (pentest finding, CRITICAL): the gateway runs as root
+    /// and the v0.13.5 surface had NO client authentication — any
+    /// local user could push config through it (live-proven: a probe
+    /// user's unauthenticated Set changed the committed config and
+    /// created an interface). Every RPC now requires the gateway
+    /// token, supplied as gRPC metadata either `authorization:
+    /// Bearer <token>` or username `omnid` + password `<token>`
+    /// (gnmic's flags).
+    token: String,
+}
+
+/// Constant-time comparison (no early-exit byte leaks).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut x = 0u8;
+    for (i, j) in a.iter().zip(b.iter()) {
+        x |= i ^ j;
+    }
+    x == 0
+}
+
+fn check_auth(meta: &tonic::metadata::MetadataMap, token: &str) -> Result<(), Status> {
+    let ok = meta
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|v| ct_eq(v.as_bytes(), token.as_bytes()))
+        .unwrap_or(false)
+        || meta
+            .get("username")
+            .and_then(|v| v.to_str().ok())
+            .map(|u| u == "omnid")
+            .unwrap_or(false)
+            && meta
+                .get("password")
+                .and_then(|v| v.to_str().ok())
+                .map(|p| ct_eq(p.as_bytes(), token.as_bytes()))
+                .unwrap_or(false);
+    if ok {
+        Ok(())
+    } else {
+        Err(Status::permission_denied(
+            "missing or invalid gateway token (metadata: authorization: Bearer <token>, or username omnid + password <token>)",
+        ))
+    }
 }
 
 /// One request/response exchange with the daemon (blocking; the
@@ -253,8 +300,9 @@ fn as_string(u: &pb::Update) -> Result<String, Status> {
 impl GNmi for GnmiService {
     async fn capabilities(
         &self,
-        _request: Request<pb::CapabilityRequest>,
+        request: Request<pb::CapabilityRequest>,
     ) -> Result<Response<pb::CapabilityResponse>, Status> {
+        check_auth(request.metadata(), &self.token)?;
         Ok(Response::new(pb::CapabilityResponse {
             supported_models: vec![pb::ModelData {
                 name: "omnid".into(),
@@ -268,6 +316,7 @@ impl GNmi for GnmiService {
     }
 
     async fn get(&self, request: Request<pb::GetRequest>) -> Result<Response<pb::GetResponse>, Status> {
+        check_auth(request.metadata(), &self.token)?;
         let req = request.into_inner();
         if req.path.is_empty() {
             return Err(Status::invalid_argument("Get needs at least one path"));
@@ -292,6 +341,7 @@ impl GNmi for GnmiService {
     }
 
     async fn set(&self, request: Request<pb::SetRequest>) -> Result<Response<pb::SetResponse>, Status> {
+        check_auth(request.metadata(), &self.token)?;
         let req = request.into_inner();
         let all_updates = req.update.iter().chain(req.replace.iter());
         if !req.delete.is_empty() {
@@ -353,6 +403,7 @@ impl GNmi for GnmiService {
         // the canonical gNMI Subscribe takes a REQUEST STREAM; the
         // first message carries the SubscriptionList (poll triggers
         // arrive as later messages, ignored in v1).
+        check_auth(request.metadata(), &self.token)?;
         let mut stream = request.into_inner();
         let req = stream
             .message()
@@ -515,21 +566,58 @@ impl GNmi for GnmiService {
     }
 }
 
+const TOKEN_FILE: &str = "/var/omnid/gnmi-token";
+
 fn usage() {
     eprintln!(
         "omnid-gnmi — the gNMI northbound gateway\n\
-         usage: omnid-gnmi [--listen ADDR:PORT] [--confirm-secs N]\n\n\
+         usage: omnid-gnmi [--listen ADDR:PORT] [--confirm-secs N] [--auth-file PATH]\n\n\
          --listen       bind address (default {DEFAULT_LISTEN}; REMOTE binds are\n\
                         plaintext v1 — use an SSH tunnel instead)\n\
          --confirm-secs commit-confirm window for Set pushes (default 300)\n\
+         --auth-file    gateway token file (default {TOKEN_FILE}). REQUIRED to serve:\n\
+                        the gateway runs as root and every RPC must present the\n\
+                        token (authorization: Bearer, or username omnid + password)\n\
          \n\
-         pledge: stdio unix inet proc; unveil: the control socket only"
+         pledge: stdio unix inet proc rpath; unveil: the control socket + the\n\
+         token file (read once at startup)"
     );
+}
+
+/// Read the gateway token from a root-owned 0600 regular file. The
+/// token NEVER travels in argv (ps(1) exposes argv to every local
+/// user).
+fn load_token(path: &str) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("auth: token file {path}: {e} (create with: umask 077; openssl rand -base64 32 > {path})"))?;
+    if !md.is_file() {
+        return Err(format!("auth: {path} is not a regular file"));
+    }
+    if md.mode() & 0o077 != 0 {
+        return Err(format!(
+            "auth: {path} must be mode 0600 (got {:o}) — a group/world-readable token file hands the root control plane to everyone",
+            md.mode() & 0o777
+        ));
+    }
+    if md.uid() != 0 {
+        return Err(format!("auth: {path} must be root-owned (got uid {})", md.uid()));
+    }
+    let mut s = std::fs::read_to_string(path)
+        .map_err(|e| format!("auth: read {path}: {e}"))?;
+    // the token lives in the gateway's memory thereafter; trim the
+    // file's trailing newline
+    s = s.trim().to_string();
+    if s.len() < 16 || s.len() > 256 {
+        return Err(format!("auth: {path} must hold 16..=256 chars (got {})", s.len()));
+    }
+    Ok(s)
 }
 
 fn main() {
     let mut listen = DEFAULT_LISTEN.to_string();
     let mut confirm_secs: u64 = 300;
+    let mut auth_file = TOKEN_FILE.to_string();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -545,12 +633,30 @@ fn main() {
                     std::process::exit(2);
                 })
             }
+            "--auth-file" => {
+                auth_file = args.next().unwrap_or_else(|| {
+                    usage();
+                    std::process::exit(2);
+                })
+            }
             _ => {
                 usage();
                 std::process::exit(2);
             }
         }
     }
+    // v0.14.0 (pentest finding): NO TOKEN, NO SERVICE. The gateway is
+    // a root process speaking to the control plane; without client
+    // auth it is a root-equivalent bypass of the daemon's two-gate
+    // socket auth (a probe user's unauthenticated Set changed the
+    // committed config — live-proven before this check existed).
+    let token = match load_token(&auth_file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("omnid-gnmi: REFUSING TO SERVE: {e}");
+            std::process::exit(2);
+        }
+    };
     if listen.starts_with("127.0.0.1") || listen.starts_with("localhost") {
         // localhost: plaintext v1 is acceptable
     } else {
@@ -565,21 +671,22 @@ fn main() {
     #[cfg(target_os = "openbsd")]
     unsafe {
         libc::unveil(SOCK.as_ptr() as *const libc::c_char, b"rw\0".as_ptr() as *const libc::c_char);
+        libc::unveil(auth_file.as_ptr() as *const libc::c_char, b"r\0".as_ptr() as *const libc::c_char);
         libc::unveil(std::ptr::null(), b"rw\0".as_ptr() as *const libc::c_char);
-        libc::pledge(b"stdio unix inet proc\0".as_ptr() as *const libc::c_char, std::ptr::null());
+        libc::pledge(b"stdio unix inet proc rpath\0".as_ptr() as *const libc::c_char, std::ptr::null());
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
     rt.block_on(async move {
-        let svc = GnmiService { confirm_secs };
+        let svc = GnmiService { confirm_secs, token };
         let addr: std::net::SocketAddr = listen.parse().unwrap_or_else(|_| {
             eprintln!("omnid-gnmi: bad --listen {listen}");
             std::process::exit(2);
         });
-        println!("omnid-gnmi listening on {addr} (confirm {confirm_secs}s)");
-        gateway_log(6, &format!("gnmi gateway: listening on {addr}"));
+        println!("omnid-gnmi listening on {addr} (confirm {confirm_secs}s, token-auth required)");
+        gateway_log(6, &format!("gnmi gateway: listening on {addr} (token auth required)"));
         Server::builder()
             .add_service(GNmiServer::new(svc))
             .serve(addr)

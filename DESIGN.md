@@ -866,6 +866,51 @@ they are never rediscovered)
   may not flush dependent routes on address deletion — the stale-ifa
   comparison forces a re-add either way).
 
+## v0.14.0 — pentest of the gateway (CRITICAL found and fixed)
+
+The v0.13.5 gateway was attacked as an unprivileged local user on r1
+(raw gRPC frames over h2c with base curl — no client tooling needed):
+
+- **CRITICAL — root-equivalent auth bypass.** The gateway ran as
+  root with NO client authentication. The daemon's two-gate socket
+  auth (0600 DAC + getpeereid) protects against the gateway — but
+  nothing protected against the gateway: any local user could reach
+  127.0.0.1:57400 and drive the full control plane. Live-proven: a
+  probe user's unauthenticated Set changed the committed config to
+  the attacker's ("gNMI Set push") and created an interface
+  ("PWNED BY PROBE USER"); only omnid's own commit-confirm timer
+  stood between the attacker and persistence. Recovered via
+  rollback; the incident is in the event log.
+- **Fix: mandatory token auth.** Every RPC (Capabilities/Get/Set/
+  Subscribe) requires the gateway token as gRPC metadata —
+  `authorization: Bearer <token>` or username `omnid` + password
+  `<token>` (gnmic's flags). Constant-time comparison. The token is
+  read ONCE at startup from a root-owned 0600 regular file (never
+  argv — ps(1) exposes argv to every local user); the gateway
+  refuses to serve if the file is missing, non-regular,
+  group/world-readable, or non-root-owned (all refusal paths
+  live-verified with the exact remediation in the error).
+- **Second finding — the ownership island.** install.sh created the
+  token correctly (root:wheel 0600), but the supervisor's recursive
+  chown claims everything under /var/omnid for _omnid — the first
+  daemon restart handed the root control plane's key to the
+  unprivileged uid (caught immediately: the gateway refused to
+  serve from the _omnid-owned token, proving the mode/owner check
+  earns its keep). Fix: the same root-ownership restore the iked
+  artifact gets (supervisor, post-chown, unpledged).
+- Replay results: unauthenticated Capabilities/Get/Set/Subscribe and
+  a wrong token all return PERMISSION_DENIED; the committed state is
+  untouched; gnmic with the token works (capabilities/get/set
+  verified). cargo audit on the combined 113-crate tree: clean.
+- T40 (13 assertions) makes every step permanent, including the
+  chown-loop regression (restart the daemon, assert the token stays
+  root-owned) and the argv check (the token value must never appear
+  in ps output).
+- Threat model note: the token gates AUTHORIZATION; the SSH tunnel
+  gates confidentiality (v1 is plaintext h2c by design — localhost
+  or tunnel only). A local user with the token is the automation
+  identity by definition.
+
 ## v0.13.5 — gNMI northbound (Track D)
 
 The original spec tail. Design decisions, each load-bearing:

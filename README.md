@@ -286,15 +286,27 @@ openconfig/gnmi proto (Capabilities/Get/Set/Subscribe, JSON
 encoding) — the fat gRPC stack deliberately stays out of the pledged,
 network-silent daemon. The gateway talks to the daemon over the
 root-only control socket (the same JSON protocol as the CLI), pledges
-itself ("stdio unix inet proc"), unveils nothing but the socket, and
-binds 127.0.0.1:57400 by default. Remote automation reaches it
-through `ssh -L 57400:127.0.0.1:57400` (the v1 surface is plaintext;
-TLS is future work — the tunnel is the transport).
+itself, unveils only the socket and its token file, and binds
+127.0.0.1:57400 by default. Remote automation reaches it through
+`ssh -L 57400:127.0.0.1:57400` (v1 is plaintext — the tunnel is the
+transport; the token gates authorization, the tunnel gates
+confidentiality).
+
+**Every RPC requires the gateway token** (pentest-driven: the
+unauthenticated v0.13.5 surface was a root-equivalent bypass — a
+probe user's unauthenticated Set changed the committed config,
+live-proven). The token is read at startup from a root-owned 0600
+file (never argv — ps(1) exposes argv), compared constant-time, and
+the gateway refuses to serve if the file is missing, group/world
+readable, or non-root-owned.
 
 The schema is the omnid-native path tree (vendor-defined; omnid does
 not pretend to be OpenConfig-complete):
 
-    gnmic -a 127.0.0.1:57400 --insecure capabilities
+    # every RPC requires the gateway token (root-only file; install.sh
+    # generates /var/omnid/gnmi-token). gnmic carries it as metadata:
+    T=$(cat /var/omnid/gnmi-token)
+    gnmic -a 127.0.0.1:57400 --insecure --username omnid --password "$T" capabilities
     gnmic -a ... get --path /status
     gnmic -a ... get --path /config          # secret-redacted reads
     gnmic -a ... get --path /log/50
@@ -317,7 +329,7 @@ need protoc (see gateway/README-gnmi.md).
 - `cargo test` — unit tests (crypto RFC 7748 vectors, model, store,
   adapters, privsep validators)
 - `tests/integration.sh` — root integration suite on a live pf system
-  (381 assertions); independently verifies via `pfctl`, `ifconfig`,
+  (392 assertions); independently verifies via `pfctl`, `ifconfig`,
   `route`, `sysctl` and `pgrep` that every claim holds — including
   end-to-end WireGuard key agreement against the wg(4) driver,
   interface-route renumber convergence, dhcpd works-or-reverts, unbound

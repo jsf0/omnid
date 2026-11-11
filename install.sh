@@ -47,10 +47,20 @@ install -m 0755 target/release/omnid  /usr/local/bin/omnid
 # it). Localhost-only bind by default; remote access = SSH -L.
 if [ -x target/release/omnid-gnmi ]; then
     install -m 0755 target/release/omnid-gnmi /usr/local/sbin/omnid-gnmi
+    # v0.14.0 (pentest finding): the gateway REQUIRES a client token —
+    # unauthenticated v0.13.5 let any local user push config (root-
+    # equivalent bypass of the daemon's socket gates). Token lives in
+    # a root-only 0600 file, never argv.
+    if [ ! -f /var/omnid/gnmi-token ]; then
+        (umask 077 && openssl rand -base64 32 > /var/omnid/gnmi-token)
+        chmod 0600 /var/omnid/gnmi-token
+        echo "generated gNMI gateway token at /var/omnid/gnmi-token (0600, root)"
+    fi
     cat > /etc/rc.d/omnidgnmi <<'RC'
 #!/bin/ksh
 
 daemon="/usr/local/sbin/omnid-gnmi"
+daemon_flags="--auth-file /var/omnid/gnmi-token"
 
 . /etc/rc.d/rc.subr
 

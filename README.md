@@ -250,12 +250,41 @@ continuously: artifact contents every 3s, full live state every 30s.
 `omnid log` shows the boot story: DAEMON_UP carries
 "converge repaired drift in: iface+route+dhcpd+bgpd+iked".
 
+## Making the log reach you (remote 3am)
+
+`omnid log` and the event JSONL live on the box. Two small operator
+recipes push them off it (verified end-to-end on r1: an EV=COMMIT_OK
+datagram arrived at a remote collector, facility daemon):
+
+1. **Forward the syslog mirror.** omnid already writes every event
+   to syslog with an `EV=<TOKEN>` prefix, so plain syslogd forwarding
+   carries the whole event stream — no omnid code involved:
+
+       # /etc/syslog.conf — forward the daemon facility only
+       daemon.* @loghost:514        # or TLS: @tls://loghost:6514
+       # /etc/rc.conf.local — add the hostname to forwarded lines
+       syslogd_flags="-h"
+       # then: rcctl restart syslogd
+
+   Your collector alerts on `EV=.*FAIL`, `REVERT_FAILED_ALL`,
+   `DRIFT_DETECTED`, severity crit/err, etc. — the tokens are stable
+   and grep-friendly.
+
+2. **Nightly drift check that mails you only when it matters.**
+   `omnid audit --quiet` is the cron shape: silent + exit 0 on a
+   clean box (cron sends no mail); the full report + exit 1 on drift;
+   `--fix --quiet` reports a repair and exits 0 (you learn a repair
+   happened):
+
+       # root crontab — daily 03:30, mail only on drift/repair
+       30 3 * * * /usr/local/bin/omnid audit --fix --quiet
+
 ## Tests
 
 - `cargo test` — unit tests (crypto RFC 7748 vectors, model, store,
   adapters, privsep validators)
 - `tests/integration.sh` — root integration suite on a live pf system
-  (367 assertions); independently verifies via `pfctl`, `ifconfig`,
+  (374 assertions); independently verifies via `pfctl`, `ifconfig`,
   `route`, `sysctl` and `pgrep` that every claim holds — including
   end-to-end WireGuard key agreement against the wg(4) driver,
   interface-route renumber convergence, dhcpd works-or-reverts, unbound

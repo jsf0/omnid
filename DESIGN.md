@@ -866,6 +866,35 @@ they are never rediscovered)
   may not flush dependent routes on address deletion — the stale-ifa
   comparison forces a re-add either way).
 
+## v0.13.4 — the 3am reach (remote observability, Track C)
+
+The event stream ended at the box; a paged operator needs it to
+travel. Design: omnid EMITS, syslogd TRANSPORTS, the collector
+ALERTS — no new daemon code on the transport path, because the
+EV=<TOKEN> syslog mirror already carries every event.
+
+- **Forwarding, verified live**: a syslog.conf `daemon.*
+  @127.0.0.1:5514` line + a python UDP collector received
+  `<29>... omnid[...]: EV=COMMIT_OK commit seq ... applied and
+  verified in 0.1s ...` — facility daemon, priority 29, one datagram
+  per event. The recipe (daemon.* only, syslogd -h for hostnames,
+  TLS option per syslog.conf(5)) is in the README. `@host:port`
+  syntax per syslog.conf(5); forwarding is operator config — omnid
+  does not manage /etc/syslog.conf (base daemon, same reasoning as
+  resolvd).
+- **`omnid audit --quiet`** (client-side rendering, daemon
+  unchanged): silent + exit 0 on a clean box; report + exit 1 on
+  drift; `--fix --quiet` prints the repair (operator learns a
+  repair happened) + exit 0. Cron semantics fall out naturally:
+  cron mails root only when the job writes or fails, so a clean box
+  sends nothing. Unknown audit flags now fail loud (they were
+  silently ignored).
+- **Display regression found by T38**: print_ok's audit arm read
+  `fixed` as a bool, but the field became an object in v0.10.2 —
+  the "fixed: yes (committed config re-deployed and verified)" line
+  had silently stopped printing for every audit --fix run. Restored
+  via the nested lookup.
+
 ## v0.13.3 — live pentest against the running daemon
 
 Adversarial session against the live daemon on r1 (protocol fuzzing,

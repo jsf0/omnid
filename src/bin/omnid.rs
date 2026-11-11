@@ -22,7 +22,9 @@ usage:
   omnid confirm                         confirm a pending commit
   omnid rollback [N]                    revert N commits back (or pending)
   omnid history                         list config revisions
-  omnid audit [--fix]                   detect (and optionally revert) drift
+  omnid audit [--fix] [--quiet]         detect (and optionally revert) drift;
+                                           --quiet = cron mode: silent exit 0
+                                           when clean, report + exit 1 on drift
   omnid secret set <name>               store a secret from stdin (0600)
   omnid secret ls                       list stored secrets (names only)
   omnid secret rm <name>               remove a stored secret
@@ -47,6 +49,10 @@ fn main() {
     }
     let op = args[0].clone();
     let mut req = json!({"op": op});
+    // v0.13.4: audit --quiet is a CLIENT-side rendering contract —
+    // the daemon does not need to know (it returns the same drift
+    // flags either way).
+    let mut audit_quiet = false;
 
     match op.as_str() {
         "commit" => {
@@ -110,9 +116,23 @@ fn main() {
             }
         },
         "audit" => {
-            if args.iter().any(|a| a == "--fix") {
-                req["fix"] = json!(true);
+            let mut quiet = false;
+            for a in &args[1..] {
+                match a.as_str() {
+                    "--fix" => req["fix"] = json!(true),
+                    // v0.13.4: cron mode — silent + exit 0 when clean;
+                    // output + exit 1 when drift needs human eyes.
+                    "--quiet" | "-q" => {
+                        quiet = true;
+                        audit_quiet = true;
+                    }
+                    s => {
+                        eprintln!("omnid: unknown audit flag {:?}", s);
+                        exit(2);
+                    }
+                }
             }
+            let _ = quiet;
         }
         "secret" => {
             // v0.9.0: manage the secret store (/var/omnid/secrets,
@@ -251,6 +271,29 @@ fn main() {
     });
 
     if resp.get("ok").and_then(|o| o.as_bool()).unwrap_or(false) {
+        // v0.13.4 (3am-reach): `omnid audit --quiet` is the cron
+        // shape — a clean box prints NOTHING and exits 0 (cron sends
+        // no mail); drift prints the full report and exits 1; a
+        // successful --fix prints (so the operator learns a repair
+        // happened) and exits 0. Any output is mail-worthy by
+        // construction: cron mails root when a job writes or fails.
+        if op == "audit" && audit_quiet {
+            let flag = |k: &str| resp.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+            let drift = [
+                "file_drift", "running_drift", "iface_drift", "wg_drift",
+                "route_drift", "sysctl_drift", "dhcpd_drift", "unbound_drift",
+                "bgpd_drift", "iked_drift", "resolver_drift",
+            ].iter().any(|k| flag(k));
+            let fixed = resp.get("fixed").and_then(|f| f.get("fixed")).and_then(|v| v.as_bool()).unwrap_or(false);
+            if drift || fixed {
+                print_ok(&op, &resp);
+                if drift && !fixed {
+                    exit(1);
+                }
+                exit(0);
+            }
+            exit(0); // clean: silence
+        }
         print_ok(&op, &resp);
         exit(0);
     }
@@ -357,7 +400,15 @@ fn print_ok(op: &str, resp: &Value) {
                     }
                 }
             }
-            if resp.get("fixed").and_then(|v| v.as_bool()).unwrap_or(false) {
+            // v0.13.4: `fixed` became an object in v0.10.2 — the
+            // nested lookup restored this line (it had silently
+            // stopped printing for every audit --fix).
+            if resp
+                .get("fixed")
+                .and_then(|f| f.get("fixed"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
                 println!("fixed         : yes (committed config re-deployed and verified)");
             }
         }

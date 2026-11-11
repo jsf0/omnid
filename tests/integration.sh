@@ -2011,6 +2011,47 @@ $OMNID load $TDIR/pent9.toml >/dev/null && $OMNID commit --comment "T37 teardown
 $OMNID secret rm iked-psk-t37 >/dev/null
 
 echo
+echo "== T38: 3am reach (v0.13.4: audit --quiet cron semantics) =="
+# clean box: silent + exit 0 (cron sends no mail)
+QOUT=$($OMNID audit --quiet); QRC=$?
+[ -z "$QOUT" ] && [ $QRC -eq 0 ] \
+    && ok "audit --quiet is silent + exit 0 on a clean box" \
+    || bad "audit --quiet noisy/exit$QRC on clean box: $QOUT"
+# drift: report + exit 1 (cron mails it)
+cat > $TDIR/c38.toml <<EOF
+[firewall]
+rules = ["pass out keep state"]
+
+[interfaces.lo5]
+ips = ["127.0.5.5/32"]
+up = true
+create = true
+EOF
+$OMNID load $TDIR/c38.toml >/dev/null && $OMNID commit --comment "T38 clean base" >/dev/null \
+    && ok "T38 base commit ok" || bad "T38 base commit failed"
+ifconfig lo5 destroy
+QOUT=$($OMNID audit --quiet); QRC=$?
+[ -n "$QOUT" ] && [ $QRC -eq 1 ] \
+    && ok "audit --quiet reports + exits 1 on live drift (cron mails it)" \
+    || bad "audit --quiet wrong on drift (exit$QRC): $QOUT"
+# --fix + drift: output (operator learns a repair happened) + exit 0
+QOUT=$($OMNID audit --fix --quiet); QRC=$?
+echo "$QOUT" | grep -q "fixed" && [ $QRC -eq 0 ] \
+    && ok "audit --fix --quiet reports the repair + exit 0" \
+    || bad "audit --fix --quiet wrong (exit$QRC): $QOUT"
+ifconfig lo5 | grep -q "127.0.5.5" && ok "drift repaired (lo5 back)" || bad "lo5 not repaired"
+# unknown flag still fails loud
+$OMNID audit --bogus >/dev/null 2>&1 && bad "audit accepted an unknown flag" \
+    || ok "audit rejects unknown flags loud"
+# teardown
+cat > $TDIR/c38z.toml <<EOF
+[firewall]
+rules = ["pass out keep state"]
+EOF
+$OMNID load $TDIR/c38z.toml >/dev/null && $OMNID commit --comment "T38 teardown" >/dev/null \
+    && ok "T38 teardown ok" || bad "T38 teardown failed"
+
+echo
 echo "== summary =="
 echo "PASS: $PASS  FAIL: $FAIL"
 echo

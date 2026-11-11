@@ -422,7 +422,18 @@ pub fn iked_artifact_write(content: &str) -> Result<(), String> {
 }
 
 /// Read the installed artifact back (for drift/verify in the child).
+/// v0.13.3: refuse non-regular files — the artifact lives in an
+/// _omnid-writable directory, and a planted FIFO blocks open(2)
+/// forever (pentest-proven parent wedge).
 pub fn iked_artifact_read() -> Result<String, String> {
+    let md = std::fs::symlink_metadata(IKED_ARTIFACT)
+        .map_err(|e| format!("stat {}: {}", IKED_ARTIFACT, e))?;
+    if !md.is_file() {
+        return Err(format!(
+            "{} is not a regular file (refusing to open: a FIFO here would block the parent forever)",
+            IKED_ARTIFACT
+        ));
+    }
     std::fs::read_to_string(IKED_ARTIFACT).map_err(|e| format!("read {}: {}", IKED_ARTIFACT, e))
 }
 
@@ -437,7 +448,11 @@ fn iked_root_write(path: &str, content: &str) -> Result<(), String> {
     // bgpd control socket is unlinked by exec'd bgpd with no
     // /var/run unveil, harness-proven), and the recreate window is
     // microseconds against operator-rare reloads.
-    let wrong_owner = std::fs::metadata(p).map(|m| m.uid() != 0).unwrap_or(false);
+    // v0.13.3: ALSO refuse non-regular files (FIFOs/dirs/symlinks —
+    // a FIFO would block open(2); a symlink would write through).
+    let wrong_owner = std::fs::symlink_metadata(p)
+        .map(|m| m.uid() != 0 || !m.is_file())
+        .unwrap_or(false);
     if wrong_owner {
         let _ = std::fs::remove_file(p);
     }

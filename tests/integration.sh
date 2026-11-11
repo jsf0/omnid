@@ -814,11 +814,14 @@ fi
 # H2 (inner gate): _omnid OWNS the socket (DAC passes) — the daemon
 # must still reject it via getpeereid (uid != 0). The client gets a
 # dropped connection instead of a response.
+# v0.13.3: assert the SECURITY PROPERTY, not the errno the rejected
+# client happens to see (write-EPIPE vs read-EOF is a kernel race —
+# both mean rejected): NO control-plane output may reach the peer.
 OUT=$(perl -e 'my ($u,$g) = (getpwnam("_omnid"))[2,3]; $(=$)=$g+0; $<=$>=$u; exec "/usr/local/bin/omnid", "status";' 2>&1)
-if echo "$OUT" | grep -qE "bad daemon response|read:"; then
-    ok "non-root peer (socket owner) rejected by getpeereid"
-else
+if echo "$OUT" | grep -q "pf enabled"; then
     bad "socket-owner non-root peer got a control-plane response"
+else
+    ok "non-root peer (socket owner) rejected by getpeereid (no data)"
 fi
 userdel -r omprobe 2>/dev/null
 
@@ -1891,6 +1894,121 @@ $OMNID load $TDIR/sec9.toml >/dev/null && $OMNID commit --comment "T36 teardown"
     && ok "T36 teardown ok" || bad "T36 teardown failed"
 $OMNID secret rm iked-psk-t36 >/dev/null
 userdel -r omnprobe 2>/dev/null
+
+echo
+echo "== T37: pentest regressions (v0.13.3: FIFO wedge, lock deadline, confirm validation) =="
+# Live-pentest findings, now regression-tested:
+# 1. an _omnid-level FIFO swap at the iked artifact wedged the ROOT
+#    parent forever (blocked open(2)); now refused + self-healed.
+# 2. an _omnid-level flock() on the control-plane lock made every
+#    locking op spin forever; now a clean deadline error.
+# 3. invalid confirm_secs values were silently treated as "no
+#    confirm" — an unarmed commit instead of an error.
+# iked must be MANAGED for the heal path to exercise the parent-side
+# write (IkedDeploy removes the FIFO + recreates a root-owned regular
+# artifact)
+cat > $TDIR/pent1.toml <<EOF
+[firewall]
+rules = ["pass out keep state"]
+
+[iked]
+enabled = true
+
+[[iked.policies]]
+name = "pent"
+from = "10.99.0.0/24"
+to = "10.88.0.0/24"
+peer = "203.0.113.10"
+psk_file = "/var/omnid/secrets/iked-psk-t37"
+EOF
+echo deadbeefcafe7777 | $OMNID secret set iked-psk-t37 >/dev/null
+$OMNID load $TDIR/pent1.toml >/dev/null && $OMNID commit --comment "T37 iked probe" >/dev/null \
+    && ok "T37 probe commit with iked ok" || bad "T37 probe commit failed"
+perl -e '
+my ($u,$g)=(getpwnam("_omnid"))[2,3]; $(=$)=$g+0; $<=$>=$u;
+unlink("/var/omnid/artifacts/iked.conf");
+use POSIX qw(mkfifo);
+mkfifo("/var/omnid/artifacts/iked.conf", 0600) or die "mkfifo: $!";
+print "FIFO-PLANTED\n";' | grep -q FIFO-PLANTED && ok "planted a FIFO at the iked artifact (as _omnid)"
+# audit must return FAST (no wedge) — hard-bounded at 10s. The old
+# behavior was a frozen parent and a 30s client timeout per op.
+AUDOUT=$(timeout 10 $OMNID audit 2>&1 || true)
+[ -n "$AUDOUT" ] && ok "audit returned within 10s with the FIFO planted (no wedge)" \
+    || bad "audit wedged on the planted FIFO"
+echo "$AUDOUT" | grep -q "drift" && ok "audit reported drift against the sabotaged artifact" \
+    || bad "audit output unexpected: $(echo "$AUDOUT" | head -1)"
+# audit --fix must SELF-HEAL: the parent removes the FIFO and writes a
+# proper root-owned regular artifact
+$OMNID audit --fix >/dev/null 2>&1
+[ -f /var/omnid/artifacts/iked.conf ] && [ ! -p /var/omnid/artifacts/iked.conf ] \
+    && [ "$(stat -f '%Su' /var/omnid/artifacts/iked.conf)" = "root" ] \
+    && ok "audit --fix replaced the FIFO with a root-owned regular artifact" \
+    || bad "FIFO not self-healed ($(ls -la /var/omnid/artifacts/iked.conf))"
+$OMNID status | grep -q "live == committed: true" \
+    && ok "control plane fully alive after the FIFO attack + heal" || bad "control plane degraded"
+
+# lock deadline: hold flock as _omnid; audit must fail CLEANLY (the
+# error text, not a 30s socket timeout)
+perl -e '
+my ($u,$g)=(getpwnam("_omnid"))[2,3]; $(=$)=$g+0; $<=$>=$u;
+open(F, ">", "/var/omnid/lock") or die; flock(F, 2) or die;
+print "LOCK-HELD\n"; flush STDOUT; sleep 40;' & LOCKPID=$!
+sleep 2
+LOCKOUT=$(timeout 32 $OMNID audit 2>&1 || true)
+kill $LOCKPID 2>/dev/null
+echo "$LOCKOUT" | grep -q "control-plane lock held" \
+    && ok "hostile flock produces a clean deadline error (not a hang)" \
+    || bad "lock DoS behavior wrong: $(echo "$LOCKOUT" | head -1)"
+sleep 1
+$OMNID audit | grep -q "file drift    : false" && ok "lock released, ops healthy again" || bad "ops degraded after lock release"
+
+# confirm_secs validation (raw protocol): negative/huge/string must
+# error, not silently commit unarmed
+python3 - <<PYEOF
+import socket, sys
+def rpc(raw):
+    s=socket.socket(socket.AF_UNIX); s.settimeout(35); s.connect("/var/omnid/sock")
+    s.sendall(raw.encode()); buf=b""
+    while b"\n" not in buf:
+        d=s.recv(65536)
+        if not d: break
+        buf+=d
+    return buf.decode()[:200]
+for name, raw in [
+    ("negative", "{\"op\":\"commit\",\"confirm_secs\":-5}\n"),
+    ("huge",     "{\"op\":\"commit\",\"confirm_secs\":99999999999999999999}\n"),
+    ("string",   "{\"op\":\"commit\",\"confirm_secs\":\"10\"}\n"),
+]:
+    r = rpc(raw)
+    good = "ok\":false" in r and "non-negative integer" in r
+    print(f"confirm-{name}: {'ok' if good else 'BAD: '+r[:120]}")
+PYEOF
+if $OMNID commit --confirm 1e3 >/dev/null 2>&1; then
+    bad "CLI accepted a --confirm typo (silent default)"
+else
+    ok "CLI --confirm typo fails loud (exit nonzero)"
+fi
+
+# WAL recovery discipline: a *.json DIRECTORY must not count as
+# crash evidence (it used to trigger LKG re-deploy at every start)
+mkdir -p /var/omnid/wal/evil.json
+rcctl restart omnid >/dev/null 2>&1
+sleep 5
+if $OMNID log 6 | grep -q "CRASH_RECOVERY"; then
+    bad "WAL directory counted as crash evidence"
+else
+    ok "WAL directory ignored by crash recovery"
+fi
+rmdir /var/omnid/wal/evil.json 2>/dev/null || true
+
+# teardown the T37 probe state
+cat > $TDIR/pent9.toml <<EOF
+[firewall]
+rules = ["pass out keep state"]
+EOF
+$OMNID load $TDIR/pent9.toml >/dev/null && $OMNID commit --comment "T37 teardown" >/dev/null \
+    && ok "T37 teardown ok" || bad "T37 teardown failed"
+$OMNID secret rm iked-psk-t37 >/dev/null
 
 echo
 echo "== summary =="

@@ -228,6 +228,28 @@ pub fn valid_path(s: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// v0.13.3 (pentest finding, live-proven): every path-bearing RPC the
+/// parent will OPEN or feed to an exec'd tool must name a REGULAR
+/// FILE. A compromised _omnid planting a FIFO at the path blocks the
+/// root parent's open(2) forever (verified: one FIFO wedged the
+/// whole privsep channel; the parent even survived SIGTERM in that
+/// state). Symlinks are refused outright (lstat semantics) — a link
+/// out of the confined tree must never become a parent-side read (or
+/// write-through) primitive. A not-yet-existing path passes: the
+/// consumer errors cleanly on it.
+pub fn valid_regfile(s: &str) -> Result<(), String> {
+    valid_path(s)?;
+    if let Ok(md) = std::fs::symlink_metadata(s) {
+        if !md.is_file() {
+            return Err(format!(
+                "path {} is not a regular file (FIFOs, sockets, directories and symlinks are refused)",
+                s
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn valid_addr(s: &str) -> Result<(), String> {
     if parse_ipv4(s).is_none() {
         return Err(format!("bad address {:?}", s));
@@ -325,7 +347,7 @@ pub fn validate(req: &PrivReq) -> Result<(), String> {
     use PrivReq::*;
     match req {
         Bootstrap | Ping | PfRules | PfInfo => Ok(()),
-        PfValidate { path } | PfLoad { path } => valid_path(path),
+        PfValidate { path } | PfLoad { path } => valid_regfile(path),
         IfShow { iface }
         | IfCreate { iface }
         | IfDestroy { iface }
@@ -361,7 +383,7 @@ pub fn validate(req: &PrivReq) -> Result<(), String> {
         }
         WgSetKey { iface, path } => {
             valid_iface(iface)?;
-            valid_path(path)
+            valid_regfile(path)
         }
         WgSetPort { iface, port } => {
             valid_iface(iface)?;
@@ -412,7 +434,7 @@ pub fn validate(req: &PrivReq) -> Result<(), String> {
             valid_wg_b64_key(peer)?;
             valid_desc(descr)
         }
-        DhcpdTest { path } => valid_path(path),
+        DhcpdTest { path } => valid_regfile(path),
         DhcpdRunning | DhcpdStop => Ok(()),
         DhcpdStart { ifaces } => {
             if ifaces.is_empty() {
@@ -430,9 +452,9 @@ pub fn validate(req: &PrivReq) -> Result<(), String> {
             }
             Ok(())
         }
-        UnboundTest { path } => valid_path(path),
+        UnboundTest { path } => valid_regfile(path),
         UnboundRunning | UnboundStop | UnboundStart => Ok(()),
-        BgpdTest { path } => valid_path(path),
+        BgpdTest { path } => valid_regfile(path),
         BgpdRunning | BgpdStop | BgpdStart | BgpdReload => Ok(()),
         BgpdNeighborReset { peer } => {
             if !crate::model::valid_ip46(peer) {
@@ -455,10 +477,10 @@ pub fn validate(req: &PrivReq) -> Result<(), String> {
         IfAutoconf { iface, .. } => valid_iface(iface),
         IfWlanApply { iface, path } => {
             valid_iface(iface)?;
-            valid_path(path)
+            valid_regfile(path)
         }
         DhcpLeasedRunning => Ok(()),
-        ResolvDeploy { path } => valid_path(path),
+        ResolvDeploy { path } => valid_regfile(path),
         ResolvShow => Ok(()),
     }
 }
@@ -794,6 +816,48 @@ pub fn route_argv(cmd: &str, prefix: &str, gw: Option<&str>, iface: bool) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn valid_regfile_refuses_fifos_sockets_dirs_and_symlinks() {
+        // v0.13.3 pentest regression: the parent must refuse to open
+        // non-regular files at child-supplied paths — a planted FIFO
+        // blocked open(2) forever (live parent wedge). Runs on the
+        // target as root (tests live under cargo test on the VM).
+        use std::os::unix::net::UnixListener;
+        let sockp = "/var/omnid/tmp/pff-unit.sock";
+        let _ = std::fs::remove_file(sockp);
+        let _l = UnixListener::bind(sockp).unwrap(); // a socket is not a regular file
+        assert!(validate(&PrivReq::PfValidate { path: sockp.to_string() })
+            .unwrap_err()
+            .contains("not a regular file"));
+        let _ = std::fs::remove_file(sockp);
+
+        assert!(validate(&PrivReq::PfValidate { path: "/var/omnid/tmp".to_string() })
+            .unwrap_err()
+            .contains("not a regular file"));
+
+        // a symlink to a regular file is refused too (lstat semantics)
+        let real = "/var/omnid/tmp/pff-unit-real";
+        std::fs::write(real, "x").unwrap();
+        let link = "/var/omnid/tmp/pff-unit-link";
+        let _ = std::fs::remove_file(link);
+        std::os::unix::fs::symlink(real, link).unwrap();
+        assert!(validate(&PrivReq::PfValidate { path: link.to_string() })
+            .unwrap_err()
+            .contains("not a regular file"));
+        let _ = std::fs::remove_file(real);
+        let _ = std::fs::remove_file(link);
+
+        // a regular file passes; a missing path passes (consumer
+        // errors cleanly on ENOENT)
+        std::fs::write(real, "x").unwrap();
+        assert!(validate(&PrivReq::PfValidate { path: real.to_string() }).is_ok());
+        let _ = std::fs::remove_file(real);
+        assert!(validate(&PrivReq::PfValidate {
+            path: "/var/omnid/tmp/pff-nonexistent".to_string()
+        })
+        .is_ok());
+    }
 
     #[test]
     fn iface_names() {

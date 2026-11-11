@@ -55,10 +55,19 @@ fn main() {
                 match args[i].as_str() {
                     "--confirm" => {
                         i += 1;
-                        let n: u64 = args
-                            .get(i)
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(10);
+                        let n: u64 = match args.get(i).and_then(|s| s.parse().ok()) {
+                            Some(n) => n,
+                            None => {
+                                // v0.13.3: never silently substitute a
+                                // default timer — a typo in --confirm
+                                // must fail loud, not arm 10s.
+                                eprintln!(
+                                    "omnid: --confirm needs a non-negative integer (got {:?})",
+                                    args.get(i)
+                                );
+                                exit(2);
+                            }
+                        };
                         req["confirm_secs"] = json!(n);
                     }
                     "--comment" => {

@@ -647,11 +647,23 @@ fn handle(mut stream: UnixStream, store: &Store) {
 fn dispatch(req: Value, store: &Store) -> Value {
     let op = req.get("op").and_then(|o| o.as_str()).unwrap_or("").to_string();
     match op.as_str() {
-        "commit" => txn::commit(
-            store,
-            req.get("confirm_secs").and_then(|v| v.as_u64()),
-            req.get("comment").and_then(|v| v.as_str()).unwrap_or(""),
-        ),
+        // v0.13.3 (pentest finding): a present-but-invalid
+        // confirm_secs used to be silently treated as "no confirm" —
+        // an operator asking for a safety timer got an UNARMED
+        // commit instead of an error. Reject it explicitly.
+        "commit" => {
+            let confirm = match req.get("confirm_secs") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) => Some(n),
+                    None => {
+                        return json!({"ok": false, "stage": "confirm",
+                            "detail": "confirm_secs must be a non-negative integer (seconds)"});
+                    }
+                },
+            };
+            txn::commit(store, confirm, req.get("comment").and_then(|v| v.as_str()).unwrap_or(""))
+        }
         "confirm" => txn::confirm(store),
         "rollback" => txn::rollback(store, req.get("n").and_then(|v| v.as_u64())),
         "check" => txn::check(store),

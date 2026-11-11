@@ -866,6 +866,53 @@ they are never rediscovered)
   may not flush dependent routes on address deletion — the stale-ifa
   comparison forces a re-add either way).
 
+## v0.13.3 — live pentest against the running daemon
+
+Adversarial session against the live daemon on r1 (protocol fuzzing,
+slowloris, connection floods, `_omnid`-level filesystem attacks,
+lock sabotage, config pathologies). Four real findings, all fixed and
+regression-tested (T37, 13 assertions; T24's peer-rejection assertion
+made race-free by asserting the property — no data reaches the
+non-root peer — instead of which errno the rejected client sees).
+
+1. **The FIFO wedge (the headline).** An `_omnid`-level process
+   replaced the root-owned iked artifact with a FIFO; the PARENT's
+   read_to_string blocked in open(2) forever — the whole privileged
+   channel froze (audit AND status, 30s timeouts each), and the
+   wedged parent survived SIGTERM (needed kill -9; the graceful
+   restart path was also defeated). Same class applied to every
+   path-bearing RPC that execs a reader (pfctl -f, dhcpd -n,
+   unbound-checkconf, bgpd -n, wg). Fix: valid_regfile — the parent
+   refuses FIFOs/sockets/dirs/symlinks at every child-supplied path
+   (lstat semantics; 7 RPC sites + both iked parent-side IO
+   helpers). Verified live: the same attack now returns in 0.03s,
+   reports drift, and audit --fix SELF-HEALS (the parent write path
+   unlinks the FIFO and recreates a root-owned regular artifact).
+   Residual micro-race (swap file→FIFO between the check and the
+   open) accepted and documented — the stable wedge is closed.
+2. **The lock spin.** with_lock retried flock forever; an `_omnid`
+   holding flock on /var/omnid/lock wedged every locking op for the
+   full client timeout and leaked a spinning handler thread per
+   attempt. Fix: a 25s deadline with an actionable error ("check for
+   a process holding /var/omnid/lock"). Verified live: clean error
+   in 25.3s, no leak, ops healthy after release.
+3. **Silently unarmed commit-confirm.** A present-but-invalid
+   confirm_secs (negative, >u64, string) was silently treated as "no
+   confirm" — the operator's safety timer vanished instead of
+   erroring. The CLI's --confirm did the same with a silent
+   default-to-10. Both now fail loud.
+4. **WAL directories as crash evidence.** A planted *.json DIRECTORY
+   was unremovable by the recovery sweep and triggered a full LKG
+   re-deploy at EVERY daemon start. Recovery now requires regular
+   files.
+
+Also verified clean under attack: 120 malformed protocol lines
+(garbage, truncated, NUL/binary, deep nesting — serde's recursion
+limit rejects the 500-deep bomb), over-cap lines dropped, 30/30
+concurrent ops, slowloris served-around and dropped at exactly 30s
+(thread-per-conn + socket timeouts held), 100 rapid `_omnid` connects
+rejected in 0s with zero fd growth.
+
 ## v0.13.2 — self security audit (Track B)
 
 Threat model: (T1) a local unprivileged user; (T2) a compromised

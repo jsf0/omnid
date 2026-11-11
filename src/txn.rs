@@ -536,7 +536,14 @@ pub fn crash_recovery(store: &Store) -> Value {
     if let Ok(rd) = fs::read_dir(&store.wal) {
         for e in rd.flatten() {
             let p = e.path();
-            if p.extension().map(|x| x == "json").unwrap_or(false) {
+            // v0.13.3: only REGULAR FILES count as crash evidence — a
+            // planted *.json DIRECTORY was never removable by the
+            // recovery sweep and triggered a full LKG re-deploy at
+            // EVERY daemon start (pentest-proven noisy false
+            // recovery).
+            if p.extension().map(|x| x == "json").unwrap_or(false)
+                && p.is_file()
+            {
                 leftovers.push(p);
             }
         }

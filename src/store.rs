@@ -234,6 +234,12 @@ impl Store {
         if fd < 0 {
             return Err(format!("open lock file {}: errno", self.lock.display()));
         }
+        // v0.13.3 (pentest finding): a DEADLINE, not an infinite retry
+        // — an _omnid-level process holding flock() on the lock file
+        // made every locking op spin forever (one leaked spinning
+        // thread per client attempt). Fail with a clean, actionable
+        // error inside the client's socket timeout instead.
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
         let mut backoff = Duration::from_millis(50);
         loop {
             let r = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
@@ -245,6 +251,15 @@ impl Store {
             if e.kind() != std::io::ErrorKind::WouldBlock {
                 unsafe { libc::close(fd) };
                 return Err(format!("flock: {}", e));
+            }
+            if std::time::Instant::now() >= deadline {
+                unsafe { libc::close(fd) };
+                return Err(
+                    "control-plane lock held for >25s by another operation — \
+                     a hostile local flock is possible; retry, and if it \
+                     persists check for a process holding /var/omnid/lock"
+                        .to_string(),
+                );
             }
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(Duration::from_secs(2));

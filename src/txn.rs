@@ -446,11 +446,16 @@ pub fn rollback(store: &Store, n: Option<u64>) -> Value {
         if hist.is_empty() {
             return json!({"ok": false, "stage": "rollback", "detail": "no history to roll back to"});
         }
-        let target_idx = hist.len() as i64 - 1 - n as i64;
-        if target_idx < 0 {
+        // v1.0.1 (pentest finding): compare in u64 BEFORE any i64
+        // cast. The old `hist.len() as i64 - 1 - n as i64` wrapped
+        // for n >= 2^63, producing a POSITIVE out-of-bounds index
+        // that sailed past the `< 0` guard and panicked the handler
+        // thread (live-proven: rollback n=u64::MAX).
+        if n >= hist.len() as u64 {
             return json!({"ok": false, "stage": "rollback", "detail": format!("rollback {} predates history ({} entries)", n, hist.len())});
         }
-        let entry = hist[target_idx as usize].clone();
+        let target_idx = hist.len() - 1 - n as usize;
+        let entry = hist[target_idx].clone();
         let blob = match store.history_blob(&entry.file) {
             Ok(b) => b,
             Err(e) => return errv("store", &e),
@@ -1096,5 +1101,51 @@ mod tests {
         let id = new_txn_id();
         assert!(id.chars().all(|c| c.is_ascii_alphanumeric()));
         assert!(id.len() <= 63);
+    }
+
+    /// v1.0.1 (pentest finding): rollback bounds must hold for the
+    /// full u64 range. `hist.len() as i64 - 1 - n as i64` wrapped
+    /// for n >= 2^63 into a POSITIVE out-of-bounds index that sailed
+    /// past the `< 0` guard and panicked (live-proven on r1 with
+    /// n = u64::MAX: empty response, handler thread death). The
+    /// fix compares in u64 before any cast.
+    #[test]
+    fn rollback_bounds_hold_across_the_full_u64_range() {
+        let dir = std::env::temp_dir().join(format!(
+            "omnid-rollback-bounds-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let s = crate::store::Store::at(dir.clone());
+        s.ensure();
+        for i in 0..2u64 {
+            let e = crate::store::HistEntry {
+                seq: i + 1,
+                ts: 1,
+                txn_id: format!("t{i}"),
+                comment: "bounds test".into(),
+                file: format!("blob{i}"),
+                sha256: "x".into(),
+            };
+            s.append_history(&e, "# empty test blob\n").unwrap();
+        }
+        for hostile_n in [u64::MAX, 2u64.pow(63), 5u64, 2u64] {
+            let r = rollback(&s, Some(hostile_n));
+            assert!(
+                !r.get("ok").and_then(|v| v.as_bool()).unwrap_or(true),
+                "rollback n={hostile_n} must fail cleanly, got: {r}"
+            );
+            assert!(
+                r.get("detail")
+                    .and_then(|v| v.as_str())
+                    .map(|d| d.contains("predates history"))
+                    .unwrap_or(false),
+                "rollback n={hostile_n} must name the error, got: {r}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

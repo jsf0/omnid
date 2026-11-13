@@ -3,6 +3,44 @@
 All notable changes to omnid. One section per release; the git
 history carries the full detail.
 
+## 1.0.1 — 2026-11-13
+
+Second live pentest pass (r1, OpenBSD 8.0): gateway round 2, daemon
+protocol fuzzing, regressions. Two daemon findings fixed, one test
+race fixed; the gateway needed no changes (16 auth-bypass attempts
+denied, malformed input fail-closed everywhere, connection-flood
+resistant, hostile sample_interval values handled by saturating
+Instant arithmetic).
+
+- **Fixed: rollback u64 wraparound panic.** `rollback` with
+  `n >= 2^63` wrapped `len-1-n as i64` back to a POSITIVE
+  out-of-bounds index that passed the `< 0` guard and panicked the
+  handler thread (live-proven: rollback n=u64::MAX returned an empty
+  response). Bounds are now compared in u64 before any cast.
+- **Fixed: with_lock flock leak on panic.** A panic inside any
+  with_lock closure never reached `flock(LOCK_UN)`/`close(fd)` — the
+  leaked fd held the control-plane flock process-wide, wedging every
+  mutating op (commit/rollback/audit/watcher repair) with LOCK-HELD
+  until daemon restart, while lockless reads (status/diff/check)
+  kept the box looking healthy. Live-proven as a chain with the
+  rollback panic. with_lock now uses catch_unwind: the lock is
+  released on the unwind path and the client gets an actionable
+  error instead of a silently closed connection.
+- **Fixed: rollback `n` type discipline.** A present-but-invalid `n`
+  (string, negative, float) silently became the None path — "revert
+  the pending commit" — instead of failing loud; same class as the
+  v0.13.3 confirm_secs fix.
+- **Fixed: integration-suite drift-event race** (test-only): the
+  pf-drift wait loop matched ANY stale DRIFT_DETECTED from suite
+  churn and the unscoped tail-grep raced the 3s watcher (observed
+  live: PASS 390 / FAIL 2 with the event verifiably present seconds
+  later). The wait now scopes to THIS test's pf drift by counting
+  pf-scoped events before/after.
+- Tests: +3 unit (rollback bounds across the full u64 range,
+  with_lock panic-releases-lock, dispatch rejects wrong-typed n),
+  +4 integration (T41: hostile rollbacks → clean predates-history
+  errors, write plane alive after).
+
 ## 1.0.0 — 2026-11-11
 
 First stable release. No code changes over 0.14.0 — this is the

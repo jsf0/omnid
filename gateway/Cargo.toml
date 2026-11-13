@@ -1,6 +1,6 @@
 [package]
 name = "omnid-gnmi"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 
 # The gNMI northbound gateway. Deliberately a SEPARATE crate: the

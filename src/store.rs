@@ -264,12 +264,24 @@ impl Store {
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(Duration::from_secs(2));
         }
-        let out = f();
+        // v1.0.1 (pentest finding): a PANIC inside the closure must
+        // never leak the fd — and with it the flock. Live-proven on
+        // r1: an out-of-bounds panic in rollback wedged every
+        // mutating op with LOCK-HELD until daemon restart, while
+        // lockless reads (status/diff/check) kept the box looking
+        // healthy. catch_unwind both guarantees the unlock on the
+        // unwind path and converts the panic into an actionable
+        // error response instead of a silently closed connection.
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         unsafe {
             libc::flock(fd, libc::LOCK_UN);
             libc::close(fd);
         }
-        Ok(out)
+        out.map_err(|_| {
+            "operation panicked under the control-plane lock (lock released) — \
+             this is a BUG in omnid: report the op that triggered it"
+                .to_string()
+        })
     }
 }
 
@@ -323,6 +335,23 @@ mod tests {
         assert_eq!(s.read_pending().unwrap().unwrap().deadline, 99);
         s.clear_pending().unwrap();
         assert!(s.read_pending().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(s.hist_dir.parent().unwrap());
+    }
+
+    /// v1.0.1 (pentest finding): a panic inside a with_lock closure
+    /// must (a) surface as Err — never an empty response — and
+    /// (b) RELEASE the flock, or one panicking op wedges every
+    /// mutating op with LOCK-HELD until daemon restart while
+    /// lockless reads keep the box looking healthy.
+    #[test]
+    fn with_lock_panicking_closure_releases_the_lock() {
+        let s = test_store("lockpanic");
+        let first = s.with_lock(|| -> u64 { panic!("pentest: forced panic under lock") });
+        assert!(first.is_err(), "panicking closure must surface as Err");
+        // the regression this test guards: the SECOND op must
+        // acquire the lock immediately, not hit the 25s deadline.
+        let second = s.with_lock(|| 7u64);
+        assert_eq!(second.expect("lock must be free after a panic"), 7);
         let _ = std::fs::remove_dir_all(s.hist_dir.parent().unwrap());
     }
 }

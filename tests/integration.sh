@@ -1765,17 +1765,28 @@ $OMNID load /var/omnid/committed.conf >/dev/null \
 # pf artifact drift -> DRIFT_DETECTED with artifact names + hash
 # prefixes (never contents) + REPAIR_OK
 echo "# rogue line" >> /var/omnid/artifacts/pf-boot.conf
+# v1.0.1: scope the wait to THIS test's pf drift. The old loop
+# matched ANY DRIFT_DETECTED — a stale event from earlier suite
+# churn (bgpd/iked teardown drifts) satisfied it instantly, and the
+# unscoped tail-grep raced the 3s watcher (observed live on r1:
+# PASS 390 FAIL 2, with the pf event verifiably present seconds
+# later). Count pf drifts before, wait for the count to RISE, then
+# assert on the newest pf-scoped event.
+pfdrifts() { $OMNID log 400 | grep "DRIFT_DETECTED" | grep -c 'artifacts=\["pf"\]'; }
+PRE=$(pfdrifts)
 ROT=0
+DD=""
 i=0
 while [ $i -lt 20 ]; do
-    if $OMNID log 40 | grep -q "DRIFT_DETECTED"; then ROT=1; break; fi
+    if [ "$(pfdrifts)" -gt "$PRE" ]; then
+        DD=$($OMNID log 400 | grep "DRIFT_DETECTED" | grep 'artifacts=\["pf"\]' | tail -1)
+        ROT=1
+        break
+    fi
     sleep 1
     i=$((i+1))
 done
 [ $ROT -eq 1 ] && ok "DRIFT_DETECTED logged for the artifact drift" || bad "DRIFT_DETECTED never logged"
-# scope to THIS test's pf drift: the log may legitimately carry
-# DRIFT_DETECTED events from earlier suite churn (bgpd/iked tests)
-DD=$($OMNID log 60 | grep "DRIFT_DETECTED" | grep 'artifacts=\["pf"\]' | tail -1)
 echo "$DD" | grep -q 'artifacts=\["pf"\]' \
     && ok "drift event names the drifted artifact (pf)" || bad "drift event missing the artifact name ($DD)"
 echo "$DD" | grep -q "want_sha=" \
@@ -2144,6 +2155,29 @@ cp /var/omnid/gnmi-token /tmp/t40-bad && chmod 644 /tmp/t40-bad
 rm -f /tmp/t40-bad
 userdel -r omnprobe 2>/dev/null
 rcctl stop omnidgnmi 2>/dev/null
+
+echo
+echo "== T41: rollback u64 bounds + lock survivability (v1.0.1 pentest regression) =="
+# v1.0.1 pentest: rollback n>=2^63 used to wrap `len-1-n as i64` into a
+# POSITIVE out-of-bounds index that sailed past the `< 0` guard and
+# PANICKED the handler thread — and the panic leaked with_lock's fd,
+# wedging every mutating op with LOCK-HELD until restart while lockless
+# reads kept the box looking healthy (live-proven on r1).
+$OMNID rollback 18446744073709551615 >/dev/null 2>&1 \
+    && bad "rollback u64::MAX was ACCEPTED" \
+    || ok "rollback u64::MAX rejected"
+# the KEY assertion: the rejection must be a clean protocol error
+# (stage+detail), not an empty response from a dead handler thread
+$OMNID rollback 18446744073709551615 2>&1 | grep -q "predates history" \
+    && ok "rollback u64::MAX fails with the predates-history error" \
+    || bad "rollback u64::MAX: no clean error (empty response = handler panic)"
+$OMNID rollback 9223372036854775808 2>&1 | grep -q "predates history" \
+    && ok "rollback 2^63 fails with the predates-history error" \
+    || bad "rollback 2^63: no clean error"
+# write-plane survivability: a rejected rollback must leave the
+# control-plane lock FREE (the flock-leak regression)
+$OMNID audit >/dev/null 2>&1 && ok "audit (with_lock op) still works after hostile rollbacks" \
+    || bad "write plane wedged after hostile rollbacks (flock leak)"
 
 echo
 echo "== summary =="

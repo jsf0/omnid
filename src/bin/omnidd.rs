@@ -674,7 +674,23 @@ fn dispatch(req: Value, store: &Store) -> Value {
             txn::commit(store, confirm, req.get("comment").and_then(|v| v.as_str()).unwrap_or(""))
         }
         "confirm" => txn::confirm(store),
-        "rollback" => txn::rollback(store, req.get("n").and_then(|v| v.as_u64())),
+        // v1.0.1 (pentest finding): the same presence-vs-invalid
+        // discipline as confirm_secs (v0.13.3). A present-but-
+        // invalid n used to silently become the None path — i.e.
+        // "revert the pending commit" — instead of failing loud.
+        "rollback" => {
+            let n = match req.get("n") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) => Some(n),
+                    None => {
+                        return json!({"ok": false, "stage": "rollback",
+                            "detail": "n must be a non-negative integer (commits to revert)"});
+                    }
+                },
+            };
+            txn::rollback(store, n)
+        }
         "check" => txn::check(store),
         // v0.13.5 (gNMI northbound): the committed + candidate blobs
         // for the gateway's Get(/config) surface — EMBEDDED secret
@@ -793,5 +809,51 @@ fn dispatch(req: Value, store: &Store) -> Value {
             }
         }
         _ => json!({"ok": false, "stage": "dispatch", "detail": format!("unknown op {:?}", op)}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_store() -> Store {
+        let dir = std::env::temp_dir().join(format!(
+            "omnid-dispatch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let s = Store::at(dir.clone());
+        s.ensure();
+        s
+    }
+
+    /// v1.0.1 (pentest finding): the confirm_secs discipline (v0.13.3)
+    /// applied to rollback — a present-but-invalid n must fail loud,
+    /// not silently become the None path ("revert the pending commit").
+    #[test]
+    fn rollback_rejects_wrong_typed_n() {
+        let s = test_store();
+        for bad in [
+            serde_json::json!("1"),
+            serde_json::json!(-1),
+            serde_json::json!(1e30),
+            serde_json::json!(true),
+        ] {
+            let r = dispatch(serde_json::json!({"op": "rollback", "n": bad}), &s);
+            assert_eq!(
+                r.get("stage").and_then(|v| v.as_str()),
+                Some("rollback"),
+                "wrong-typed n={bad} must be rejected at dispatch, got: {r}"
+            );
+            assert!(!r.get("ok").and_then(|v| v.as_bool()).unwrap_or(true));
+        }
+        // absent n stays the legal "revert pending" form (clean error
+        // when nothing is pending)
+        let r = dispatch(serde_json::json!({"op": "rollback"}), &s);
+        assert!(!r.get("ok").and_then(|v| v.as_bool()).unwrap_or(true));
+        let _ = std::fs::remove_dir_all(s.hist_dir.parent().unwrap());
     }
 }

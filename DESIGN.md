@@ -1,4 +1,4 @@
-# omnid — design (v0.6)
+# omnid — design (v1.0)
 
 A transactional, unified control plane for OpenBSD: one canonical config
 file, atomic works-or-reverts commits, health-verified applies, verified

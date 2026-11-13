@@ -1,0 +1,120 @@
+.Dd $Mdocdate: November 11 2026$
+.Dt OMNIDD 8
+.Os
+.Sh NAME
+.Nm omnidd
+.Nd the omnid transactional control-plane daemon
+.Sh SYNOPSIS
+.Nm
+.Sh DESCRIPTION
+.Nm
+is the
+.Xr omnid 8
+control-plane daemon: it owns the committed configuration, executes
+verified transactions, regenerates every managed per-daemon config
+artifact, and enforces the committed state continuously.
+It is installed and enabled by
+.Pa install.sh
+and managed by
+.Xr rcctl 8 ;
+it takes no flags.
+.Pp
+The daemon is an OpenSSH-style privilege-separated process tree:
+a root supervisor, a pledged unprivileged child
+(user
+.Li _omnid )
+that owns everything under
+.Pa /var/omnid ,
+and a privileged helper used only for the operations the child's
+pledge forbids (e.g. live
+.Xr sysctl 8
+applies, dhcpd service control).
+The umask is tightened to 077 before any fork so no daemon file is
+ever observable with group/world permission bits.
+A crashing child is respawned by the supervisor with crash-loop
+backoff; supervisor lifecycle lines go to syslog
+.Pa ( /var/log/daemon ) ,
+while every business event (commit, revert, drift, repair, secrets)
+lands in both the structured event log
+.Pa ( /var/omnid/log/events.jsonl ,
+rendered by
+.Ic omnid log )
+and syslog with a stable
+.Sq EV=
+token.
+The supervisor also re-asserts data ownership each cycle and keeps
+the
+.Xr iked 8
+artifact root-owned
+.Pq Xr iked 8
+refuses configs owned by anyone else .
+.Sh BOOT BEHAVIOR
+The rc script orders
+.Nm
+before
+.Xr dhcpd 8
+and
+.Xr unbound 8
+so no base daemon ever starts against a stale artifact.
+At boot the system comes up from the managed artifacts (pf via the
+.Pa /etc/pf.conf
+symlink); when
+.Nm
+starts it runs one full drift sweep with repair, so a power-cycled
+box converges to the committed configuration within about a minute
+\(em interfaces, routes and every managed daemon included.
+A leftover WAL from a transaction that died mid-apply triggers the
+same re-deploy of the committed configuration.
+The watcher then enforces continuously: artifact contents every 3
+seconds, full live state every 30 seconds.
+The commit-confirm deadline lives in
+.Pa /var/omnid/pending.json
+and survives both SSH loss and daemon restarts.
+.Pp
+Hand edits of managed files
+.Pa ( /etc/pf.conf ,
+.Pa /etc/dhcpd.conf ,
+the canonical mirror
+.Pa /etc/omnid/omnid.conf ,
+or any managed artifact)
+are detected by the watcher within seconds and reverted; hand edits
+of the canonical file are stashed under
+.Pa /var/omnid/quarantine/
+and can be adopted as a candidate via
+.Ic omnid load .
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/omnid/omnid.conf
+Canonical configuration mirror (published by the daemon).
+.It Pa /etc/omnid/omnid.conf.candidate
+Working candidate (never auto-applied).
+.It Pa /var/omnid/committed.conf
+THE committed configuration blob.
+.It Pa /var/omnid/history/
+Every committed blob plus an index.
+.It Pa /var/omnid/wal/
+In-flight transaction journals.
+.It Pa /var/omnid/pending.json
+Commit-confirm deadline (survives restarts).
+.It Pa /var/omnid/sock
+Root-only control socket (the CLI's transport).
+.It Pa /var/omnid/artifacts/
+Generated per-daemon configs; the
+.Pa /etc
+config files are symlinks to these.
+.It Pa /var/omnid/secrets/
+Managed secret store (0600 files).
+.It Pa /var/omnid/log/events.jsonl
+Structured event log (rotated at 1 MiB x 5).
+.It Pa /var/omnid/quarantine/
+Stashes of hand-edited canonical files.
+.It Pa /etc/rc.d/omnid
+rc script
+.Pq Sy BEFORE : dhcpd unbound .
+.El
+.Sh SEE ALSO
+.Xr omnid.conf 5 ,
+.Xr omnid 8 ,
+.Xr omnid-gnmi 8 ,
+.Xr rcctl 8 ,
+.Xr syslogd 8

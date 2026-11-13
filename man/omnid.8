@@ -1,0 +1,217 @@
+.Dd $Mdocdate: November 11 2026$
+.Dt OMNID 8
+.Os
+.Sh NAME
+.Nm omnid
+.Nd transactional unified control plane client
+.Sh SYNOPSIS
+.Nm omnid
+.Cm status
+.Nm omnid
+.Cm check
+.Nm omnid
+.Cm diff
+.Nm omnid
+.Cm load
+.Ar file
+.Nm omnid
+.Cm commit
+.Op Fl -confirm Ar N
+.Op Fl -comment Ar comment
+.Nm omnid
+.Cm confirm
+.Nm omnid
+.Cm rollback
+.Op Ar N
+.Nm omnid
+.Cm history
+.Nm omnid
+.Cm audit
+.Op Fl -fix
+.Op Fl -quiet
+.Nm omnid
+.Cm secret
+.Cm set
+.Ar name
+.Nm omnid
+.Cm secret
+.Cm ls
+.Nm omnid
+.Cm secret
+.Cm rm
+.Ar name
+.Nm omnid
+.Cm debug-hash
+.Nm omnid
+.Cm log
+.Op Ar N
+.Op Fl f
+.Op Fl j
+.Op Fl w | Fl e | Fl c
+.Sh DESCRIPTION
+.Nm
+is the client of the
+.Xr omnidd 8
+control-plane daemon.
+It is a thin program by design: every operation is one JSON request
+over the root-only Unix socket
+.Pa /var/omnid/sock ,
+so the CLI and any future API share a single code path.
+.Pp
+The configuration model is candidate/committed:
+.Xr omnid.conf 5
+describes the whole box in one TOML file;
+.Cm load
+adopts a file as the working candidate (nothing is applied),
+.Cm check
+validates the candidate with the target daemons' own parsers
+.Pq Xr pfctl 8 Fl n , Xr bgpd 8 Fl n , Xr dhcpd 8 Fl n , Xr iked 8 Fl n ,
+and
+.Cm commit
+applies it as a verified transaction: validate, apply, verify, and
+\(em if anything fails \(em auto-revert to a
+.Em verified
+known-good configuration.
+A commit that would break the management path rolls back by
+construction (an
+.Ic allow
+rule for the management ports/nets is always injected first).
+.Sh COMMANDS
+.Bl -tag -width Ds
+.It Cm status
+Show committed/candidate/live state: pf enabled, the committed
+configuration hash and comment, whether the candidate differs,
+whether live state matches committed, history length, and any
+pending commit-confirm countdown.
+.It Cm check
+Validate the candidate without applying it.
+.It Cm diff
+Show the candidate vs committed difference.
+.It Cm load Ar file
+Adopt
+.Ar file
+(a TOML document) as the working candidate.
+Nothing reaches the running system.
+.It Cm commit Op Fl -confirm Ar N Op Fl -comment Ar comment
+Apply the candidate as a verified transaction.
+.Fl -confirm N
+arms an on-disk revert timer: unless
+.Cm confirm
+is run within
+.Ar N
+seconds, the change rolls back automatically \(em even if the SSH
+session or the daemon dies (the deadline lives in
+.Pa /var/omnid/pending.json ) .
+.Fl -comment
+attaches a free-text comment to the history entry.
+.It Cm confirm
+Keep a pending commit-confirm change (disarm the revert timer).
+.It Cm rollback Op Ar N
+Revert
+.Ar N
+commits back (default 1), or revert the pending unconfirmed commit.
+The rollback re-runs the verify pipeline and is only reported as
+successful if the live state hash matches the target.
+.It Cm history
+List committed revisions (seq, txn id, comment).
+.It Cm audit Op Fl -fix Op Fl -quiet
+Compare the running system against the committed configuration:
+per-daemon file drift, pf running ruleset drift, and interface,
+WireGuard, route, sysctl, dhcpd, unbound, bgpd, iked and resolver
+drift.
+.Fl -fix
+re-deploys the committed configuration and verifies the repair.
+.Fl -quiet
+(also
+.Fl q )
+is the cron shape: silent with exit 0 when clean, full report with
+exit 1 on drift, and a short report with exit 0 when a repair was
+performed.
+.It Cm secret Cm set Ar name
+Store a secret (read from stdin, never argv or shell history) as a
+0600 file under
+.Pa /var/omnid/secrets ,
+referenced from the configuration by
+.Ic private_key_file ,
+.Ic preshared_key_file ,
+.Ic wpakey_file ,
+.Ic md5_key_file ,
+.Ic md5_password_file
+or
+.Ic psk_file .
+Maximum size 4096 bytes.
+.It Cm secret Cm ls
+List stored secret names (never values).
+.It Cm secret Cm rm Ar name
+Remove a stored secret.
+.It Cm debug-hash
+Dump the live state-hash preimage to answer
+.Dq status says live != committed \(em which component?
+with evidence.
+.It Cm log Op Ar N Op Fl f Op Fl j Op Fl w | Fl e | Fl c
+Render the structured event log
+.Pa /var/omnid/log/events.jsonl :
+.Ar N
+lines (default 25),
+.Fl f
+follow (survives daemon restarts),
+.Fl j
+raw JSONL,
+and
+.Fl w ,
+.Fl e ,
+.Fl c
+filter to warn, err or crit severity and above.
+Events carry stable
+.Sq EV=
+tokens and are mirrored to syslog, so
+.Ic grep EV=APPLY_FAIL /var/log/daemon
+works from any shell.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /var/omnid/sock
+The daemon's root-only control socket.
+.El
+.Sh EXIT STATUS
+.Bl -tag -width Ds
+.It 0
+Success (for
+.Cm audit Fl -quiet :
+also when a repair succeeded).
+.It 1
+The operation failed and the auto-revert was applied and verified;
+also
+.Cm audit Fl -quiet
+with unfixed drift.
+.It 2
+Usage error (bad flags, unreadable file, bad
+.Fl -confirm
+value \(em never silently defaulted).
+.It 3
+Daemon unreachable at
+.Pa /var/omnid/sock ,
+or a protocol/transport error.
+.It 4
+The operation failed AND the auto-revert failed:
+manual console intervention may be required.
+.El
+.Sh EXAMPLES
+Apply a risky change with an escape hatch:
+.Bd -literal -offset indent
+# omnid load /root/edge.toml
+# omnid diff
+# omnid commit --confirm 120 --comment "peer migration"
+# omnid confirm        # keep it, or wait: it reverts itself
+.Ed
+.Pp
+Nightly drift check that mails root only when it matters:
+.Bd -literal -offset indent
+30 3 * * * /usr/local/bin/omnid audit --fix --quiet
+.Ed
+.Sh SEE ALSO
+.Xr omnid.conf 5 ,
+.Xr omnid-gnmi 8 ,
+.Xr omnidd 8 ,
+.Xr pfctl 8 ,
+.Xr syslogd 8

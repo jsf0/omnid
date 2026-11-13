@@ -290,6 +290,22 @@ mkdir -p /var/omnid/log
 chown _omnid:_omnid /var/omnid/log 2>/dev/null || true
 chmod 700 /var/omnid/secrets
 
+# v1.0.0: man pages (mdoc; installed to the standard base man dir).
+# Pages are plain files — a fresh checkout that never builds still
+# documents the box.
+if [ -d man ]; then
+    for _page in man/*; do
+        _sec="${_page##*.}"
+        case "$_sec" in
+        1|2|3|4|5|6|7|8|9) ;;
+        *) continue ;;
+        esac
+        install -d "/usr/local/man/man${_sec}"
+        install -m 0444 "$_page" "/usr/local/man/man${_sec}/$(basename "$_page")"
+    done
+    echo "installed man pages: omnid(8), omnidd(8), omnid.conf(5), omnid-gnmi(8)"
+fi
+
 rcctl enable omnid
 rcctl restart omnid 2>/dev/null || true
 echo "installed: omnidd daemon + omnid client"

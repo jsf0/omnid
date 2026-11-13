@@ -324,6 +324,11 @@ Enable: `rcctl enable omnidgnmi` (after install.sh; not started at
 boot by default). Proto bindings are vendored — target hosts never
 need protoc (see gateway/README-gnmi.md).
 
+See `DESIGN.md` for the architecture; the release docs are the man
+pages, installed by `install.sh` to /usr/local/man:
+`omnid(8)`, `omnidd(8)`, `omnid.conf(5)`, `omnid-gnmi(8)`.
+See `CHANGELOG.md` for the release history.
+
 ## Tests
 
 - `cargo test` — unit tests (crypto RFC 7748 vectors, model, store,

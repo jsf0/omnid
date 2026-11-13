@@ -1,0 +1,346 @@
+.Dd $Mdocdate: November 11 2026$
+.Dt OMNID.CONF 5
+.Os
+.Sh NAME
+.Nm omnid.conf
+.Nd the omnid unified box configuration
+.Sh DESCRIPTION
+.Nm
+is the single canonical configuration file
+.Pa ( /var/omnid/committed.conf
+is the authoritative blob; a mirror is published at
+.Pa /etc/omnid/omnid.conf ) .
+It is ordinary TOML: one file describes the firewall, interfaces,
+static routes, WireGuard, the DHCP server, the DNS forwarder, BGP,
+IKEv2, sysctls and the box resolver.
+Backup is a file copy; history and rollback are free because every
+commit is archived.
+.Pp
+Hand edits of the mirror are quarantined by the watcher and can be
+adopted as the working candidate with
+.Ic omnid load ;
+nothing reaches the running system without an explicit
+.Ic omnid commit .
+.Pp
+Adapter sections follow one contract:
+an absent section means the subsystem is never touched;
+a section with
+.Ic enabled = false
+means its config artifact is managed but the daemon is kept
+stopped.
+Secrets never appear in the file: key material lives in the managed
+secret store
+.Pa ( /var/omnid/secrets ,
+populated by
+.Ic omnid secret set )
+and is referenced by
+.Ic *_file
+keys, so the config blob and the transaction history carry paths,
+not keys.
+.Sh SECTIONS
+.Ss [management]
+Injected ahead of every operator firewall rule: an
+.Ic allow
+in/out pass for
+.Ic ports
+(default
+.Li [22] )
+from
+.Ic nets
+(default
+.Li ["0.0.0.0/0", "::/0"] ) ,
+so a commit cannot sever SSH.
+.Ic protect = false
+(default true) removes the injected rule.
+.Ss [firewall]
+Raw
+.Xr pf.conf 5
+rules, one string per entry in
+.Ic rules
+(last one wins as in pf; the generated artifact carries the standard
+omnid header and the injected management pass first).
+.Ic tables
+maps table names to address lists and becomes
+.Ic table <name> {...}
+definitions.
+.Ss [interfaces.NAME]
+Per-interface configuration:
+.Ic ips
+(addresses, e.g. "10.10.0.1/24"),
+.Ic description ,
+.Ic mtu ,
+.Ic up
+(bring the link up/down),
+.Ic create
+(create pseudo-devices such as
+.Xr vether 4 ,
+.Xr wg 4
+or
+.Xr lo 4
+clones; interfaces absent from the config are destroyed if owned),
+.Ic dhcp
+(WAN DHCP via
+.Xr dhcpleased 8 ) .
+Wireless radios take a
+.Ic wireless
+table:
+.Ic nwid ,
+.Ic wpakey
+(or
+.Ic wpakey_file
+for the secret store),
+.Ic chan ,
+.Ic mode
+.Pq e.g. hostap
+and
+.Ic hostap .
+Wireless config is applied at boot through the managed
+.Pa /etc/hostname.<if>
+artifact and live through netstart's per-line action, so the wpakey
+never crosses a runtime RPC surface or a resting argv.
+.Ss [routing.static]
+Static routes keyed by prefix:
+.Bd -literal -offset indent
+[routing.static]
+"10.99.0.0/24" = { gateway = "127.0.1.1" }
+"10.99.1.0/24" = { interface = "wg0" }   # interface route
+"10.98.0.5/32" = { gateway = "127.0.1.1" }
+.Ed
+.Pp
+Either
+.Ic gateway
+(next-hop address) or
+.Ic interface
+(directly attached).
+Renumbering converges: routes removed from the config are deleted,
+not just new ones added.
+.Ss [wireguard.NAME]
+Requires a matching
+.Ic [interfaces.NAME]
+(the interfaces adapter owns existence/addresses;
+.Ic create = true
+gives the full tunnel lifecycle).
+.Ic private_key
+(embedded) or
+.Ic private_key_file
+(secret store) \(em the key is applied via
+.Xr wg 8
+from a 0600 file, never argv; the derived public key is verified
+against what
+.Xr wg 4
+reports, or the commit fails.
+.Ic listen_port ,
+and
+.Ic peers
+as an array of tables:
+.Ic public_key ,
+.Ic allowed_ips ,
+.Ic endpoint
+(IPv4 literal or resolvable hostname),
+.Ic preshared_key
+or
+.Ic preshared_key_file ,
+.Ic persistent_keepalive ,
+.Ic description .
+.Ss [dhcpd]
+The ISC DHCP server:
+.Ic enabled ,
+.Ic listen
+(interface names),
+.Ic domain ,
+.Ic dns ,
+.Ic default_lease_time ,
+.Ic max_lease_time ;
+subnets keyed by prefix in
+.Ic subnets
+(each:
+.Ic router ,
+.Ic dns ,
+.Ic range
+(two entries: pool bounds; omit for reservations-only),
+.Ic shared_network
+to group subnets sharing L2);
+host reservations in
+.Ic hosts
+(each:
+.Ic mac ,
+.Ic address
+\(em must fall inside a configured subnet).
+Validated by
+.Xr dhcpd 8
+.Fl n ;
+service changes apply through the privileged parent (dhcpd has no
+reload); an unchanged artifact never bounces the service.
+.Ss [unbound]
+The DNS forwarder:
+.Ic enabled ,
+.Ic listen
+(interface names; the loopback listener is always present),
+.Ic access
+(client networks allowed to query),
+.Ic forwarders
+(each
+.Qq ip
+or, with DNS-over-TLS,
+.Qq ip#tls-server-name
+\(em required when
+.Ic tls_upstream = true
+so the certificate is validated),
+.Ic dnssec
+(validate answers; the root trust anchor is seeded by
+.Pa install.sh ) ,
+and
+.Ic records
+(static A records keyed by FQDN; the zone becomes a fully
+authoritative local-zone).
+.Ss [bgpd]
+The BGP daemon:
+.Ic enabled ,
+.Ic router_id
+(an IPv4 of this box),
+.Ic local_as ,
+.Ic fib_update
+(default true),
+.Ic networks
+(prefixes to originate),
+.Ic neighbors
+as an array of tables:
+.Ic remote ,
+.Ic remote_as ,
+.Ic description ,
+.Ic md5_key_file
+(secret store file holding an even-length hex string) or
+.Ic md5_password_file
+(password form; exactly one of the two),
+.Ic multihop
+(TTL),
+.Ic local_address ,
+.Ic route_reflector
+(RFC 4456) with optional
+.Ic cluster_id ,
+and
+.Ic extra
+(raw neighbor clauses: max-prefix, announce, holdtime, per-neighbor
+filters, ...; clauses owned by typed fields are rejected at load).
+.Ic policy
+is the raw policy surface:
+.Ic defines
+(top-level prefix-set/as-set/roa-set/rtr blocks, emitted before the
+globals) and
+.Ic rules
+(filter allow/deny/match lines, emitted after the generated defaults;
+last match wins, default-deny stays the floor).
+Everything is
+.Xr bgpd 8
+.Fl n
+gated; a config change applies by SIGHUP reload, so established
+sessions survive; md5 rotations auto-reset only the affected
+sessions via
+.Xr bgpctl 8 .
+.Ss [iked]
+The IKEv2 daemon:
+.Ic enabled ,
+.Ic globals
+(raw top-level lines: listen/set/couple/...;
+.Ic user ,
+.Ic psk ,
+.Ic include
+and
+.Ic ikev2
+are banned first-tokens),
+and
+.Ic policies
+as an array of tables:
+.Ic name
+(unique),
+.Ic proto
+.Pq esp default, or ah ,
+.Ic from
+/
+.Ic to
+(traffic selectors: CIDR, hostname, interface or group name,
+.Li any ,
+.Li dynamic ) ,
+.Ic local ,
+.Ic peer ,
+.Ic srcid ,
+.Ic dstid ,
+.Ic psk_file
+(secret store file holding even-length hex),
+.Ic extra
+(raw ikesa/childsa proposal clauses, tag, tap, ...).
+Validated by
+.Xr iked 8
+.Fl n ;
+config changes apply by
+.Ic ikectl reload
+and established SAs survive.
+.Ss [sysctl]
+Arbitrary sysctl entries keyed by name, applied live by the
+privileged setter and at boot through the managed
+.Pa /etc/sysctl.conf
+artifact:
+.Bd -literal -offset indent
+[sysctl]
+"net.inet.ip.forwarding" = "1"
+"kern.somaxconn" = "512"
+.Ed
+.Ss [resolver]
+Not a TOML section: the box resolver
+.Pa ( /etc/resolv.conf
+and
+.Pa /etc/dhcpleased.conf )
+is managed in place by the privileged parent so the router resolves
+through its own
+.Xr unbound 8 ;
+the operator's pre-install resolv.conf is kept as a restore seed.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /var/omnid/committed.conf
+The authoritative committed blob.
+.It Pa /etc/omnid/omnid.conf
+The published canonical mirror.
+.El
+.Sh EXAMPLES
+A complete edge router (see
+.Pa /root/edge.toml
+in the project README for the full version):
+.Bd -literal -offset indent
+[firewall]
+rules = ["block all", "pass out keep state"]
+
+[interfaces.vether0]
+ips = ["10.10.0.1/24"]
+create = true
+up = true
+
+[dhcpd]
+enabled = true
+listen = ["vether0"]
+domain = "edge.lan"
+dns = ["10.10.0.1"]
+
+[dhcpd.subnets."10.10.0.0/24"]
+router = "10.10.0.1"
+range = ["10.10.0.100", "10.10.0.200"]
+
+[unbound]
+enabled = true
+listen = ["vether0"]
+access = ["10.10.0.0/24"]
+forwarders = ["9.9.9.9#dns.quad9.net"]
+tls_upstream = true
+dnssec = true
+
+[sysctl]
+"net.inet.ip.forwarding" = "1"
+.Ed
+.Sh SEE ALSO
+.Xr bgpd.conf 5 ,
+.Xr dhcpd.conf 5 ,
+.Xr iked.conf 5 ,
+.Xr pf.conf 5 ,
+.Xr unbound.conf 5 ,
+.Xr omnid 8 ,
+.Xr omnid-gnmi 8 ,
+.Xr omnidd 8

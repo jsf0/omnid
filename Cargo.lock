@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "omnid"
-version = "0.13.5"
+version = "1.0.0"
 dependencies = [
  "libc",
  "serde",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "omnid-gnmi"
-version = "0.13.5"
+version = "1.0.0"
 dependencies = [
  "futures-core",
  "libc",

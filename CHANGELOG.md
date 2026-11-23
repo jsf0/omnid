@@ -3,6 +3,48 @@
 All notable changes to omnid. One section per release; the git
 history carries the full detail.
 
+## 1.0.4 — 2026-11-24
+
+Fifth live pentest pass (r1): creative attacks from the
+unprivileged local user. One trust-boundary finding (documented);
+the rest verified clean, including a full disk-exhaustion attack
+against the commit pipeline.
+
+- **Finding (documented): the syslog mirror is FORGEABLE by any
+  local user.** /dev/log is a world-writable socket and syslogd
+  performs no sender authentication — live-proven: an unprivileged
+  user injected indistinguishable `omnid[pid]:` lines (a fake
+  EV=COMMIT_OK for a nonexistent commit, a fake
+  EV=REVERT_FAILED_ALL "MANUAL CONSOLE INTERVENTION" critical, and
+  a fake supervisor crash-loop line) into /var/log/daemon, the
+  world-readable /var/log/messages, and hence any forwarded
+  collector stream. No code fix exists for classic /dev/log
+  forgery; the documentation now draws the boundary: the syslog
+  mirror is ADVISORY, the authoritative stream is the 0600
+  daemon-written events.jsonl (readable unforgeably via `omnid log`
+  or the token-authenticated gNMI Get /log). The README's remote-3am
+  recipe now shows the authenticated collection path alongside raw
+  syslog forwarding; omnidd(8) carries the trust-boundary note.
+  Also documented: local users can READ the event stream via
+  /var/log/messages (world-readable, *.notice routing) — acceptable
+  by design since events are deliberately secrets-free.
+- **Verified robust under full disk exhaustion:** a probe user
+  filled / to 101% (probe denied, root still writing into the
+  reserve). The commit pipeline failed CLOSED: `load` refused at the
+  candidate write; the commit died at VALIDATE — before any live
+  change; lo7 was never created; live==committed held; the daemon
+  stayed alive; the ladder ran honestly and emitted the
+  AUTO_REVERT_FAILED crit — which WAS recorded, because event
+  appends still fit in the last block's slack. Doc note: once that
+  slack exhausts the event log can go silent at the worst moment.
+- **Verified clean:** no setuid bits, no doas.conf entries, no cron
+  jobs referencing omnid; /var/log/daemon is 0640 (probe cannot
+  read the direct mirror); gateway running-state probes all fail
+  closed (HTTP/1.1 rejected, path traversal and unknown methods
+  UNIMPLEMENTED); the child's /tmp usage is confined to test code;
+  no env-var-reachable paths in the production binaries beyond the
+  root-env-only OMNID_EVENT_LOG.
+
 ## 1.0.3 — 2026-11-13
 
 Fourth live pentest pass (r1): a fully unprivileged local user

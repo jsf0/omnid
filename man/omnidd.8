@@ -42,6 +42,26 @@ rendered by
 and syslog with a stable
 .Sq EV=
 token.
+.Pp
+.Em Trust boundary (v1.0.4 pentest) .
+.Pa /dev/log
+is world-writable and syslogd performs no sender authentication \(em
+any local user can FORGE
+.Nm
+event lines (live-proven: fake COMMIT_OK, REVERT_FAILED_ALL and
+supervisor crash-loop lines) into the mirror.
+.Pa /var/log/messages
+(world-readable) lets any local user read the stream.
+The authoritative stream is the 0600 daemon-written
+.Pa events.jsonl ,
+readable remotely through the token-authenticated
+.Xr omnid-gnmi 8
+Get
+.Pa /log
+path.
+Treat mirrored text as advisory and verify pages against the
+authoritative stream before acting.
+.Pp
 The supervisor also re-asserts data ownership each cycle and keeps
 the
 .Xr iked 8

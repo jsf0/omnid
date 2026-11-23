@@ -270,6 +270,31 @@ datagram arrived at a remote collector, facility daemon):
    `DRIFT_DETECTED`, severity crit/err, etc. — the tokens are stable
    and grep-friendly.
 
+   **Trust boundary (v1.0.4 pentest finding): the syslog mirror is
+   FORGEABLE by any local user.** /dev/log is a world-writable
+   socket, and OpenBSD syslogd performs no sender authentication —
+   live-proven: an unprivileged user injected indistinguishable
+   `omnid[pid]:` lines (a fake `EV=COMMIT_OK`, a fake
+   `EV=REVERT_FAILED_ALL ... MANUAL CONSOLE INTERVENTION`, a fake
+   supervisor crash-loop line) into /var/log/daemon, the
+   world-readable /var/log/messages, and any forwarded stream. Treat
+   the mirror as ADVISORY: alert on it, but VERIFY a page before
+   acting — the authoritative stream is `omnid log` (the 0600
+   daemon-written events.jsonl), reachable unforgeably through the
+   authenticated gNMI gateway:
+
+       T=$(ssh root@router cat /var/omnid/gnmi-token)
+       ssh -L 57400:127.0.0.1:57400 root@router
+       gnmic -a 127.0.0.1:57400 --insecure -u omnid -p "$T" \
+           get --path /log/50
+
+   A high-integrity collector polls that path instead of (or in
+   addition to) trusting raw forwarded syslog. Also assume local
+   users can READ the event stream: `*.notice` routes it to the
+   world-readable /var/log/messages — the events are deliberately
+   secrets-free (names, tokens, sha prefixes only), so this is by
+   design, but nothing in the stream should be treated as private.
+
 2. **Nightly drift check that mails you only when it matters.**
    `omnid audit --quiet` is the cron shape: silent + exit 0 on a
    clean box (cron sends no mail); the full report + exit 1 on drift;

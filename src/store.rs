@@ -129,11 +129,19 @@ impl Store {
     }
 
     pub fn read_candidate(&self) -> Result<String, String> {
-        fs::read_to_string(&self.candidate).map_err(|e| format!("read candidate: {}", e))
+        match crate::sys::read_regfile(&self.candidate) {
+            Ok(Some(c)) => Ok(c),
+            Ok(None) => Err("read candidate: not found".to_string()),
+            Err(e) => Err(format!("read candidate: {}", e)),
+        }
     }
 
     pub fn read_committed(&self) -> Result<String, String> {
-        fs::read_to_string(&self.committed).map_err(|e| format!("read committed: {}", e))
+        match crate::sys::read_regfile(&self.committed) {
+            Ok(Some(c)) => Ok(c),
+            Ok(None) => Err("read committed: not found".to_string()),
+            Err(e) => Err(format!("read committed: {}", e)),
+        }
     }
 
     /// Write the authoritative committed blob (daemon-owned).
@@ -150,7 +158,7 @@ impl Store {
     /// at the user-facing path).
     pub fn migrate(&self) -> bool {
         if !self.committed.exists() && self.conf.exists() {
-            if let Ok(c) = fs::read_to_string(&self.conf) {
+            if let Ok(Some(c)) = crate::sys::read_regfile(&self.conf) {
                 if crate::sys::atomic_write(&self.committed, &c, 0o600).is_ok() {
                     return true;
                 }
@@ -165,10 +173,41 @@ impl Store {
 
     pub fn history(&self) -> Result<Vec<HistEntry>, String> {
         let idx = self.hist_dir.join("index.json");
-        match fs::read_to_string(&idx) {
-            Ok(s) => serde_json::from_str(&s).map_err(|e| format!("history index corrupt: {}", e)),
-            Err(_) => Ok(Vec::new()),
+        match crate::sys::read_regfile(&idx) {
+            Ok(None) => Ok(Vec::new()),
+            Ok(Some(s)) => {
+                let entries: Vec<HistEntry> = serde_json::from_str(&s)
+                    .map_err(|e| format!("history index corrupt: {}", e))?;
+                // v1.0.2 (pentest finding): the index is child-writable;
+                // an entry.file outside the history dir made `rollback`
+                // READ AND DEPLOY an attacker-chosen file (live-proven:
+                // "../../etc/omnid/evil.toml" was rolled back as config).
+                // Refuse the whole index when any file name is not a
+                // plain, traversal-free token.
+                for e in &entries {
+                    if !Self::valid_hist_file(&e.file) {
+                        return Err(format!(
+                            "history index corrupt: bad blob file name {:?} (traversal refused)",
+                            e.file
+                        ));
+                    }
+                }
+                Ok(entries)
+            }
+            Err(e) => Err(format!("history index: {}", e)),
         }
+    }
+
+    /// A history blob name is daemon-generated ("<seq>.conf") — a
+    /// single path token, no separators, no "..", nothing else.
+    fn valid_hist_file(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 128
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+            && name != "."
+            && name != ".."
     }
 
     pub fn append_history(&self, entry: &HistEntry, blob: &str) -> Result<(), String> {
@@ -182,7 +221,16 @@ impl Store {
     }
 
     pub fn history_blob(&self, file: &str) -> Result<String, String> {
-        fs::read_to_string(self.hist_dir.join(file)).map_err(|e| format!("read history blob: {}", e))
+        // v1.0.2: defense in depth — the same traversal-free name check
+        // as the index parser, at the read site itself.
+        if !Self::valid_hist_file(file) {
+            return Err(format!("history blob name {:?} refused (traversal)", file));
+        }
+        match crate::sys::read_regfile(&self.hist_dir.join(file)) {
+            Ok(Some(c)) => Ok(c),
+            Ok(None) => Err(format!("read history blob {}: not found", file)),
+            Err(e) => Err(format!("read history blob: {}", e)),
+        }
     }
 
     pub fn next_seq(&self) -> u64 {
@@ -192,11 +240,16 @@ impl Store {
     }
 
     pub fn read_pending(&self) -> Result<Option<Pending>, String> {
-        match fs::read_to_string(&self.pending) {
-            Ok(s) => serde_json::from_str(&s)
+        // v1.0.2: only a MISSING file is "no pending". A tampered
+        // (non-regular) or corrupt pending must be LOUD — silently
+        // treating it as absent would disarm the commit-confirm
+        // safety net.
+        match crate::sys::read_regfile(&self.pending) {
+            Ok(None) => Ok(None),
+            Ok(Some(s)) => serde_json::from_str(&s)
                 .map(Some)
                 .map_err(|e| format!("pending corrupt: {}", e)),
-            Err(_) => Ok(None),
+            Err(e) => Err(format!("read pending: {}", e)),
         }
     }
 
@@ -211,11 +264,12 @@ impl Store {
     }
 
     pub fn read_state(&self) -> Result<Option<StateFile>, String> {
-        match fs::read_to_string(&self.state) {
-            Ok(s) => serde_json::from_str(&s)
+        match crate::sys::read_regfile(&self.state) {
+            Ok(None) => Ok(None),
+            Ok(Some(s)) => serde_json::from_str(&s)
                 .map(Some)
                 .map_err(|e| format!("state file corrupt: {}", e)),
-            Err(_) => Ok(None),
+            Err(e) => Err(format!("read state: {}", e)),
         }
     }
 
@@ -335,6 +389,38 @@ mod tests {
         assert_eq!(s.read_pending().unwrap().unwrap().deadline, 99);
         s.clear_pending().unwrap();
         assert!(s.read_pending().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(s.hist_dir.parent().unwrap());
+    }
+
+    /// v1.0.2 (pentest finding): a child-writable history index with a
+    /// traversal file name made `rollback` READ AND DEPLOY an
+    /// attacker-chosen file (live-proven: "../../etc/omnid/evil.toml"
+    /// was deployed as a rollback). The parser and the read site must
+    /// both refuse such names.
+    #[test]
+    fn history_index_rejects_traversal_file_names() {
+        let s = test_store("traversal");
+        // a sane entry round-trips
+        let e = HistEntry {
+            seq: 1,
+            ts: 1,
+            txn_id: "t1".into(),
+            comment: "ok".into(),
+            file: "1.conf".into(),
+            sha256: "x".into(),
+        };
+        s.append_history(&e, "blob1").unwrap();
+        assert_eq!(s.history().unwrap().len(), 1);
+        assert_eq!(s.history_blob("1.conf").unwrap(), "blob1");
+        // traversal names are refused at the read site...
+        assert!(s.history_blob("../../etc/omnid/evil.toml").is_err());
+        assert!(s.history_blob("/etc/master.passwd").is_err());
+        assert!(s.history_blob("..").is_err());
+        // ...and poison the whole index at parse time
+        let idx = s.hist_dir.join("index.json");
+        let bad = r#"[{"seq":2,"ts":1,"txn_id":"t2","comment":"evil","file":"../../evil","sha256":"x"}]"#;
+        std::fs::write(&idx, bad).unwrap();
+        assert!(s.history().is_err());
         let _ = std::fs::remove_dir_all(s.hist_dir.parent().unwrap());
     }
 

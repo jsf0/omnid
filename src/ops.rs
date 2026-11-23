@@ -311,16 +311,24 @@ impl PrivOps for DirectOps {
         Ok(code == 0)
     }
     fn if_wlan_apply(&self, iface: &str, artifact: &str) -> Result<(i32, String, String), String> {
-        let text = std::fs::read_to_string(artifact)
-            .map_err(|e| format!("read {}: {}", artifact, e))?;
+        // v1.0.2: race-free at the open — the privsep validation runs
+        // earlier, but the child owns the tree and can swap the file
+        // in between; a FIFO must fail the op, not block the parent.
+        let text = match crate::sys::read_regfile(std::path::Path::new(artifact)) {
+            Ok(Some(t)) => t,
+            Ok(None) => return Err(format!("read {}: not found", artifact)),
+            Err(e) => return Err(format!("read {}: {}", artifact, e)),
+        };
         let argv = crate::privsep::wlan_apply_argv(&text, iface)?;
         let argv: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
         sys::run(IFCONFIG, &argv)
     }
     fn resolv_deploy(&self, artifact: &str) -> Result<(i32, String, String), String> {
-        let content = match std::fs::read_to_string(artifact) {
-            Ok(c) => c,
-            Err(e) => return Ok((1, String::new(), e.to_string())),
+        // v1.0.2: same race-free guarded open as if_wlan_apply.
+        let content = match crate::sys::read_regfile(std::path::Path::new(artifact)) {
+            Ok(Some(c)) => c,
+            Ok(None) => return Ok((1, String::new(), format!("read {}: not found", artifact))),
+            Err(e) => return Ok((1, String::new(), e)),
         };
         match sys::resolv_write(&content) {
             Ok(()) => Ok((0, String::new(), String::new())),

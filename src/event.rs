@@ -188,7 +188,13 @@ fn compact_data(data: &Value) -> Option<String> {
 /// rendered one-line summaries (`raw=false`).
 pub fn tail(n: usize, min_sev: Option<Sev>, raw: bool) -> Result<Vec<String>, String> {
     let path = std::env::var("OMNID_EVENT_LOG").unwrap_or_else(|_| EVENT_LOG.to_string());
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {}", path, e))?;
+    let text = match crate::sys::read_regfile(&path) {
+        Ok(Some(t)) => t,
+        // v1.0.2: absent or non-regular (planted FIFO) event log
+        // reads as EMPTY — `omnid log` returns nothing instead of
+        // wedging the caller's handler thread.
+        _ => return Ok(Vec::new()),
+    };
     let min = min_sev.unwrap_or(Sev::Debug);
     let mut out = Vec::new();
     for line in text.lines().rev() {

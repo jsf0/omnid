@@ -3,6 +3,57 @@
 All notable changes to omnid. One section per release; the git
 history carries the full detail.
 
+## 1.0.2 — 2026-11-13
+
+Third live pentest pass (r1): the "compromised child" threat model —
+attacks at the _omnid uid against the daemon's trust in child-writable
+state. Three findings fixed, all live-proven; the gateway was not
+touched this round.
+
+- **Fixed: history-index traversal → privileged deploy.** The
+  child-writable `history/index.json` carried an unchecked
+  `entry.file`; `history_blob` joined it to the history dir, so a
+  crafted entry read `/etc/omnid/<file>` (child-writable AND
+  child-unveiled) and **an operator's `omnid rollback` deployed the
+  attacker's TOML through the full privileged pipeline**
+  (live-proven with a committed-copy as the payload). Traversal
+  beyond the unveil set fails closed (verified against
+  /etc/master.passwd). Blob names are now validated as single
+  traversal-free tokens at index parse AND at the read site.
+- **Fixed: the child-side FIFO wedge class** (the v0.13.3 parent-side
+  class, now closed on the child). Plain `open(O_RDONLY)` on a planted
+  FIFO blocks forever — live-proven wedges at three sites: the
+  managed pf artifact (audit blocked while HOLDING the control-plane
+  flock → whole write plane LOCK-HELD), `pending.json` (confirm
+  blocked holding the flock; the confirm-timer thread died silently —
+  the commit-confirm safety net gone), and a wg secret file (commit
+  blocked holding the flock). Planted FIFOs survive restarts, so the
+  wedge recurred at every boot. All child-side state reads now go
+  through a race-free guarded helper (O_NONBLOCK open + fstat requires
+  a regular file): store files (committed/candidate/pending/state,
+  history index + blobs), secrets, the event log, artifact
+  drift-compare reads, and the watcher's kqueue arm; drift compares
+  read planted files as empty → the watcher SELF-HEALS by
+  regenerating the artifact. The parent's wlan/resolv/iked artifact
+  reads got the same race-free open (the privsep validation ran
+  earlier, but the child owns the tree and could swap the file
+  in between).
+- **Fixed: the expiry ladder now clears a hostile/failed pending.**
+  A corrupt/expired pending whose revert failed down the ladder
+  (garbage prev_blob → rescue rung) was never cleared: the timer
+  re-fired the failing ladder forever — an endless
+  rescue-vs-committed tug-of-war with history/event growth
+  (live-proven). Both terminal ladder arms (expiry + rollback-pending)
+  now clear the pending. A tampered (non-regular) pending also emits
+  a rate-limited PENDING_UNREADABLE warn — the safety net being
+  disabled is never silent.
+- Verified-clean (probed, no fix needed): wrong-typed/corrupt pending
+  content handled by clean errors; garbage prev_blob rides the
+  verified revert ladder to the rescue rung; beyond-unveil traversal
+  denied by pledge/unveil; `omnid load` validates and refuses to
+  adopt an invalid candidate (a failed load leaves the old candidate,
+  and the CLI is fail-loud about it).
+
 ## 1.0.1 — 2026-11-13
 
 Second live pentest pass (r1, OpenBSD 8.0): gateway round 2, daemon

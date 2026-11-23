@@ -164,7 +164,7 @@ pub fn apply(
     let ifaces = dhcp_ifaces(cfg);
     if !ifaces.is_empty() {
         let text = generate_dhcpleased(cfg);
-        let current = std::fs::read_to_string(dhcpleased_artifact).unwrap_or_default();
+        let current = crate::sys::read_file_or_default(dhcpleased_artifact);
         if current != text {
             // (v0.10.2: dhcpleased_artifact IS artifacts_dir.join(NAME) —
             // this used to write the same path twice, ignoring the first
@@ -183,8 +183,13 @@ pub fn apply(
             if resolv_seed.exists() {
                 let live = ops::get().resolv_show()?.unwrap_or_default();
                 if live.contains("nameserver 127.0.0.1") {
-                    let seed = std::fs::read_to_string(resolv_seed)
-                        .map_err(|e| format!("resolv seed: {}", e))?;
+                    let seed = match crate::sys::read_regfile(resolv_seed) {
+                        Ok(Some(s)) => s,
+                        Ok(None) => {
+                            return Err(format!("resolv seed {}: missing", resolv_seed.display()))
+                        }
+                        Err(e) => return Err(format!("resolv seed: {}", e)),
+                    };
                     crate::sys::atomic_write(resolv_artifact, &seed, 0o600)?;
                     let (code, _o, err) = ops::get().resolv_deploy(&resolv_artifact.to_string_lossy())?;
                     if code != 0 {
@@ -221,7 +226,7 @@ pub fn verify(
             return Err("verify resolver: dhcpleased is not running (required by dhcp = true interfaces)".to_string());
         }
         let want = generate_dhcpleased(cfg);
-        let have = std::fs::read_to_string(dhcpleased_artifact).unwrap_or_default();
+        let have = crate::sys::read_file_or_default(dhcpleased_artifact);
         if want != have {
             return Err("verify resolver: dhcpleased.conf artifact differs from the committed config".to_string());
         }
@@ -250,9 +255,11 @@ pub fn verify(
 /// convergence is a drift_report concern (audit --fix repairs it).
 pub fn state_line(resolv_artifact: &std::path::Path) -> Result<String, String> {
     let running = ops::get().dhcpleased_running().unwrap_or(false);
-    let artifact = std::fs::read_to_string(resolv_artifact)
+    let artifact = crate::sys::read_regfile(resolv_artifact)
+        .ok()
+        .flatten()
         .map(|c| crate::sys::sha256_hex(&c))
-        .unwrap_or_else(|_| "<none>".to_string());
+        .unwrap_or_else(|| "<none>".to_string());
     Ok(format!("resolver=dhcpleased:{},artifact:{}", running, artifact))
 }
 
@@ -265,7 +272,7 @@ pub fn drift(cfg: &Config, dhcpleased_artifact: &Path, resolv_seed: &Path) -> Va
             out.push(json!({"service": "dhcpleased", "running": false}));
         }
         let want = generate_dhcpleased(cfg);
-        let have = std::fs::read_to_string(dhcpleased_artifact).unwrap_or_default();
+        let have = crate::sys::read_file_or_default(dhcpleased_artifact);
         if want != have {
             out.push(json!({"artifact": DHCPLEASED_ARTIFACT_NAME, "mismatch": true}));
         }

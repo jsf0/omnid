@@ -165,6 +165,64 @@ pub fn read_file_capped(path: &Path, cap: usize) -> Result<String, String> {
     String::from_utf8(buf).map_err(|e| format!("read {}: not UTF-8: {}", path.display(), e))
 }
 
+/// v1.0.2 (pentest finding): child-side reads of daemon-owned state
+/// must never open a planted FIFO/socket — a plain open(O_RDONLY) on
+/// a FIFO with no writer BLOCKS FOREVER. Live-proven on r1: planted
+/// FIFOs at the pf artifact, pending.json and a wg secret file each
+/// wedged the audit/confirm/commit handler thread while it HELD the
+/// control-plane flock (write plane LOCK-HELD until restart), and
+/// the confirm-timer and watcher threads die silently. The planted
+/// files also survive restarts, so the wedge recurs at every boot.
+///
+/// O_NONBLOCK makes the open of a FIFO succeed instantly; fstat then
+/// requires a REGULAR file, fail-closed for everything else (the
+/// watcher/drift consumers then see drift and self-heal by
+/// regenerating the artifact). Ok(None) = file absent (ENOENT).
+pub fn read_regfile<P: AsRef<Path>>(path: P) -> Result<Option<String>, String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+    let path = path.as_ref();
+    let c = match std::ffi::CString::new(path.as_os_str().as_bytes()) {
+        Ok(c) => c,
+        Err(_) => return Err(format!("read {}: bad path", path.display())),
+    };
+    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(format!("open {}: {}", path.display(), e));
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        unsafe { libc::close(fd) };
+        return Err(format!("stat {}: {}", path.display(), std::io::Error::last_os_error()));
+    }
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        unsafe { libc::close(fd) };
+        return Err(format!(
+            "{}: not a regular file (planted FIFO/socket/directory refused)",
+            path.display()
+        ));
+    }
+    let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut s = String::new();
+    match std::io::Read::read_to_string(&mut f, &mut s) {
+        Ok(_) => Ok(Some(s)),
+        Err(e) => Err(format!("read {}: {}", path.display(), e)),
+    }
+}
+
+/// Guarded drift-comparison read: the file content, or "" when it is
+/// absent, non-regular (planted FIFO etc.) or unreadable. The empty
+/// string reads as drift so the watcher/audit --fix REGENERATES the
+/// artifact — the v0.13.3 self-heal pattern, now safe against the
+/// block.
+pub fn read_file_or_default<P: AsRef<Path>>(path: P) -> String {
+    read_regfile(path).ok().flatten().unwrap_or_default()
+}
+
 /// One-time tmp counter for atomic_write: names must be unique per
 /// PROCESS so two same-stem targets (a.key / a.conf — the old
 /// with_extension("tmp.new") mapped both to a.tmp.new) and any
@@ -434,7 +492,11 @@ pub fn iked_artifact_read() -> Result<String, String> {
             IKED_ARTIFACT
         ));
     }
-    std::fs::read_to_string(IKED_ARTIFACT).map_err(|e| format!("read {}: {}", IKED_ARTIFACT, e))
+    match crate::sys::read_regfile(std::path::Path::new(IKED_ARTIFACT)) {
+        Ok(Some(c)) => Ok(c),
+        Ok(None) => Err(format!("read {}: not found", IKED_ARTIFACT)),
+        Err(e) => Err(e),
+    }
 }
 
 fn iked_root_write(path: &str, content: &str) -> Result<(), String> {
@@ -754,5 +816,38 @@ mod tests {
             sha256_hex("abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    /// v1.0.2 (pentest finding): child-side reads must never block on
+    /// a planted FIFO (live-proven wedges: pf artifact, pending.json,
+    /// a wg secret). O_NONBLOCK + fstat must refuse non-regular files
+    /// instantly, ENOENT reads as absent, regular files read fine.
+    #[test]
+    fn read_regfile_refuses_nonregular_files_without_blocking() {
+        let dir = std::env::temp_dir().join(format!(
+            "omnid-regfile-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = dir.join("regular.conf");
+        std::fs::write(&reg, "hello").unwrap();
+        assert_eq!(read_regfile(&reg).unwrap(), Some("hello".to_string()));
+        assert_eq!(read_regfile(&dir.join("missing")).unwrap(), None);
+        // a FIFO with NO writer: a plain open would block forever
+        let fifo = dir.join("planted.fifo");
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let t0 = std::time::Instant::now();
+        let r = read_regfile(&fifo);
+        assert!(r.is_err(), "FIFO must be refused, got {r:?}");
+        assert!(t0.elapsed().as_secs() < 5, "FIFO open must not block");
+        // a directory is also not a regular file
+        assert!(read_regfile(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

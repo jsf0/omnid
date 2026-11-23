@@ -584,17 +584,35 @@ fn run_child(fd: RawFd) {
     // must not linger as an orphan.
     {
         let s = store.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            if let Ok(Some(p)) = s.read_pending() {
-                if p.deadline <= sys::now() {
-                    let r = txn::expiry_revert(&s);
-                    sys::syslog(6, &format!("child: expiry handling: {}", r));
+        std::thread::spawn(move || {
+            let mut ticks: u64 = 0;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                ticks += 1;
+                match s.read_pending() {
+                    Ok(Some(p)) => {
+                        if p.deadline <= sys::now() {
+                            let r = txn::expiry_revert(&s);
+                            sys::syslog(6, &format!("child: expiry handling: {}", r));
+                        }
+                    }
+                    // v1.0.2 (pentest finding): a tampered (non-regular)
+                    // or corrupt pending.json DISARMS the commit-confirm
+                    // safety net — the 3am contract says that must be
+                    // loud, not silent. Rate-limited to once a minute.
+                    Err(e) => {
+                        if ticks % 60 == 1 {
+                            event::emit(Sev::Warn, "PENDING_UNREADABLE",
+                                &format!("pending.json unreadable — the commit-confirm safety net is DISABLED until the file is fixed or removed: {}", e),
+                                json!({"detail": e}));
+                        }
+                    }
+                    Ok(None) => {}
                 }
-            }
-            if ops::get().ping().is_err() {
-                sys::syslog(4, "child: parent unreachable; exiting (no orphan)");
-                exit(0);
+                if ops::get().ping().is_err() {
+                    sys::syslog(4, "child: parent unreachable; exiting (no orphan)");
+                    exit(0);
+                }
             }
         });
     }

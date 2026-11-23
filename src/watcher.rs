@@ -22,8 +22,20 @@ pub fn spawn(store: Store) {
 }
 
 fn open_ro(path: &std::path::Path) -> i32 {
+    // v1.0.2: O_NONBLOCK + regular-file check — a planted FIFO at a
+    // watched path must not block the watcher thread forever (its
+    // death silently stops all drift enforcement).
     let c = CString::new(path.as_os_str().as_bytes()).unwrap_or_default();
-    unsafe { libc::open(c.as_ptr(), libc::O_RDONLY) }
+    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+    if fd < 0 {
+        return -1;
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 || st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        unsafe { libc::close(fd) };
+        return -1;
+    }
+    fd
 }
 
 fn add_vnode_watch(kq: i32, fd: i32) -> bool {

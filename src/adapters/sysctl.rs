@@ -110,7 +110,7 @@ pub fn verify(cfg: &Config, boot_artifact: &Path) -> Result<(), String> {
         }
     }
     let want = generate(cfg);
-    let have = std::fs::read_to_string(boot_artifact).unwrap_or_default();
+    let have = crate::sys::read_file_or_default(boot_artifact);
     if want != have {
         return Err("verify sysctl: installed artifact differs from the committed config".to_string());
     }
@@ -121,7 +121,7 @@ pub fn verify(cfg: &Config, boot_artifact: &Path) -> Result<(), String> {
 /// needed — combined_hash_universe is path-based like the dhcpd/
 /// unbound lines) and hash their live read-backs.
 pub fn state_line(boot_artifact: &Path) -> Result<String, String> {
-    let text = std::fs::read_to_string(boot_artifact).unwrap_or_default();
+    let text = crate::sys::read_file_or_default(boot_artifact);
     let mut parts = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -159,7 +159,7 @@ pub fn drift(cfg: &Config, boot_artifact: &Path) -> Value {
     }
     if !cfg.sysctl.is_empty() {
         let want = generate(cfg);
-        let have = std::fs::read_to_string(boot_artifact).unwrap_or_default();
+        let have = crate::sys::read_file_or_default(boot_artifact);
         if want != have {
             out.push(json!({"artifact": ARTIFACT_NAME, "mismatch": true}));
         }

@@ -253,7 +253,7 @@ pub fn state_line(name: &str, artifacts: &Path) -> Result<String, String> {
     // interface's committed state — reverting a transaction restores
     // the previous artifact bytes, so it must feed the hash.
     let hp = hostname_artifact_path(artifacts, name);
-    if let Ok(c) = std::fs::read_to_string(&hp) {
+    if let Ok(Some(c)) = crate::sys::read_regfile(&hp) {
         line.push_str(&format!(",hostname-if:{}", crate::sys::sha256_hex(&c)));
     }
     Ok(line)
@@ -323,7 +323,7 @@ fn sync_hostname_artifact(
         Some(w) => generate_hostname(&crate::model::resolve_wireless(w)?)?,
         None => String::new(),
     };
-    let current = std::fs::read_to_string(&path).unwrap_or_default();
+    let current = crate::sys::read_file_or_default(&path);
     if current == text {
         return Ok(false);
     }
@@ -578,7 +578,7 @@ pub fn verify(cfg: &Config, artifacts: &Path) -> Result<(), String> {
         // interfaces (or not yet created) are artifact-verified only.
         if let Some(w) = &icfg.wireless {
             let path = hostname_artifact_path(artifacts, name);
-            let disk = std::fs::read_to_string(&path).unwrap_or_default();
+            let disk = crate::sys::read_file_or_default(&path);
             let rw = crate::model::resolve_wireless(w)?;
             if disk != generate_hostname(&rw)? {
                 return Err(format!("verify iface {}: wireless artifact mismatch", name));
@@ -645,8 +645,7 @@ pub fn drift(cfg: &Config, old: &Config, artifacts: &Path) -> Value {
                     out.push(json!({"iface": name, "issues": {"dhcp": "autoconf not armed"}}));
                 }
                 if let Some(w) = &icfg.wireless {
-                    let disk = std::fs::read_to_string(hostname_artifact_path(artifacts, name))
-                        .unwrap_or_default();
+                    let disk = crate::sys::read_file_or_default(hostname_artifact_path(artifacts, name));
                     match crate::model::resolve_wireless(w)
                         .and_then(|rw| generate_hostname(&rw))
                     {
@@ -667,8 +666,7 @@ pub fn drift(cfg: &Config, old: &Config, artifacts: &Path) -> Value {
                         }
                     }
                 } else if cfg_iface(old, name).and_then(|o| o.wireless.as_ref()).is_some() {
-                    let disk = std::fs::read_to_string(hostname_artifact_path(artifacts, name))
-                        .unwrap_or_default();
+                    let disk = crate::sys::read_file_or_default(hostname_artifact_path(artifacts, name));
                     if !disk.is_empty() {
                         out.push(json!({"iface": name, "issues": {"wireless": "torn-down artifact not empty"}}));
                     }

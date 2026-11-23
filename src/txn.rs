@@ -432,6 +432,9 @@ pub fn rollback(store: &Store, n: Option<u64>) -> Value {
                                 vec![(p.prev_blob.clone(), cur_committed, Some(p.prev_state_hash.clone()), "pending-previous".to_string())],
                                 "rollback of pending commit failed",
                             );
+                            // v1.0.2: terminal — clear the pending (same
+                            // re-fire class as the expiry ladder).
+                            let _ = store.clear_pending();
                             json!({"ok": false, "stage": stage, "detail": detail, "revert": rb})
                         }
                     }
@@ -523,6 +526,14 @@ pub fn expiry_revert(store: &Store) -> Value {
                         vec![(p.prev_blob.clone(), cur_committed, Some(p.prev_state_hash.clone()), "pending-previous".to_string())],
                         "expiry revert failure",
                     );
+                    // v1.0.2 (pentest finding): the ladder is TERMINAL —
+                    // this pending will never deploy. Leaving it armed
+                    // re-fires the expiry (and its rescue deploys) at
+                    // every timer tick forever (live-proven with a
+                    // hostile pending: rescue-vs-committed tug-of-war).
+                    // Clear it; the box sits at the best verified rung
+                    // and the watcher converges to committed.
+                    let _ = store.clear_pending();
                     json!({"ok": false, "stage": stage, "detail": detail, "revert": rb})
                 }
             }
@@ -757,7 +768,7 @@ pub fn audit(store: &Store, fix: bool) -> Value {
         let expected_artifact = pf::generate(&cfg, &txn_id);
         // Read the boot artifact directly: the unprivileged child cannot
         // read /etc (the artifact is what /etc/pf.conf symlinks to).
-        let current_artifact = fs::read_to_string(boot_artifact(store)).unwrap_or_default();
+        let current_artifact = crate::sys::read_file_or_default(boot_artifact(store));
         let file_drift = current_artifact != expected_artifact;
 
         let live = store.read_state().ok().flatten().and_then(|s| {
@@ -910,7 +921,7 @@ pub fn repair_if_drift(store: &Store) -> Value {
             .unwrap_or_else(new_txn_id);
         let expected = pf::generate(&cfg, &txn_id);
         // Read the artifact directly (child cannot read /etc).
-        let actual = fs::read_to_string(boot_artifact(store)).unwrap_or_default();
+        let actual = crate::sys::read_file_or_default(boot_artifact(store));
         // WHICH artifact drifted — the first 3am question. The event
         // carries NAMES and sha256 prefixes, never contents: managed
         // artifacts embed PSK/MD5 literals.
@@ -935,7 +946,7 @@ pub fn repair_if_drift(store: &Store) -> Value {
                         return Ok(true); // not ours to watch
                     }
                     let e = expected?;
-                    let a = fs::read_to_string(actual_path).unwrap_or_default();
+                    let a = crate::sys::read_file_or_default(actual_path);
                     Ok(a == e)
                 };
             let dhcpd_ok = artifacts_match(
@@ -1010,9 +1021,9 @@ pub fn repair_if_drift(store: &Store) -> Value {
 /// reaches the running system without a verified commit.
 pub fn quarantine_canonical(store: &Store) -> Value {
     let inner = store.with_lock(|| {
-        let canonical = match fs::read_to_string(&store.conf) {
-            Ok(c) => c,
-            Err(_) => return json!({"ok": true, "action": "none"}),
+        let canonical = match crate::sys::read_regfile(&store.conf) {
+            Ok(Some(c)) => c,
+            _ => return json!({"ok": true, "action": "none"}),
         };
         let committed = match store.read_committed() {
             Ok(c) => c,

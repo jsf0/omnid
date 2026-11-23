@@ -1,6 +1,6 @@
 [package]
 name = "omnid"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "omnid - transactional unified control plane for OpenBSD (mgd-style commit/verify/rollback)"
 license = "MIT"

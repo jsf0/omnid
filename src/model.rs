@@ -859,8 +859,16 @@ pub fn valid_secret_path(s: &str) -> Result<(), String> {
 /// trimmed of trailing whitespace, non-empty, bounded.
 pub fn read_secret_file(path: &str) -> Result<String, String> {
     valid_secret_path(path)?;
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| format!("read secret {}: {} (create it with `omnid secret set`)", path, e))?;
+    // v1.0.2: guarded read — a planted FIFO at a secret path must
+    // fail the commit CLOSED (live-proven: it wedged the commit
+    // thread instead, holding the control-plane flock).
+    let content = match crate::sys::read_regfile(std::path::Path::new(path)) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return Err(format!("secret file {} missing (create it with `omnid secret set`)", path))
+        }
+        Err(e) => return Err(e),
+    };
     let t = content.trim();
     if t.is_empty() {
         return Err(format!("secret file {} is empty", path));

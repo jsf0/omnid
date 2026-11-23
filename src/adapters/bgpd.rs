@@ -274,7 +274,7 @@ pub fn apply(cfg: &Config, old: &Config, boot_artifact: &Path) -> Result<(), Str
         }
         Some(b) => {
             let text = generate(cfg)?;
-            let current = std::fs::read_to_string(boot_artifact).unwrap_or_default();
+            let current = crate::sys::read_file_or_default(boot_artifact);
             let artifact_changed = current != text;
             sys::atomic_write(boot_artifact, &text, 0o600)?;
 
@@ -343,7 +343,7 @@ pub fn verify(cfg: &Config, boot_artifact: &Path) -> Result<(), String> {
         return Err("verify bgpd: should be stopped but a bgpd process is running".to_string());
     }
     let want = generate(cfg)?;
-    let have = std::fs::read_to_string(boot_artifact).unwrap_or_default();
+    let have = crate::sys::read_file_or_default(boot_artifact);
     if want != have {
         return Err("verify bgpd: installed artifact differs from the committed config".to_string());
     }
@@ -353,9 +353,11 @@ pub fn verify(cfg: &Config, boot_artifact: &Path) -> Result<(), String> {
 /// One-line deterministic form for the combined state hash.
 pub fn state_line(boot_artifact: &Path) -> Result<String, String> {
     let is_running = running().unwrap_or(false);
-    let artifact = std::fs::read_to_string(boot_artifact)
+    let artifact = crate::sys::read_regfile(boot_artifact)
+        .ok()
+        .flatten()
         .map(|c| sys::sha256_hex(&c))
-        .unwrap_or_else(|_| "<none>".to_string());
+        .unwrap_or_else(|| "<none>".to_string());
     Ok(format!("bgpd=running:{},artifact:{}", is_running, artifact))
 }
 
@@ -373,7 +375,7 @@ pub fn drift(cfg: &Config, old: &Config, boot_artifact: &Path) -> Value {
     if cfg.bgpd.is_some() {
         match generate(cfg) {
             Ok(want) => {
-                let have = std::fs::read_to_string(boot_artifact).unwrap_or_default();
+                let have = crate::sys::read_file_or_default(boot_artifact);
                 if want != have {
                     out.push(json!({"artifact": ARTIFACT_NAME, "mismatch": true}));
                 }

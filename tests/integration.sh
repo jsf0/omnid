@@ -2180,6 +2180,101 @@ $OMNID audit >/dev/null 2>&1 && ok "audit (with_lock op) still works after hosti
     || bad "write plane wedged after hostile rollbacks (flock leak)"
 
 echo
+echo "== T42: compromised-child filesystem attacks (v1.0.2 pentest regression) =="
+# All probes act at the _omnid uid via the dropper. v1.0.2 fixed:
+# (a) history-index traversal -> privileged deploy of a child-chosen
+#     file, (b) the child-side FIFO wedge class (artifact/pending/
+#     secret reads now refuse non-regular files instead of blocking
+#     forever while HOLDING the control-plane flock), (c) the expiry
+#     ladder now clears a hostile/failed pending (was: endless
+#     rescue-vs-committed re-fire).
+
+# T42.1: history index traversal must NOT deploy a child-chosen file
+perl -e 'my($u,$g)=(getpwnam("_omnid"))[2,3]; $(=$)=$g+0; $<=$>=$u; exec @ARGV;' sh -c '
+    cp /var/omnid/history/index.json /var/omnid/history/index.t42
+    cp /var/omnid/committed.conf /etc/omnid/t42-evil.toml
+    python3 - <<PYEOF
+import json
+p="/var/omnid/history/index.json"
+idx=json.load(open(p))
+idx.append({"seq":999999,"ts":1,"txn_id":"t42","comment":"traversal","file":"../../etc/omnid/t42-evil.toml","sha256":"x"})
+open(p,"w").write(json.dumps(idx))
+PYEOF' >/dev/null 2>&1
+$OMNID rollback 0 >/dev/null 2>&1 \
+    && bad "T42: traversal rollback ACCEPTED" \
+    || ok "T42: traversal entry rejected by rollback"
+$OMNID history >/dev/null 2>&1 \
+    && bad "T42: traversal-poisoned index still accepted" \
+    || ok "T42: poisoned history index fails loud (no deploy surface)"
+perl -e 'my($u,$g)=(getpwnam("_omnid"))[2,3]; $(=$)=$g+0; $<=$>=$u; exec @ARGV;' sh -c '
+    mv /var/omnid/history/index.t42 /var/omnid/history/index.json
+    rm -f /etc/omnid/t42-evil.toml' >/dev/null 2>&1
+
+# T42.2: FIFO at pending.json — confirm must fail FAST (was: blocked
+# forever holding the flock; the safety-net timer thread died)
+perl -e 'my($u,$g)=(getpwnam("_omnid"))[2,3]; $(=$)=$g+0; $<=$>=$u; exec @ARGV;' sh -c '
+    rm -f /var/omnid/pending.json && mkfifo /var/omnid/pending.json' >/dev/null 2>&1
+T0=$(date +%s)
+$OMNID confirm >/dev/null 2>&1
+T1=$(date +%s)
+[ $((T1-T0)) -le 5 ] && ok "T42: pending-FIFO confirm fails fast ($((T1-T0))s, no wedge)" \
+    || bad "T42: confirm blocked $((T1-T0))s on the pending FIFO (wedge regression)"
+$OMNID audit >/dev/null 2>&1 && ok "T42: write plane free with a pending FIFO" \
+    || bad "T42: pending FIFO wedged the write plane"
+perl -e 'my($u,$g)=(getpwnam("_omnid"))[2,3]; $(=$)=$g+0; $<=$>=$u; exec @ARGV;' sh -c '
+    rm -f /var/omnid/pending.json' >/dev/null 2>&1
+
+# T42.3: FIFO at the managed pf artifact — audit must self-heal the
+# artifact instead of wedging (was: blocked open holding the flock)
+perl -e 'my($u,$g)=(getpwnam("_omnid"))[2,3]; $(=$)=$g+0; $<=$>=$u; exec @ARGV;' sh -c '
+    rm -f /var/omnid/artifacts/pf-boot.conf && mkfifo /var/omnid/artifacts/pf-boot.conf' >/dev/null 2>&1
+T0=$(date +%s)
+$OMNID audit --fix >/dev/null 2>&1
+RC=$?
+T1=$(date +%s)
+[ $((T1-T0)) -le 10 ] && ok "T42: pf-FIFO audit --fix bounded ($((T1-T0))s)" \
+    || bad "T42: audit wedged on the pf FIFO ($((T1-T0))s)"
+[ -f /var/omnid/artifacts/pf-boot.conf ] && ok "T42: pf artifact healed to a regular file" \
+    || bad "T42: pf artifact not healed (still planted/missing)"
+$OMNID audit >/dev/null 2>&1 && ok "T42: converged after pf-FIFO heal" || bad "T42: drift after heal"
+
+# T42.4: FIFO at a secret file — the commit must fail CLOSED, fast
+$OMNID secret set t42.key >/dev/null 2>&1 < /root/omnid-t/t42-secret.txt 2>/dev/null || true
+perl -e 'my($u,$g)=(getpwnam("_omnid"))[2,3]; $(=$)=$g+0; $<=$>=$u; exec @ARGV;' sh -c '
+    rm -f /var/omnid/secrets/t42.key && mkfifo /var/omnid/secrets/t42.key' >/dev/null 2>&1
+printf "[firewall]\nrules = [\"pass out keep state\"]\n[interfaces.wg7]\nips = [\"10.99.7.7/32\"]\ncreate = true\nup = true\n[wireguard.wg7]\nprivate_key_file = \"/var/omnid/secrets/t42.key\"\n" > $TDIR/t42.toml
+$OMNID load $TDIR/t42.toml >/dev/null 2>&1
+T0=$(date +%s)
+$OMNID commit --comment "T42 fifo secret" >/dev/null 2>&1
+RC=$?
+T1=$(date +%s)
+[ $RC -ne 0 ] && [ $((T1-T0)) -le 10 ] \
+    && ok "T42: FIFO secret commit fails closed fast ($((T1-T0))s)" \
+    || bad "T42: FIFO secret commit rc=$RC in $((T1-T0))s"
+$OMNID audit >/dev/null 2>&1 && ok "T42: write plane free after FIFO-secret commit" \
+    || bad "T42: FIFO secret wedged the write plane"
+perl -e 'my($u,$g)=(getpwnam("_omnid"))[2,3]; $(=$)=$g+0; $<=$>=$u; exec @ARGV;' sh -c '
+    rm -f /var/omnid/secrets/t42.key' >/dev/null 2>&1
+$OMNID secret rm t42.key >/dev/null 2>&1
+
+# T42.5: hostile EXPIRED pending — the ladder runs ONCE and clears it
+# (was: rescue-vs-committed re-fire at every timer tick)
+PRE=$( $OMNID log 400 | grep -c "EXPIRY_REVERT_FAILED" )
+perl -e 'my($u,$g)=(getpwnam("_omnid"))[2,3]; $(=$)=$g+0; $<=$>=$u; exec @ARGV;' sh -c '
+    printf "{\"txn_id\":\"t42\",\"deadline\":1000,\"prev_blob\":\"# NOT TOML\",\"prev_state_hash\":\"facc0ff0ba11\",\"ts\":1000}\n" > /var/omnid/pending.json' >/dev/null 2>&1
+sleep 12
+POST=$( $OMNID log 400 | grep -c "EXPIRY_REVERT_FAILED" )
+PEND=$(perl -e 'my($u,$g)=(getpwnam("_omnid"))[2,3]; $(=$)=$g+0; $<=$>=$u; exec @ARGV;' sh -c 'test -e /var/omnid/pending.json && echo present || echo cleared')
+if [ "$PEND" = "cleared" ] && [ $((POST-PRE)) -le 3 ]; then
+    ok "T42: hostile pending ladder ran $((POST-PRE))x and CLEARED it (no re-fire)"
+else
+    bad "T42: pending=$PEND re-fires=$((POST-PRE)) (ladder not terminal)"
+fi
+$OMNID audit --fix >/dev/null 2>&1
+omnid status | grep -q "live == committed: true" && ok "T42: converged at end" \
+    || bad "T42: not converged at end"
+
+echo
 echo "== summary =="
 echo "PASS: $PASS  FAIL: $FAIL"
 echo

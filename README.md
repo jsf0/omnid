@@ -322,7 +322,10 @@ redacted at the op layer).
 
 Enable: `rcctl enable omnidgnmi` (after install.sh; not started at
 boot by default). Proto bindings are vendored — target hosts never
-need protoc (see gateway/README-gnmi.md).
+need protoc (see gateway/README-gnmi.md). SECURITY: 57400 is an
+unprivileged port — anyone local can impersonate a stopped gateway
+and harvest tokens (live-proven); the refusal on bind-conflict says
+so; rotate the token on any surprise bind failure.
 
 See `DESIGN.md` for the architecture; the release docs are the man
 pages, installed by `install.sh` to /usr/local/man:

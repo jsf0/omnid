@@ -39,7 +39,11 @@ fi
 install -d -o _unbound -g _unbound -m 0755 /var/unbound/db 2>/dev/null
 [ -f /var/unbound/db/root.key ] && chown _unbound:_unbound /var/unbound/db/root.key
 
-cargo build --release
+# v1.0.3: --workspace — a bare `cargo build` in a root-package
+# workspace builds ONLY the root package, leaving the gateway member
+# stale (the r1 gateway silently ran its original v1.0.0 build for
+# three releases).
+cargo build --release --workspace
 install -m 0755 target/release/omnidd /usr/local/sbin/omnidd
 install -m 0755 target/release/omnid  /usr/local/bin/omnid
 # v0.13.5: the gNMI northbound gateway (separate crate/process; NOT

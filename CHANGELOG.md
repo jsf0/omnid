@@ -3,6 +3,43 @@
 All notable changes to omnid. One section per release; the git
 history carries the full detail.
 
+## 1.0.3 — 2026-11-13
+
+Fourth live pentest pass (r1): a fully unprivileged local user
+(omnprobe, no groups) attacking for local privilege escalation.
+
+- **Finding (documented + fail-closed hardening): gateway port
+  impersonation → token harvest → root-equivalent control.**
+  The default gateway port 57400 is in the unprivileged bind range.
+  Live-proven end to end: a probe user bound the port while the
+  gateway was down; the real gateway refused to start (fail-closed,
+  but the panic's reason was discarded under rc_bg); operator
+  automation presenting its bearer token delivered it to the
+  attacker's socket, and HPACK-decoding the 230-byte capture
+  recovered the exact token. The SSH tunnel is no mitigation — it
+  terminates on the same stealable port. Mitigation shipped: the
+  bind-conflict path now exits 2 with an explicit
+  IMPERSONATING/harvest/rotate-the-token refusal (and logs it via
+  syslog), the man page gained a SECURITY section, and both READMEs
+  carry the warning: on a multi-user box, any unexpected bind
+  failure is a possible token compromise. A unix-socket listener
+  for local automation is the structural fix (noted as planned).
+- **Verified-clean under the unprivileged vantage (no fix needed):**
+  the full permissions walk (every /var/omnid, /etc/omnid and
+  managed /etc path denied to the probe user); the control-socket
+  DAC gate (EACCES at connect); /var/omnid mode stability across
+  daemon restarts (0750 _omnid, no loosening window); the argv
+  observation attack against a commit with an embedded wg private
+  key (1,677 ps polls from the probe user + 16,719 kdump records:
+  zero secret sightings in any ps-visible channel); the
+  unauthenticated gateway battery (16 denial cases, no bypass; the
+  four non-denials are the known fail-closed decode/limit paths);
+  absolute exec paths throughout (no PATH-dependent execs); all
+  temp_dir() writes in test-only code paths. Hardening note: the
+  OMNID_EVENT_LOG env override in event.rs is root-env-only.
+- Tests: +3 integration (T43: bind-conflict refusal names the
+  impersonation vector, exit code 2, gateway restarts clean).
+
 ## 1.0.2 — 2026-11-13
 
 Third live pentest pass (r1): the "compromised child" threat model —

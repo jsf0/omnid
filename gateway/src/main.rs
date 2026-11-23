@@ -687,10 +687,25 @@ fn main() {
         });
         println!("omnid-gnmi listening on {addr} (confirm {confirm_secs}s, token-auth required)");
         gateway_log(6, &format!("gnmi gateway: listening on {addr} (token auth required)"));
-        Server::builder()
+        // v1.0.3 (pentest finding): 57400 is in the UNPRIVILEGED bind
+        // range — live-proven that a local user who grabs the port
+        // while the gateway is down receives operator automation's
+        // bearer token (the SSH tunnel lands on this same port), and
+        // a plain panic under rc discards the reason. Name the
+        // impersonation vector in the refusal.
+        if let Err(e) = Server::builder()
             .add_service(GNmiServer::new(svc))
             .serve(addr)
             .await
-            .expect("gNMI serve");
+        {
+            eprintln!(
+                "omnid-gnmi: REFUSING TO SERVE: cannot bind {addr} ({e}). If the address \
+                 is in use and you did not start another gateway, A LOCAL USER MAY BE \
+                 IMPERSONATING IT and harvesting automation tokens: investigate, then \
+                 rotate /var/omnid/gnmi-token."
+            );
+            gateway_log(3, &format!("gnmi gateway: bind {addr} failed: {e}"));
+            std::process::exit(2);
+        }
     });
 }

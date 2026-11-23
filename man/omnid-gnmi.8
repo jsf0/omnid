@@ -61,6 +61,23 @@ carries the remediation.
 A local user holding the token is, by definition, the automation
 identity; the token gates authorization, the SSH tunnel gates
 confidentiality.
+.Sh SECURITY
+The default port (57400) is in the
+.Em unprivileged
+bind range: any local user can bind it while the gateway is not
+running, and operator automation — including clients reaching it
+through
+.Ic ssh -L ,
+which terminates on the same port — will present its bearer token to
+whoever holds it (live-proven in the v1.0.3 pentest: a probe user
+captured and decoded the token from a single connection). The
+gateway fails closed when the port is already held and names the
+impersonation vector in its refusal; treat ANY unexpected
+bind failure on a multi-user box as a token compromise and rotate
+.Pa /var/omnid/gnmi-token .
+Keep the gateway stopped on multi-user boxes until automation needs
+it, and prefer running it behind a socket only root can replace (a
+unix-socket listener is planned as the local automation path).
 .Sh RPC SURFACE
 gNMI paths are vendor-defined;
 .Nm

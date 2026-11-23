@@ -2275,6 +2275,47 @@ omnid status | grep -q "live == committed: true" && ok "T42: converged at end" \
     || bad "T42: not converged at end"
 
 echo
+echo "== T43: gateway port impersonation refusal (v1.0.3 pentest regression) =="
+# v1.0.3 pentest: 57400 is in the UNPRIVILEGED bind range — a local
+# user holding it while the gateway is down receives automation's
+# bearer token (live-proven end-to-end this pass: captured + decoded).
+# The suite tests the CODE regression deterministically: whatever
+# holds the port, the gateway must refuse to serve, NAME the
+# impersonation vector, and exit 2. (The unprivileged-bind half is a
+# kernel property of ports >1024, proven by the live harvest; the
+# su-launched hold proved too flaky under the suite's environment.)
+rcctl stop omnidgnmi >/dev/null 2>&1
+sleep 2
+python3 - <<'PYEOF' &
+import socket, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+for _ in range(100):
+    try:
+        s.bind(("127.0.0.1", 57400)); break
+    except OSError:
+        time.sleep(0.2)
+s.listen(1)
+time.sleep(60)
+PYEOF
+HOLDPID=$!
+sleep 2
+timeout 15 /usr/local/sbin/omnid-gnmi --auth-file /var/omnid/gnmi-token > /tmp/t43-gw.out 2>&1
+grep -q "IMPERSONATING" /tmp/t43-gw.out \
+    && ok "T43: bind-conflict refusal names the impersonation vector" \
+    || bad "T43: bind refusal does not name impersonation ($(tr '\n' ' ' < /tmp/t43-gw.out | cut -c1-80))"
+timeout 15 /usr/local/sbin/omnid-gnmi --auth-file /var/omnid/gnmi-token >/dev/null 2>&1
+[ $? -eq 2 ] && ok "T43: gateway exits 2 on bind conflict (fail closed)" \
+    || bad "T43: gateway exit code on bind conflict is not 2"
+kill $HOLDPID 2>/dev/null
+pkill -f "import socket, time" 2>/dev/null
+sleep 1
+rcctl start omnidgnmi >/dev/null 2>&1; sleep 2
+rcctl check omnidgnmi >/dev/null 2>&1 \
+    && ok "T43: gateway restarts clean after release" \
+    || bad "T43: gateway did not come back"
+
+echo
 echo "== summary =="
 echo "PASS: $PASS  FAIL: $FAIL"
 echo

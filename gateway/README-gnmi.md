@@ -43,3 +43,10 @@ Reads never disclose secret values (the daemon redacts embedded
 secret fields). Set pushes land as `load` + `commit --confirm N` —
 the push auto-reverts in N seconds unless confirmed, which is the
 entire point of programmatic network config.
+
+SECURITY NOTE (v1.0.3 pentest): 57400 is in the unprivileged bind
+range — a local user who binds it while the gateway is down receives
+automation's bearer token (SSH tunnels terminate on the same port).
+The gateway refuses to serve when the port is held and says so; on a
+multi-user box, treat any unexpected bind failure as a possible
+token compromise and rotate /var/omnid/gnmi-token.

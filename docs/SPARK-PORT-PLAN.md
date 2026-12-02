@@ -2,18 +2,24 @@
 
 ## PICKUP — start here in a new session (update this block first)
 
-1. **GATE A PASSED + W3 COMPLETE + DEPLOYED (2026-12-02, v1.1.0).** GNAT
-   16.1+Ada on r1 (clean ~20h ports build). The proved core is now
-   WIRED INTO THE LIVE DAEMON behind feature `spark-core`
-   (default OFF; installed daemon untouched): redact_secrets +
-   rollback bounds run in the proved core via the C ABI, Rust kept
-   verbatim as fallback + in-suite oracle. Verified on r1: feature
-   build 120/0 (incl. 3 spark differentials), default 117/0 (v1.0.4
-   baseline byte-preserved). Rust→C-ABI→SPARK chain byte-exact on
-   the TARGET (19+6 probes). LESSON kept: unveil needs "c" for
-   O_CREAT. kqueue/boot-cycle fold into W4. Remaining W3 follow-ups: extend Capi as more modules land (W1);
-   the feature is now default-ON and LIVE on r1 (v1.1.0 install,
-   cold-boot verified).
+1. **v1.1.0 IS DEPLOYED LIVE ON r1 (2026-12-02) — fully committed.**
+   The `spark-core` feature is DEFAULT-ON: the RUNNING daemon executes
+   redact_secrets + the rollback bounds inside the GNATprove-proved
+   core via the C ABI (live-verified: diff shows `<redacted>`, raw
+   key 0 occurrences; suite 120/0 with core / 117/0 without; the
+   C-ABI chain byte-exact on the target). Cold-boot converged ×2
+   (install reboot + Joseph's VM resize). r1 is now 8 vCPU / 32 GB
+   (from 2/2GB) — the ~20h GNAT rebuild tax drops to ~hours.
+   NEXT ACTIONS, in order:
+   (a) W1 model-types port (lands liberty L2): read model.rs, design
+       the typed normalized model, port with the standard method;
+   (b) validation remainder (valid_hostname, parse_endpoint,
+       valid_mac, valid_md5_password, valid_secret_name/path,
+       valid_pf_net) under the L1 strict grammar — verbatim oracle in
+       tests/, per-module suite, extend Capi + spark_glue so new
+       proofs go live the same day;
+   (c) W4 shell port can start anytime (sys.rs first; kqueue + boot
+       cycles fold in there).
 2. **Everything else durable lives in:** this file (status below),
    `spark-core/README.md` (proof + differential + linking recipes),
    `SPARK-FEASIBILITY.md` (analysis of record), continuity records
@@ -21,29 +27,28 @@
    `differential-oracle-porting`, `omnid-router-ops`.
 3. **Proof state to beat:** 272/272 checks, 0 unproved
    (`cd spark-core && alr -n gnatprove --level=2 -j8`).
-4. **Next core modules (W1 queue):** model.rs validation remainder
-   (port/hostname/psk-hex forms, under the L1 strict grammar) →
-   state-hash preimage → TOML semantics → events → renderers.
-   Method: `references/porting-workflow.md` in the spark-proof-spike
-   skill (verbatim oracle first, Gold contract, differential corpus
-   with the historical attack values, closure-anchor in the main).
+4. **Method for every new module:** `references/porting-workflow.md`
+   in the spark-proof-spike skill (verbatim oracle first, Gold
+   contract, differential corpus with the historical attack values,
+   closure-anchor in the main — gnatprove analyzes the main's
+   closure ONLY). Divergences (v2.0 liberties, plan SS1.5) are
+   ASSERTED against goldens, never silent.
 5. r1 ops rules: config changes ONLY through omnid transactions;
-   pf is last-match-wins; verify outbound with TCP+DNS, not ping.
+   pf is last-match-wins; verify outbound with TCP+DNS, not ping;
+   `omnid rollback` reverts pending commits, NOT candidates (clear a
+   candidate with `omnid load /var/omnid/committed.conf`).
 
 ---
 
-**Status line (2026-12-01):** GO (Joseph's decision). Phase 1 in
-progress — GNAT 16.1 + Ada building on r1 from ports (compiling gcc's
-own Ada frontend at last check). Phase 2 running ahead of plan:
-five core modules shipped and proved, **272/272 checks, 0 unproved**;
-five differential suites green (21 + 87 + 35 + 73 + 26, including
-10 asserted liberty divergences: 8×L1, 2×L3). Interop gate
-(Rust→C-ABI→SPARK) measured and PASSED on Linux.
-
-This is the living plan; `SPARK-FEASIBILITY.md` is the analysis of
-record that justifies it. Update this file at every milestone.
-
----
+**Status line (2026-12-02, v1.1.0):** GO — FULLY COMMITTED. Proved
+core is the DEFAULT build and is DEPLOYED LIVE on r1 (cold-boot
+verified ×2). W1: six modules proved, **272/272 checks, 0
+unproved**; five differential suites green (21 + 87 + 35 + 73 + 26,
+with 10 asserted liberty divergences: 8×L1, 2×L3). Liberties
+L1/L3/L4/L5 shipped; L2 lands with the model-types port. r1: OpenBSD
+8.0, GNAT 16.1, 8 vCPU / 32 GB. GATE A passed; risk #1 (toolchain
+rot) retired as top risk. Next: W1 (a)+(b) above, then W4 shell
+port, W5 interface, W6 assembly, W7 validation → omnid 2.0.
 
 ## 1. Objective and end-state definition
 

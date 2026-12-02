@@ -2,7 +2,7 @@
 
 ## PICKUP — start here in a new session (update this block first)
 
-1. **GATE A PASSED (2026-12-02); W3 COMPLETE (same day).** GNAT
+1. **GATE A PASSED + W3 COMPLETE + DEPLOYED (2026-12-02, v1.1.0).** GNAT
    16.1+Ada on r1 (clean ~20h ports build). The proved core is now
    WIRED INTO THE LIVE DAEMON behind feature `spark-core`
    (default OFF; installed daemon untouched): redact_secrets +
@@ -11,9 +11,9 @@
    build 120/0 (incl. 3 spark differentials), default 117/0 (v1.0.4
    baseline byte-preserved). Rust→C-ABI→SPARK chain byte-exact on
    the TARGET (19+6 probes). LESSON kept: unveil needs "c" for
-   O_CREAT. kqueue/boot-cycle fold into W4. Remaining W3 follow-ups:
-   enable the feature in install.sh when you want it live (operator
-   decision), and extend Capi as more modules land (W1).
+   O_CREAT. kqueue/boot-cycle fold into W4. Remaining W3 follow-ups: extend Capi as more modules land (W1);
+   the feature is now default-ON and LIVE on r1 (v1.1.0 install,
+   cold-boot verified).
 2. **Everything else durable lives in:** this file (status below),
    `spark-core/README.md` (proof + differential + linking recipes),
    `SPARK-FEASIBILITY.md` (analysis of record), continuity records

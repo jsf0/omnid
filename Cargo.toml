@@ -5,6 +5,13 @@ edition = "2021"
 description = "omnid - transactional unified control plane for OpenBSD (mgd-style commit/verify/rollback)"
 license = "MIT"
 
+[features]
+# Proved SPARK core (spark-core/): redact_secrets and the rollback
+# bounds run in the GNATprove-proved Ada core through the C ABI.
+# v2.0 semantics (L3 key-token redaction) when enabled. OFF by
+# default; requires GNAT (OpenBSD ports lang/gcc, SUBPACKAGE=-ada).
+spark-core = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

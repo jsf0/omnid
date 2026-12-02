@@ -37,6 +37,11 @@ usage:
 ";
 
 fn main() {
+    // v2.0 spark-core: elaborate the proved Ada runtime BEFORE privilege
+    // separation and pledge (idempotent; wrappers also self-initialize).
+    #[cfg(feature = "spark-core")]
+    omnid::spark_glue::ensure_init();
+
     // Unix CLI hygiene: die quietly on SIGPIPE (e.g. `omnid log | head`
     // or `| grep -q`), instead of panicking on EPIPE mid-println.
     unsafe {

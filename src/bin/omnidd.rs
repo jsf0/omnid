@@ -85,6 +85,11 @@ extern "C" fn on_sigterm(_sig: libc::c_int) {
 }
 
 fn main() {
+    // v2.0 spark-core: elaborate the proved Ada runtime BEFORE privilege
+    // separation and pledge (idempotent; wrappers also self-initialize).
+    #[cfg(feature = "spark-core")]
+    omnid::spark_glue::ensure_init();
+
     // Security-audit fix (H2/H3): tighten the umask BEFORE any fork or
     // bind so every child inherits it. This closes the world-readable
     // windows on (a) UnixListener::bind, which takes no mode argument

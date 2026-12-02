@@ -454,10 +454,26 @@ pub fn rollback(store: &Store, n: Option<u64>) -> Value {
         // for n >= 2^63, producing a POSITIVE out-of-bounds index
         // that sailed past the `< 0` guard and panicked the handler
         // thread (live-proven: rollback n=u64::MAX).
-        if n >= hist.len() as u64 {
-            return json!({"ok": false, "stage": "rollback", "detail": format!("rollback {} predates history ({} entries)", n, hist.len())});
-        }
-        let target_idx = hist.len() - 1 - n as usize;
+        //
+        // v2.0: under feature `spark-core` the same invariant is a
+        // PROVED Gold contract (Omnid.History.Rollback_Index: Some(i)
+        // implies i = len-1-n and i < len, for every (len, n); the
+        // wrap is unrepresentable). The Rust arithmetic below stays
+        // as the reference/oracle for the default build.
+        #[cfg(feature = "spark-core")]
+        let target_idx = match crate::spark_glue::rollback_target_index(hist.len(), n) {
+            Some(i) => i,
+            None => {
+                return json!({"ok": false, "stage": "rollback", "detail": format!("rollback {} predates history ({} entries)", n, hist.len())});
+            }
+        };
+        #[cfg(not(feature = "spark-core"))]
+        let target_idx: usize = {
+            if n >= hist.len() as u64 {
+                return json!({"ok": false, "stage": "rollback", "detail": format!("rollback {} predates history ({} entries)", n, hist.len())});
+            }
+            hist.len() - 1 - n as usize
+        };
         let entry = hist[target_idx].clone();
         let blob = match store.history_blob(&entry.file) {
             Ok(b) => b,
@@ -613,6 +629,22 @@ pub fn check(store: &Store) -> Value {
 /// computed by the caller BEFORE redaction, so a key rotation still
 /// shows as a change — the value just never reaches the terminal.
 pub fn redact_secrets(text: &str) -> String {
+    #[cfg(feature = "spark-core")]
+    {
+        // Proved path (v2.0 / L3): fall through to the audited Rust
+        // implementation on any boundary error — the proven core only
+        // widens guarantees, never narrows them.
+        if let Some(out) = crate::spark_glue::redact(text) {
+            return out;
+        }
+    }
+    redact_secrets_rust(text)
+}
+
+/// v1.x reference implementation, retained VERBATIM: the default
+/// implementation and the live oracle for the spark-core differential
+/// (see the feature-gated tests below and spark-core/README.md).
+fn redact_secrets_rust(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
         // Diff markers (+/-) and TOML indentation must survive.
@@ -1158,5 +1190,95 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- spark-core differential (feature-gated) ------------------------
+    //
+    // Under the feature, `redact_secrets` IS the proved SPARK path and
+    // `redact_secrets_rust` is the retained v1.x reference. The tests
+    // assert: byte-parity on the shared corpus, the checked-in v2.0
+    // goldens (deliberate L3 divergences), and the proved rollback
+    // bounds — including the v1.0.1 attack values.
+    #[cfg(feature = "spark-core")]
+    mod spark_core {
+        use super::*;
+        use std::path::PathBuf;
+
+        fn dir(sub: &str) -> PathBuf {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("spark-core/tests")
+                .join(sub)
+        }
+
+        #[test]
+        fn redact_parity_on_shared_corpus() {
+            let mut n = 0;
+            for entry in std::fs::read_dir(dir("corpus")).unwrap() {
+                let p = entry.unwrap().path();
+                let text = std::fs::read_to_string(&p).unwrap();
+                assert_eq!(
+                    redact_secrets(&text),
+                    redact_secrets_rust(&text),
+                    "parity failed on {}",
+                    p.display()
+                );
+                n += 1;
+            }
+            assert!(n >= 15, "corpus missing?");
+        }
+
+        #[test]
+        fn redact_goldens_are_the_v2_spec() {
+            let mut n = 0;
+            for entry in std::fs::read_dir(dir("corpus-diverge")).unwrap() {
+                let p = entry.unwrap().path();
+                let name = p.file_stem().unwrap().to_str().unwrap().to_string();
+                let text = std::fs::read_to_string(&p).unwrap();
+                let golden =
+                    std::fs::read_to_string(dir("expected").join(format!("{name}.out")))
+                        .unwrap();
+                assert_eq!(
+                    redact_secrets(&text),
+                    golden,
+                    "v2 golden mismatch on {name} (L3 divergence)"
+                );
+                // the divergence is real: the reference impl must NOT
+                // produce the golden (else the case isn't a divergence)
+                assert_ne!(
+                    redact_secrets_rust(&text),
+                    golden,
+                    "{name} is not actually divergent"
+                );
+                n += 1;
+            }
+            assert!(n >= 2, "divergence corpus missing?");
+        }
+
+        #[test]
+        fn rollback_bounds_proved_path() {
+            // proved contract, exercised: Some(i) => i = len-1-n and
+            // i < len; None for n >= len. v1.0.1 attack values included.
+            for (len, n) in [
+                (0usize, 0u64),
+                (5, 0),
+                (5, 4),
+                (5, 5),
+                (5, 6),
+                (1000, 999),
+                (1000, 1000),
+                (5, 9223372036854775807),
+                (5, 9223372036854775808),
+                (5, u64::MAX),
+            ] {
+                let r = crate::spark_glue::rollback_target_index(len, n);
+                if n >= len as u64 {
+                    assert!(r.is_none(), "len={len} n={n}: must reject");
+                } else {
+                    let i = r.unwrap_or_else(|| panic!("len={len} n={n}: must accept"));
+                    assert_eq!(i, len - 1 - n as usize, "len={len} n={n}: exact index");
+                    assert!(i < len);
+                }
+            }
+        }
     }
 }

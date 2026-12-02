@@ -18,3 +18,9 @@ pub mod store;
 pub mod sys;
 pub mod txn;
 pub mod watcher;
+
+// The proved SPARK core bridge (feature `spark-core`): redaction and
+// rollback bounds run inside the GNATprove-proved Ada core via the C
+// ABI. Proof state: spark-core/README.md. OFF by default.
+#[cfg(feature = "spark-core")]
+pub mod spark_glue;

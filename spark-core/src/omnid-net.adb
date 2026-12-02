@@ -18,17 +18,12 @@ package body Omnid.Net with SPARK_Mode is
       for J in S'Range loop
          pragma Loop_Invariant (V <= 255);
          pragma Loop_Invariant
-           (for all K in S'First .. J - 1 =>
-              (Is_Digit (S (K))
-               or else (K = S'First and then S (K) = '+')));
+           (for all K in S'First .. J - 1 => Is_Digit (S (K)));
          if Is_Digit (S (J)) then
             V := V * 10 + (Character'Pos (S (J)) - Character'Pos ('0'));
             if V > 255 then
                return (Ok => False);
             end if;
-         elsif J = S'First and then S (J) = '+' then
-            --  u32::from_str's optional sign: consumed, not a digit.
-            null;
          else
             return (Ok => False);
          end if;
@@ -36,10 +31,6 @@ package body Omnid.Net with SPARK_Mode is
 
       --  Rust: p.starts_with('0') && p.len() > 1  ->  reject
       if S'Length > 1 and then S (S'First) = '0' then
-         return (Ok => False);
-      end if;
-      --  u32::from_str rejects a bare sign.
-      if S'Length = 1 and then S (S'First) = '+' then
          return (Ok => False);
       end if;
       return (Ok => True, Value => V);
@@ -58,21 +49,19 @@ package body Omnid.Net with SPARK_Mode is
       for J in S'Range loop
          pragma Loop_Invariant (V <= 255);
          pragma Loop_Invariant
-           (for all K in S'First .. J - 1 =>
-              (Is_Digit (S (K))
-               or else (K = S'First and then S (K) = '+')));
+           (for all K in S'First .. J - 1 => Is_Digit (S (K)));
          if Is_Digit (S (J)) then
             V := V * 10 + (Character'Pos (S (J)) - Character'Pos ('0'));
             if V > 255 then
                return (Ok => False);
             end if;
-         elsif J = S'First and then S (J) = '+' then
-            null;
          else
             return (Ok => False);
          end if;
       end loop;
-      if S'Length = 1 and then S (S'First) = '+' then
+      --  L1 strict grammar: plen leading zeros are rejected like
+      --  octets ("/024" was valid in v1.x Rust; diverged deliberately).
+      if S'Length > 1 and then S (S'First) = '0' then
          return (Ok => False);
       end if;
       return (Ok => True, Value => V);

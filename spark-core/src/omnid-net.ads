@@ -52,9 +52,10 @@ package Omnid.Net with SPARK_Mode is
    function Is_Digit (C : Character) return Boolean is
      (C in '0' .. '9');
 
-   --  One dotted-quad field, exactly Rust parse_ipv4's inner logic:
-   --  u32::from_str (optional '+', decimal digits, must fit u32)
-   --  then n <= 255, then the no-leading-zero rule.
+   --  One dotted-quad field under the v2.0 STRICT grammar (plan §1.5,
+   --  liberty L1): decimal digits only (NO '+' sign forms — Rust's
+   --  u32::from_str accepted "+1"/"+05"; those are now rejected),
+   --  value <= 255, no leading zeros beyond a single digit.
    function Parse_Octet (S : String) return Ipv4_Result
    with
      Pre  => S'First >= 1
@@ -69,9 +70,9 @@ package Omnid.Net with SPARK_Mode is
                 (Is_Digit (S (J))
                  or else (J = S'First and then S (J) = '+'))));
 
-   --  u8::from_str semantics (Rust integer parse): optional single
-   --  leading '+', digits, value <= 255; NO leading-zero rule (unlike
-   --  Parse_Octet — "/024" is a valid plen).
+   --  Plen text under the v2.0 STRICT grammar (liberty L1): digits
+   --  only, value <= 255; leading zeros now REJECTED too (Rust's
+   --  u8::from_str accepted "/024" — diverged deliberately).
    function Parse_Plain (S : String) return Ipv4_Result
    with
      Pre  => S'First >= 1

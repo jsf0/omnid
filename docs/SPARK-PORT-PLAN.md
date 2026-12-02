@@ -12,10 +12,11 @@
    `SPARK-FEASIBILITY.md` (analysis of record), continuity records
    (decision, plan, milestones), skills `spark-proof-spike`,
    `differential-oracle-porting`, `omnid-router-ops`.
-3. **Proof state to beat:** 271/271 checks, 0 unproved
+3. **Proof state to beat:** 268/268 checks, 0 unproved
    (`cd spark-core && alr -n gnatprove --level=2 -j8`).
 4. **Next core modules (W1 queue):** model.rs validation remainder
-   (port/hostname/psk-hex forms) → state-hash preimage → TOML semantics → events → renderers.
+   (port/hostname/psk-hex forms, under the L1 strict grammar) →
+   state-hash preimage → TOML semantics → events → renderers.
    Method: `references/porting-workflow.md` in the spark-proof-spike
    skill (verbatim oracle first, Gold contract, differential corpus
    with the historical attack values, closure-anchor in the main).
@@ -27,8 +28,10 @@
 **Status line (2026-12-01):** GO (Joseph's decision). Phase 1 in
 progress — GNAT 16.1 + Ada building on r1 from ports (compiling gcc's
 own Ada frontend at last check). Phase 2 running ahead of plan:
-five core modules shipped and proved, **271/271 checks, 0 unproved**;
-five differential suites green (20 + 87 + 35 + 73 + 26). Interop gate
+five core modules shipped and proved, **268/268 checks, 0 unproved** (v2.0 strict
+grammar, liberty L1, shrank the proof surface);
+five differential suites green (20 + 87 + 35 + 73 + 26 — the 73
+includes 8 asserted L1 divergences). Interop gate
 (Rust→C-ABI→SPARK) measured and PASSED on Linux.
 
 This is the living plan; `SPARK-FEASIBILITY.md` is the analysis of
@@ -57,6 +60,28 @@ Ada-native authenticated control interface.
 - The C-ABI bridge (`Omnid.Capi` + `libsparkcore.gpr`) is the
   **migration path only** — it exists while the Rust daemon still
   runs, then disappears.
+
+### 1.5 Port liberties (pre-deployment freedom — Joseph, 2026-12-01)
+
+Nothing is deployed; the Rust implementation is a REFERENCE DESIGN, not
+a compatibility contract. The SPARK core adopts the following
+DELIBERATE divergences (each flips corpus expectations, is recorded in
+the module README, and the verbatim Rust oracle becomes the reference
+point against which the divergence is asserted, not matched):
+
+| # | Liberty | Rationale |
+|---|---|---|
+| L1 | **Strict integer grammar everywhere**: digits only, no `+` sign forms, canonical decimal (no leading zeros). Rust's `str::parse` accepts `+1.2.3.4` and `+05` — parser side effects, not design. | Operator-facing grammar should be strict; kills the `+05` zero-check escape class |
+| L2 | **Parsed, normalized, typed model**: parse once, carry `u32`+`plen` (never the original text) — `AddrPrefix.addr: String` and its alias ambiguity die | One source of truth; re-parse classes vanish |
+| L3 | **Redaction classifies by parsed key token**, not prefix-with-space — the latent no-space escape (`private_key=x` passing through) dies | Robust under any future non-rendered-text use |
+| L4 | **One auth form (token)** — the `omnid`+password credential form existed for gnmic flags; gNMI is dropped, so the form is | Simpler auth spec, less surface |
+| L5 | (optional) **Digest-compare instead of length-leaking ct_eq** | Removes the last data-dependent branch |
+
+NOT floating: the five product requirements (DESIGN.md), kernel/system
+truths (pf last-match-wins, bgpd grammar, route semantics), the
+pentest lessons. The config format stays TOML (good operator surface;
+byte-compat of the v1 surface is NOT promised anymore — the grammar
+may tighten, which is exactly L1).
 
 ## 2. Status dashboard
 

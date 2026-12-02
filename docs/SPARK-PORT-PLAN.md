@@ -2,11 +2,17 @@
 
 ## PICKUP — start here in a new session (update this block first)
 
-1. **Check the r1 GNAT build** (the in-flight item, started 2026-12-01):
-   `ssh -i ~/.ssh/r1 root@45.77.111.139 'tail -3 /root/gnat-build.log; ls /usr/local/bin/gnat*'`
-   Build done → do W2.3/W2.4 (gnatmake hello; pledged hello-daemon).
-   Build failed → diagnose log; the port recipe is in the
-   `spark-proof-spike` skill (references/openbsd-gnat-target.md).
+1. **GATE A PASSED (2026-12-02).** GNAT 16.1+Ada installed on r1
+   (ports build: ~20 h wall on 2 vCPU, zero errors, zero interventions).
+   Proof artifacts: proved Omnid.History compiled UNMODIFIED on
+   OpenBSD and runs correctly on the v1.0.1 attack values; the
+   pledged hello-daemon (spark-core/tests/openbsd/hello_pledge.adb)
+   enforces pledge+unveil from Ada, ktrace-verified (write inside
+   unveil works; read outside is kernel-blocked). LESSON: unveil needs
+   the "c" permission for O_CREAT — "rw" alone blocks file creation.
+   NEXT: W3 (wire omnid_capi into the Rust daemon on r1) can start;
+   kqueue watcher / boot-cycle fold into W4. Rebuild tax repeats at
+   each OS release (~a day unattended, evidenced as routine).
 2. **Everything else durable lives in:** this file (status below),
    `spark-core/README.md` (proof + differential + linking recipes),
    `SPARK-FEASIBILITY.md` (analysis of record), continuity records

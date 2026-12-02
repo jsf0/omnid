@@ -3,19 +3,33 @@
 --
 --  Usage:
 --    omnid_core redact <input-file> <output-file>
---    omnid_core rbidx  <len> <n>     (prints "OK <idx>" or "REJECT")
+--    omnid_core rbidx  <len> <n>         (prints "OK <idx>" or "REJECT")
+--    omnid_core cteq   <fileA> <fileB>  (prints "EQ" or "NE")
 
 with Ada.Command_Line;
 with Ada.Direct_IO;
 with Ada.Text_IO;
+with Omnid.Auth;
 with Omnid.History;
+with Omnid.Ladder;
 with Omnid.Redact;
 
-procedure Omnib_Core is
+procedure Omnid_Core is
 
    package Char_IO is new Ada.Direct_IO (Character);
    use type Omnid.Redact.Status_Kind;
-   use type Omnid.History.Seq;
+
+   --  Closure anchors: gnatprove analyzes the main's closure, so every
+   --  core package is anchored here (each anchor doubles as a
+   --  compile-time smoke check of its contract).
+   Auth_Anchor   : constant Boolean :=
+                     Omnid.Auth.Ct_Equal
+                       ((Len => 1, Bytes => (1 => 'x', others => ASCII.NUL)),
+                        (Len => 1, Bytes => (1 => 'x', others => ASCII.NUL)));
+   Ladder_Anchor : constant Boolean :=
+                     Omnid.Ladder.Revert_Reachable
+                       ((Phase => Omnid.Ladder.Validate, Verified => False));
+   pragma Unreferenced (Auth_Anchor, Ladder_Anchor);
 
    Mode : constant String := Ada.Command_Line.Argument (1);
 
@@ -77,13 +91,45 @@ procedure Omnib_Core is
       end if;
    end Do_Rbidx;
 
+   --  Read up to Max_Token_Length bytes of a file as a Token.
+   function Read_Token (Name : String) return Omnid.Auth.Token is
+      F : Char_IO.File_Type;
+      N : Natural;
+      T : Omnid.Auth.Token;
+   begin
+      Char_IO.Open (F, Char_IO.In_File, Name);
+      N := Natural'Min
+             (Natural (Char_IO.Size (F)), Omnid.Auth.Max_Token_Length);
+      for J in 1 .. N loop
+         Char_IO.Read (F, T.Bytes (J));
+      end loop;
+      Char_IO.Close (F);
+      T.Len := N;
+      return T;
+   end Read_Token;
+
+   procedure Do_Cteq is
+      A : constant Omnid.Auth.Token :=
+            Read_Token (Ada.Command_Line.Argument (2));
+      B : constant Omnid.Auth.Token :=
+            Read_Token (Ada.Command_Line.Argument (3));
+   begin
+      if Omnid.Auth.Ct_Equal (A, B) then
+         Ada.Text_IO.Put_Line ("EQ");
+      else
+         Ada.Text_IO.Put_Line ("NE");
+      end if;
+   end Do_Cteq;
+
 begin
    if Mode = "rbidx" then
       Do_Rbidx;
+   elsif Mode = "cteq" then
+      Do_Cteq;
    else
       Do_Redact;
    end if;
 exception
    when others =>
       Ada.Command_Line.Set_Exit_Status (1);
-end Omnib_Core;
+end Omnid_Core;

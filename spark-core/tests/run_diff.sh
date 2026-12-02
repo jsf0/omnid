@@ -24,5 +24,23 @@ for f in tests/corpus/*.in; do
         echo "    rs: "; od -c "tests/out/$name.rs" | head -4
     fi
 done
-echo "differential: $PASS pass, $FAIL fail"
+#  L3 divergences (v2.0): key-token classification — no-space and tab
+#  key forms are NOW redacted; v1.x Rust passed them through verbatim.
+#  Each divergent corpus file is asserted against a golden file (the
+#  v2 spec) AND asserted to DIFFER from the verbatim v1.x oracle.
+for f in tests/corpus-diverge/*.in; do
+    name=$(basename "$f" .in)
+    ./bin/omnid_core redact "$f" "tests/out/$name.div-ada"
+    ./tests/out/redact_ref "$f" "tests/out/$name.div-rs"
+    if cmp -s "tests/out/$name.div-ada" "tests/expected/$name.out" \
+       && ! cmp -s "tests/out/$name.div-ada" "tests/out/$name.div-rs"; then
+        PASS=$((PASS+1)); echo "  PASS(diverge): $name (L3)"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL(diverge): $name"
+        echo "    golden vs ada:"; diff "tests/expected/$name.out" "tests/out/$name.div-ada" | head -4
+        echo "    ada vs rust:  "; diff "tests/out/$name.div-ada" "tests/out/$name.div-rs" | head -4
+    fi
+done
+
+echo "differential (+L3 divergences): $PASS pass, $FAIL fail"
 [ "$FAIL" -eq 0 ]

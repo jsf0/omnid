@@ -9,14 +9,14 @@ differentially tested against the verbatim Rust original.
 
 | Module | Mirrors (v1.0.4 bd1694b) | Proof | Differential |
 |---|---|---|---|
-| `Omnid.Redact` | `txn.rs redact_secrets` (+ `text.lines()` semantics) | AoRTE on all inputs, Gold functional contract on `Redact_Line` (output is either the line verbatim or prefix-through-first-'=' + redaction suffix — nothing else is possible), proved capacity bound, fail-closed overflow | **20/20** corpus byte-identical to Rust (`tests/run_diff.sh`) |
+| `Omnid.Redact` | `txn.rs redact_secrets` (+ `text.lines()` semantics) — **v2.0 (L3)**: classification by parsed KEY TOKEN, so `private_key=x` (no space) and tab forms are redacted too; v1.x passed them verbatim | AoRTE on all inputs, Gold functional contract on `Redact_Line`, proved capacity bound, fail-closed overflow | **19 parity + 2 L3 divergences** vs verbatim Rust, goldens checked in (`tests/run_diff.sh`) |
 | `Omnid.History` | `txn.rs:457-460` rollback-index bounds (the v1.0.1 u64-wrap panic class, fixed form) | Gold: the `Ok` result is exactly `len-1-n` and in bounds; the reject branch is exactly `n >= len`. The wrap is unrepresentable for every `(len, n)` | **87/87** vs the verbatim fixed Rust logic, incl. `2^63-1`, `2^63`, `u64::MAX` (`tests/run_rbidx.sh`) |
 | `Omnid.Capi` + `libsparkcore.gpr` | the Tier-1/Tier-2 boundary (C ABI) | plain Ada — unproven by design (address arithmetic, buffer overlays) | **Rust→C-ABI→SPARK chain byte-exact** over the corpus + rollback probes (`tests/run_cabi.sh`, 26/26) |
 | `Omnid.Ladder` | `txn.rs` validate→apply→verify→commit ladder + revert path (productionized from `../spark-spike`) | commit unreachable unless verified (also by type predicate: "committed but unverified" unrepresentable); revert reachable from every pre-commit phase (v1.0.2 wedge class) | proofs only — this is a spec-level model; no Rust oracle exists by design |
 | `Omnid.Net` | `model.rs` IPv4/CIDR slice: `parse_ipv4` (580), `parse_addr_prefix` (567), `ip_in_prefix` (926, the v0.10.2 kernel-verified match) — **under the v2.0 strict grammar (plan §1.5 L1)**: digits-only integers, no `+` forms, canonical plen (v1.x Rust accepted `+1.2.3.4`, `+05`, `/024` — all now REJECTED by design) | Gold-lite on the octet accept language (≤255, no leading zeros, digits only); definitional Gold on the mask semantics; Silver (total) on the parsers | **73/73** vs verbatim `model.rs` — 65 byte-identical + **8 asserted L1 divergences** (`check_diverge` proves v2.0 is stricter where intended) (`tests/run_net.sh`) |
 | `Omnid.Auth` | `gateway/src/main.rs` ct_eq + the v0.14.0 mandatory-token auth (Bearer form, omnid+password form) | **the v0.14.0 CRITICAL as a theorem**: `Handle_Request` — if the response is Denied, Committed state is bit-for-bit unchanged, for every credential/token/payload. Ct_Equal pinned functionally to bytewise equality while keeping the constant-time loop shape (OR-accumulate, no early exit on content) | **35/35** cteq differential vs verbatim gateway `ct_eq` (`tests/run_auth.sh`) |
 
-Whole-core proof state: **268/268 checks, 0 unproved** (gnatprove level 2).
+Whole-core proof state: **272/272 checks, 0 unproved** (gnatprove level 2).
 
 Where a module deliberately diverges from v1.x Rust (pre-deployment
 liberties, plan §1.5), the oracle becomes the REFERENCE POINT, not the
@@ -35,18 +35,21 @@ into the Rust daemon itself.
 - `tests/redact_ref.rs` — the Rust oracle: `redact_secrets` copied
   VERBATIM from `../src/txn.rs`. When the daemon's function changes,
   re-copy and re-run.
-- `tests/corpus/` — adversarial inputs (CRLF, no-space forms, `_file`
-  reference forms, diff markers, empty files, double-CR, trailing LF
-  variants).
+- `tests/corpus/` — adversarial parity inputs (CRLF, `_file` reference
+  forms, diff markers, empty files, double-CR, trailing LF variants).
+- `tests/corpus-diverge/` + `tests/expected/` — v2.0 liberty cases:
+  inputs whose v2 behavior intentionally differs from v1.x Rust, with
+  checked-in golden outputs (the v2 spec) asserted to DIFFER from the
+  verbatim oracle.
 - `tests/run_diff.sh` — build both, compare byte-for-byte.
 
 ## Reproduce
 
 ```sh
 alr -n with gnatprove        # first run downloads GNATprove
-alr -n gnatprove --level=2 -j8    # 268/268, 0 unproved
+alr -n gnatprove --level=2 -j8    # 272/272, 0 unproved
 alr -n build                      # CLI harness
-sh tests/run_diff.sh              # 20/20 redact differential
+sh tests/run_diff.sh              # 19 parity + 2 L3 golden divergences
 sh tests/run_rbidx.sh             # 87/87 rollback differential
 sh tests/run_auth.sh              # 35/35 ct_eq differential
 sh tests/run_net.sh               # 73/73 IPv4/CIDR differential

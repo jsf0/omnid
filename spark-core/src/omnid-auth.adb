@@ -6,28 +6,34 @@ package body Omnid.Auth with SPARK_Mode is
    -- Ct_Equal --
    -------------
 
-   --  Verbatim port of gateway ct_eq: one data-dependent branch on
-   --  LENGTH (as in the Rust original), then a uniform loop over all
-   --  meaningful positions with a monotone OR-accumulator — no early
-   --  exit on content. Ghost counter D mirrors the accumulator's
-   --  zero-ness for the prover.
+   --  v2.0 (L5): NO data-dependent branch at all.  A fixed 256-
+   --  iteration loop over the full padded buffer; per-position XOR
+   --  folded with OR (monotone — no cancellation), and the length
+   --  difference folded in as one more OR term (constant per call,
+   --  entering only as data).  Ghost counter D mirrors the
+   --  accumulator's zero-ness for the prover.
    function Ct_Equal (A, B : Token) return Boolean is
-      X : Byte := 0;                        --  the accumulator (OR-fold)
-      D : Natural := 0;                     --  ghost: contamination count
+      X     : Byte := 0;
+      D     : Natural := 0;
+      Ldiff : constant Byte := (if A.Len = B.Len then 0 else 1);
    begin
-      if A.Len /= B.Len then
-         return False;                       --  length gate (as in Rust)
-      end if;
-      for J in 1 .. A.Len loop
-         pragma Loop_Invariant (D <= J - 1);
+      --  Length difference enters BEFORE the loop as pure data —
+      --  the loop then has no data-dependent control flow at all.
+      X := Ldiff;
+      D := Natural (Ldiff);
+      for J in 1 .. Max_Token_Length loop
+         pragma Loop_Invariant (D <= J);
          pragma Loop_Invariant ((X = 0) = (D = 0));
          pragma Loop_Invariant
            ((D = 0)
-            = (for all K in 1 .. J - 1 => A.Bytes (K) = B.Bytes (K)));
-         if A.Bytes (J) /= B.Bytes (J) then
-            X := X
-              or (Byte (Character'Pos (A.Bytes (J)))
-                  xor Byte (Character'Pos (B.Bytes (J))));
+            = (A.Len = B.Len
+               and then
+               (for all K in 1 .. J - 1 => A.Bytes (K) = B.Bytes (K))));
+         X := X
+           or (Byte (Character'Pos (A.Bytes (J)))
+               xor Byte (Character'Pos (B.Bytes (J))))
+           or Ldiff;
+         if A.Bytes (J) /= B.Bytes (J) or else A.Len /= B.Len then
             D := D + 1;
          end if;
       end loop;
@@ -38,15 +44,10 @@ package body Omnid.Auth with SPARK_Mode is
    -- Authenticate --
    ------------------
 
-   function Authenticate (Cred : Credential; Stored : Token) return Ctx is
+   --  v2.0 (L4): one form — the token.
+   function Authenticate (Presented, Stored : Token) return Ctx is
    begin
-      return (Authenticated =>
-                (case Cred.Form is
-                    when Bearer =>
-                       Ct_Equal (Cred.Secret, Stored),
-                    when User_Pass =>
-                       Ct_Equal (Cred.User, Omnid_User)
-                       and then Ct_Equal (Cred.Secret, Stored)));
+      return (Authenticated => Ct_Equal (Presented, Stored));
    end Authenticate;
 
    ---------------
@@ -77,13 +78,13 @@ package body Omnid.Auth with SPARK_Mode is
    --  mutator — Apply_Set's precondition is only dischargeable with
    --  an authenticated ctx, so the v0.14.0 property is structural.
    procedure Handle_Request
-     (Cred   : Credential;
-      Stored : Token;
-      Blob   : String;
-      S      : in out Committed;
-      Resp   : out Response)
+     (Presented : Token;
+      Stored    : Token;
+      Blob      : String;
+      S         : in out Committed;
+      Resp      : out Response)
    is
-      C : constant Ctx := Authenticate (Cred, Stored);
+      C : constant Ctx := Authenticate (Presented, Stored);
    begin
       if C.Authenticated then
          Apply_Set (C, Blob, S);

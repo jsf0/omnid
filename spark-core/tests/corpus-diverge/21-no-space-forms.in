@@ -1,0 +1,6 @@
+private_key="topsecret"
+wpakey=wpa
+preshared_key="psk"
+private_key_file = /var/omnid/secrets/wg0
+wpakey_file=/var/omnid/secrets/w
+private_key	= tabbed

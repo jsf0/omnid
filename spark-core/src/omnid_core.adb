@@ -26,7 +26,12 @@ procedure Omnid_Core is
    Auth_Anchor   : constant Boolean :=
                      Omnid.Auth.Ct_Equal
                        ((Len => 1, Bytes => (1 => 'x', others => ASCII.NUL)),
-                        (Len => 1, Bytes => (1 => 'x', others => ASCII.NUL)));
+                        (Len => 1, Bytes => (1 => 'x', others => ASCII.NUL)))
+                     or else
+                     Omnid.Auth.Authenticate
+                       ((Len => 1, Bytes => (1 => 'x', others => ASCII.NUL)),
+                        (Len => 2, Bytes => (1 => 'x', 2 => 'y',
+                                             others => ASCII.NUL))).Authenticated;
    Ladder_Anchor : constant Boolean :=
                      Omnid.Ladder.Revert_Reachable
                        ((Phase => Omnid.Ladder.Validate, Verified => False));

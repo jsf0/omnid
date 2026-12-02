@@ -12,7 +12,7 @@
    `SPARK-FEASIBILITY.md` (analysis of record), continuity records
    (decision, plan, milestones), skills `spark-proof-spike`,
    `differential-oracle-porting`, `omnid-router-ops`.
-3. **Proof state to beat:** 268/268 checks, 0 unproved
+3. **Proof state to beat:** 272/272 checks, 0 unproved
    (`cd spark-core && alr -n gnatprove --level=2 -j8`).
 4. **Next core modules (W1 queue):** model.rs validation remainder
    (port/hostname/psk-hex forms, under the L1 strict grammar) →
@@ -28,10 +28,9 @@
 **Status line (2026-12-01):** GO (Joseph's decision). Phase 1 in
 progress — GNAT 16.1 + Ada building on r1 from ports (compiling gcc's
 own Ada frontend at last check). Phase 2 running ahead of plan:
-five core modules shipped and proved, **268/268 checks, 0 unproved** (v2.0 strict
-grammar, liberty L1, shrank the proof surface);
-five differential suites green (20 + 87 + 35 + 73 + 26 — the 73
-includes 8 asserted L1 divergences). Interop gate
+five core modules shipped and proved, **272/272 checks, 0 unproved**;
+five differential suites green (21 + 87 + 35 + 73 + 26, including
+10 asserted liberty divergences: 8×L1, 2×L3). Interop gate
 (Rust→C-ABI→SPARK) measured and PASSED on Linux.
 
 This is the living plan; `SPARK-FEASIBILITY.md` is the analysis of
@@ -71,11 +70,11 @@ point against which the divergence is asserted, not matched):
 
 | # | Liberty | Rationale |
 |---|---|---|
-| L1 | **Strict integer grammar everywhere**: digits only, no `+` sign forms, canonical decimal (no leading zeros). Rust's `str::parse` accepts `+1.2.3.4` and `+05` — parser side effects, not design. | Operator-facing grammar should be strict; kills the `+05` zero-check escape class |
-| L2 | **Parsed, normalized, typed model**: parse once, carry `u32`+`plen` (never the original text) — `AddrPrefix.addr: String` and its alias ambiguity die | One source of truth; re-parse classes vanish |
-| L3 | **Redaction classifies by parsed key token**, not prefix-with-space — the latent no-space escape (`private_key=x` passing through) dies | Robust under any future non-rendered-text use |
-| L4 | **One auth form (token)** — the `omnid`+password credential form existed for gnmic flags; gNMI is dropped, so the form is | Simpler auth spec, less surface |
-| L5 | (optional) **Digest-compare instead of length-leaking ct_eq** | Removes the last data-dependent branch |
+| L1 **SHIPPED** | **Strict integer grammar everywhere**: digits only, no `+` sign forms, canonical decimal (no leading zeros). Rust's `str::parse` accepts `+1.2.3.4` and `+05` — parser side effects, not design. | Operator-facing grammar should be strict; kills the `+05` zero-check escape class |
+| L2 (lands with the model types) | **Parsed, normalized, typed model**: parse once, carry `u32`+`plen` (never the original text) — `AddrPrefix.addr: String` and its alias ambiguity die | One source of truth; re-parse classes vanish |
+| L3 **SHIPPED** | **Redaction classifies by parsed key token**, not prefix-with-space — the no-space escape (`private_key=x` passing through) is dead, goldens checked in | Robust under any future non-rendered-text use |
+| L4 **SHIPPED** | **One auth form (token)** — the `omnid`+password credential form existed for gnmic flags; gNMI is dropped, so the form is gone | Simpler auth spec, less surface |
+| L5 **SHIPPED** | **No data-dependent branch in the compare at all**: fixed 256-iteration padded-buffer loop, length difference folded in as data (no crypto needed) | Removes the last data-dependent branch — v1.x leaked token length |
 
 NOT floating: the five product requirements (DESIGN.md), kernel/system
 truths (pf last-match-wins, bgpd grammar, route semantics), the

@@ -45,18 +45,14 @@ package Omnid.Redact with SPARK_Mode is
         else First_Non_Delim'Result = S'Last + 1
              and then (for all J in From .. S'Last => Is_Delim (S (J))));
 
-   function Starts_With (S : String; P : String) return Boolean is
-     (S'Length >= P'Length
-      and then S (S'First .. S'First + P'Length - 1) = P)
-   with
-     Pre => S'First >= 1
-            and then S'Last <= Max_Input
-            and then S'Last >= S'First - 1
-            and then P'Length <= Max_Suffix;
-
-   --  The three value-carrying forms.  The _file reference forms are
-   --  paths, NOT secrets, and must NOT be redacted (no trailing-space
-   --  form match).  Classification strips diff markers/indent first.
+   --  The three value-carrying keys.  Classification (v2.0, liberty
+   --  L3): strip diff markers/indent, then take the KEY TOKEN — the
+   --  characters up to the first space, tab, or '=' — and match it
+   --  EXACTLY.  The _file reference forms stay unredacted because the
+   --  token is `private_key_file`, not `private_key` (v1.x needed a
+   --  trailing-space hack for this); and no-spacing forms like
+   --  `private_key=x` — which v1.x passed through VERBATIM — are now
+   --  redacted too.  Deliberate divergence, plan SS1.5.
    function Is_Secret (L : String) return Boolean
    with Pre => L'First >= 1
               and then L'Last <= Max_Input
@@ -76,9 +72,9 @@ package Omnid.Redact with SPARK_Mode is
              (for all J in L'First .. Eq_Pos'Result - 1 => L (J) /= '=')
         else (for all J in L'Range => L (J) /= '='));
 
-   --  Redact one line, exactly like the Rust original: classify on the
-   --  delimiter-stripped core, emit the original line verbatim, or
-   --  prefix-through-'=' plus the redaction suffix.
+   --  Redact one line: classify on the delimiter-stripped key TOKEN
+   --  (L3), emit the original line verbatim, or prefix-through-'='
+   --  plus the redaction suffix.
    function Redact_Line (L : String) return String
    with
      Pre  => L'First >= 1

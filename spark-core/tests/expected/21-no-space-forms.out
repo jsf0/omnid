@@ -1,0 +1,6 @@
+private_key= "<redacted>"
+wpakey= "<redacted>"
+preshared_key= "<redacted>"
+private_key_file = /var/omnid/secrets/wg0
+wpakey_file=/var/omnid/secrets/w
+private_key	= "<redacted>"

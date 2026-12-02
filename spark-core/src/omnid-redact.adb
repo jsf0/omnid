@@ -28,11 +28,25 @@ package body Omnid.Redact with SPARK_Mode is
 
    function Is_Secret (L : String) return Boolean is
       C : constant Natural := First_Non_Delim (L, L'First);
+      E : Natural;
    begin
-      return C in L'Range
-        and then (Starts_With (L (C .. L'Last), "private_key ")
-                    or else Starts_With (L (C .. L'Last), "preshared_key ")
-                    or else Starts_With (L (C .. L'Last), "wpakey "));
+      if C > L'Last then
+         return False;
+      end if;
+      --  v2.0 (L3): the key token runs to the first space/tab/'='.
+      E := C;
+      while E <= L'Last
+        and then L (E) /= ' '
+        and then L (E) /= ASCII.HT
+        and then L (E) /= '='
+      loop
+         pragma Loop_Invariant (E >= C and then E <= L'Last + 1);
+         E := E + 1;
+      end loop;
+      --  exact token match against the three secret key names
+      return (E - C = 11 and then L (C .. E - 1) = "private_key")
+        or else (E - C = 13 and then L (C .. E - 1) = "preshared_key")
+        or else (E - C = 6 and then L (C .. E - 1) = "wpakey");
    end Is_Secret;
 
    ------------

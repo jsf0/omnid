@@ -215,9 +215,23 @@ Key decisions inside that shape:
   the gateway can only reach committed state through a function whose
   precondition requires the auth context. This is the one Tier-3↔Tier-1
   interface that repays proof.
-- **What stays Rust:** the gateway, entirely. Nothing in the Ada/SPARK
-  ecosystem replaces tokio+prost; pretending otherwise is where the
-  project would die.
+- **DECISION (2026-12-01, Joseph): the all-Ada endgame — gNMI is
+  dropped.** The gateway is not ported and not kept: it is replaced by
+  a small Ada-native authenticated control interface. Spec inputs are
+  omnid's own hardened precedents (v0.14.0 mandatory file-token auth,
+  v0.13.2 two-gate getpeereid socket auth), with the authorization
+  gate moved INSIDE the proven core. Remote management rides the
+  interface or native ssh. This deletes ~2.3 KLOC of Rust plus the
+  entire tokio/axum/prost dependency tree, removes the interop seam
+  in the end state, and turns the v0.14.0 CRITICAL finding class into
+  a proof obligation. The C-ABI bridge built in `spark-core/` remains
+  the MIGRATION path while the Rust daemon still exists.
+- Honest wording for the end state: **not "100% SPARK"** — SPARK is
+  the provable subset; the C-ABI glue, imported syscalls, and buffer
+  overlays are plain Ada by design. The commitment is: all-Ada
+  codebase, everything provable proven (Silver floor, Gold on the
+  core), unproven code reduced to thin, explicitly-contracted
+  bindings.
 
 ## 8. Effort, risks, and roadmap
 
@@ -255,6 +269,12 @@ project**. A full port (incl. gateway) is not on the table.
 ### Phased roadmap (gated)
 
 - **Phase 0 (done):** this study + `spark-spike/` committed.
+- **Decision (2026-12-01, Joseph): ALL-ADA ENDGAME, gNMI dropped** —
+  daemon goes fully Ada/SPARK (proven core + plain-Ada shell); the
+  gNMI gateway is replaced by a small Ada-native authenticated control
+  interface with the auth gate inside the proven core (see §7).
+  End state is not "100% SPARK" but "all-Ada, everything provable
+  proven."  Verus relevance drops from strategic to optional.
 - **Status update (2026-12-01):** the port is GO. Phase 1 is running
   (GNAT 16.1 + Ada building on r1 from ports `lang/gcc/16`
   `SUBPACKAGE=-ada`; 4 GB swapfile added). Phase 2's first production

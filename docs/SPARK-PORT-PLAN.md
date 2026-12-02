@@ -287,7 +287,12 @@ makes the swap incremental.
   §7/§8, risk §8).
 - Core + recipes: `spark-core/README.md` (proof, differential, and
   linking recipes; lessons 1-5 + interop recipe).
-- Skill (reusable procedure): `spark-proof-spike`.
+- Skills (reusable procedures): `spark-proof-spike` (proof tooling,
+  17 live-hit pitfalls, proof workflow, OpenBSD target recipe in its
+  references) and `differential-oracle-porting` (the verbatim-oracle +
+  boundary-corpus method that produced the 20/87/35 suites);
+  `omnid-router-ops` covers the box-ops lessons (pf ordering,
+  convergence-vs-works, swap/log discipline).
 - r1: `root@45.77.111.139` (key `~/.ssh/r1`); build log
   `/root/gnat-build.log`; omnid store `/var/omnid`.
 - Proof tooling: dev box only — `apt gnat-13 gprbuild alire` +

@@ -1,5 +1,29 @@
 # omnid → SPARK/Ada Port — Plan of Record
 
+## PICKUP — start here in a new session (update this block first)
+
+1. **Check the r1 GNAT build** (the in-flight item, started 2026-12-01):
+   `ssh -i ~/.ssh/r1 root@45.77.111.139 'tail -3 /root/gnat-build.log; ls /usr/local/bin/gnat*'`
+   Build done → do W2.3/W2.4 (gnatmake hello; pledged hello-daemon).
+   Build failed → diagnose log; the port recipe is in the
+   `spark-proof-spike` skill (references/openbsd-gnat-target.md).
+2. **Everything else durable lives in:** this file (status below),
+   `spark-core/README.md` (proof + differential + linking recipes),
+   `SPARK-FEASIBILITY.md` (analysis of record), continuity records
+   (decision, plan, milestones), skills `spark-proof-spike`,
+   `differential-oracle-porting`, `omnid-router-ops`.
+3. **Proof state to beat:** 196/196 checks, 0 unproved
+   (`cd spark-core && alr -n gnatprove --level=2 -j8`).
+4. **Next core modules (W1 queue):** model.rs validation slice →
+   state-hash preimage → TOML semantics → events → renderers.
+   Method: `references/porting-workflow.md` in the spark-proof-spike
+   skill (verbatim oracle first, Gold contract, differential corpus
+   with the historical attack values, closure-anchor in the main).
+5. r1 ops rules: config changes ONLY through omnid transactions;
+   pf is last-match-wins; verify outbound with TCP+DNS, not ping.
+
+---
+
 **Status line (2026-12-01):** GO (Joseph's decision). Phase 1 in
 progress — GNAT 16.1 + Ada building on r1 from ports (compiling gcc's
 own Ada frontend at last check). Phase 2 running ahead of plan:

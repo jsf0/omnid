@@ -12,6 +12,7 @@ with Ada.Text_IO;
 with Omnid.Auth;
 with Omnid.History;
 with Omnid.Ladder;
+with Omnid.Net;
 with Omnid.Redact;
 
 procedure Omnid_Core is
@@ -29,7 +30,11 @@ procedure Omnid_Core is
    Ladder_Anchor : constant Boolean :=
                      Omnid.Ladder.Revert_Reachable
                        ((Phase => Omnid.Ladder.Validate, Verified => False));
-   pragma Unreferenced (Auth_Anchor, Ladder_Anchor);
+   Net_Anchor    : constant Boolean :=
+                     Omnid.Net.Ip_In_Prefix
+                       (Addr => 16#0a000001#, Net => 16#0a000000#, P => 8)
+                     or else Omnid.Net.Parse_Ipv4 ("10.0.0.1").Ok;
+   pragma Unreferenced (Auth_Anchor, Ladder_Anchor, Net_Anchor);
 
    Mode : constant String := Ada.Command_Line.Argument (1);
 
@@ -108,6 +113,55 @@ procedure Omnid_Core is
       return T;
    end Read_Token;
 
+   procedure Do_Ipv4 is
+      R : constant Omnid.Net.Ipv4_Result :=
+            Omnid.Net.Parse_Ipv4 (Ada.Command_Line.Argument (2));
+   begin
+      if R.Ok then
+         Ada.Text_IO.Put_Line ("OK" & Omnid.Net.U32'Image (R.Value));
+      else
+         Ada.Text_IO.Put_Line ("REJECT");
+      end if;
+   end Do_Ipv4;
+
+   procedure Do_Addrpfx is
+      R : constant Omnid.Net.Prefix_Result :=
+            Omnid.Net.Parse_Addr_Prefix (Ada.Command_Line.Argument (2));
+   begin
+      if R.Ok then
+         Ada.Text_IO.Put_Line
+           ("OK" & Omnid.Net.U32'Image (R.Addr) & Natural'Image (R.Len));
+      else
+         Ada.Text_IO.Put_Line ("REJECT");
+      end if;
+   end Do_Addrpfx;
+
+   procedure Do_Inpfx is
+      use type Omnid.Net.U32;
+      Addr_Txt : constant String := Ada.Command_Line.Argument (2);
+      Net_Txt  : constant String := Ada.Command_Line.Argument (3);
+      P_Txt    : constant String := Ada.Command_Line.Argument (4);
+      Addr     : constant Omnid.Net.Ipv4_Result :=
+                   Omnid.Net.Parse_Ipv4 (Addr_Txt);
+      Net      : constant Omnid.Net.Ipv4_Result :=
+                   Omnid.Net.Parse_Ipv4 (Net_Txt);
+      P        : constant Omnid.Net.Ipv4_Result :=
+                   Omnid.Net.Parse_Plain (P_Txt);
+   begin
+      if not Addr.Ok or else not Net.Ok or else not P.Ok or else P.Value > 32
+      then
+         Ada.Text_IO.Put_Line ("BADARGS");
+         return;
+      end if;
+      if Omnid.Net.Ip_In_Prefix
+           (Addr.Value, Net.Value, Natural (P.Value))
+      then
+         Ada.Text_IO.Put_Line ("IN");
+      else
+         Ada.Text_IO.Put_Line ("OUT");
+      end if;
+   end Do_Inpfx;
+
    procedure Do_Cteq is
       A : constant Omnid.Auth.Token :=
             Read_Token (Ada.Command_Line.Argument (2));
@@ -126,6 +180,12 @@ begin
       Do_Rbidx;
    elsif Mode = "cteq" then
       Do_Cteq;
+   elsif Mode = "ipv4" then
+      Do_Ipv4;
+   elsif Mode = "addrpfx" then
+      Do_Addrpfx;
+   elsif Mode = "inpfx" then
+      Do_Inpfx;
    else
       Do_Redact;
    end if;

@@ -12,10 +12,10 @@
    `SPARK-FEASIBILITY.md` (analysis of record), continuity records
    (decision, plan, milestones), skills `spark-proof-spike`,
    `differential-oracle-porting`, `omnid-router-ops`.
-3. **Proof state to beat:** 196/196 checks, 0 unproved
+3. **Proof state to beat:** 271/271 checks, 0 unproved
    (`cd spark-core && alr -n gnatprove --level=2 -j8`).
-4. **Next core modules (W1 queue):** model.rs validation slice →
-   state-hash preimage → TOML semantics → events → renderers.
+4. **Next core modules (W1 queue):** model.rs validation remainder
+   (port/hostname/psk-hex forms) → state-hash preimage → TOML semantics → events → renderers.
    Method: `references/porting-workflow.md` in the spark-proof-spike
    skill (verbatim oracle first, Gold contract, differential corpus
    with the historical attack values, closure-anchor in the main).
@@ -27,8 +27,8 @@
 **Status line (2026-12-01):** GO (Joseph's decision). Phase 1 in
 progress — GNAT 16.1 + Ada building on r1 from ports (compiling gcc's
 own Ada frontend at last check). Phase 2 running ahead of plan:
-five core modules shipped and proved, **196/196 checks, 0 unproved**;
-four differential suites green (20 + 87 + 35 + 26). Interop gate
+five core modules shipped and proved, **271/271 checks, 0 unproved**;
+five differential suites green (20 + 87 + 35 + 73 + 26). Interop gate
 (Rust→C-ABI→SPARK) measured and PASSED on Linux.
 
 This is the living plan; `SPARK-FEASIBILITY.md` is the analysis of
@@ -141,7 +141,7 @@ in `src/omnid_core.adb` (gnatprove only analyzes the main's closure!)
 | History | `txn.rs:457-460` bounds | **DONE** (Gold, 87/87) |
 | Ladder | txn ladder model | **DONE** (proofs; no oracle by design) |
 | Auth | v0.14.0 gate + `ct_eq` | **DONE** (theorem, 35/35) |
-| Validation slice | `model.rs` pure validators (CIDR/port/name/psk-hex) | NEXT — oracle = extract the validator fns |
+| Validation slice | `model.rs` pure validators — **IPv4/CIDR part DONE** (`Omnid.Net`, 73/73); port/name/psk-hex remain | IN PROGRESS |
 | State-hash | `crypto.rs`/`store` hash preimage (v0.13.1 class) | QUEUED — needs a proven SHA-256 (port or embed; prior art: embedded-crypto-unit, spark-nacl) |
 | TOML semantics | post-parse validation + normalization invariants | QUEUED — pairs with the W5 front-end decision |
 | Event schema | `event.rs` log/emit shape + `omnid log` query semantics | QUEUED |

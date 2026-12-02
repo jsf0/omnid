@@ -13,9 +13,10 @@ differentially tested against the verbatim Rust original.
 | `Omnid.History` | `txn.rs:457-460` rollback-index bounds (the v1.0.1 u64-wrap panic class, fixed form) | Gold: the `Ok` result is exactly `len-1-n` and in bounds; the reject branch is exactly `n >= len`. The wrap is unrepresentable for every `(len, n)` | **87/87** vs the verbatim fixed Rust logic, incl. `2^63-1`, `2^63`, `u64::MAX` (`tests/run_rbidx.sh`) |
 | `Omnid.Capi` + `libsparkcore.gpr` | the Tier-1/Tier-2 boundary (C ABI) | plain Ada — unproven by design (address arithmetic, buffer overlays) | **Rust→C-ABI→SPARK chain byte-exact** over the corpus + rollback probes (`tests/run_cabi.sh`, 26/26) |
 | `Omnid.Ladder` | `txn.rs` validate→apply→verify→commit ladder + revert path (productionized from `../spark-spike`) | commit unreachable unless verified (also by type predicate: "committed but unverified" unrepresentable); revert reachable from every pre-commit phase (v1.0.2 wedge class) | proofs only — this is a spec-level model; no Rust oracle exists by design |
+| `Omnid.Net` | `model.rs` IPv4/CIDR slice: `parse_ipv4` (580), `parse_addr_prefix` (567), `ip_in_prefix` (926, the v0.10.2 kernel-verified match) | Gold-lite on the octet accept language (≤255, no-leading-zero beyond one digit, digits+optional-`+` — Rust's `+05` quirk pinned); definitional Gold on the mask semantics; Silver (total) on the parsers; plen parse mirrors `u8::from_str` exactly (`/024` valid, `/300` rejected) | **73/73** vs verbatim `model.rs` functions incl. sign/leading-zero/split-once edges (`tests/run_net.sh`) |
 | `Omnid.Auth` | `gateway/src/main.rs` ct_eq + the v0.14.0 mandatory-token auth (Bearer form, omnid+password form) | **the v0.14.0 CRITICAL as a theorem**: `Handle_Request` — if the response is Denied, Committed state is bit-for-bit unchanged, for every credential/token/payload. Ct_Equal pinned functionally to bytewise equality while keeping the constant-time loop shape (OR-accumulate, no early exit on content) | **35/35** cteq differential vs verbatim gateway `ct_eq` (`tests/run_auth.sh`) |
 
-Whole-core proof state: **196/196 checks, 0 unproved** (gnatprove level 2).
+Whole-core proof state: **271/271 checks, 0 unproved** (gnatprove level 2).
 
 Next increments (see feasibility study §7): commit/revert ladder,
 `model.rs` validation, state-hash preimage, then wiring `omnid_capi`
@@ -39,11 +40,12 @@ into the Rust daemon itself.
 
 ```sh
 alr -n with gnatprove        # first run downloads GNATprove
-alr -n gnatprove --level=2 -j8    # 196/196, 0 unproved
+alr -n gnatprove --level=2 -j8    # 271/271, 0 unproved
 alr -n build                      # CLI harness
 sh tests/run_diff.sh              # 20/20 redact differential
 sh tests/run_rbidx.sh             # 87/87 rollback differential
 sh tests/run_auth.sh              # 35/35 ct_eq differential
+sh tests/run_net.sh               # 73/73 IPv4/CIDR differential
 sh tests/run_cabi.sh              # Rust→C-ABI→SPARK interop gate
 ```
 

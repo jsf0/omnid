@@ -2,17 +2,18 @@
 
 ## PICKUP — start here in a new session (update this block first)
 
-1. **GATE A PASSED (2026-12-02).** GNAT 16.1+Ada installed on r1
-   (ports build: ~20 h wall on 2 vCPU, zero errors, zero interventions).
-   Proof artifacts: proved Omnid.History compiled UNMODIFIED on
-   OpenBSD and runs correctly on the v1.0.1 attack values; the
-   pledged hello-daemon (spark-core/tests/openbsd/hello_pledge.adb)
-   enforces pledge+unveil from Ada, ktrace-verified (write inside
-   unveil works; read outside is kernel-blocked). LESSON: unveil needs
-   the "c" permission for O_CREAT — "rw" alone blocks file creation.
-   NEXT: W3 (wire omnid_capi into the Rust daemon on r1) can start;
-   kqueue watcher / boot-cycle fold into W4. Rebuild tax repeats at
-   each OS release (~a day unattended, evidenced as routine).
+1. **GATE A PASSED (2026-12-02); W3 COMPLETE (same day).** GNAT
+   16.1+Ada on r1 (clean ~20h ports build). The proved core is now
+   WIRED INTO THE LIVE DAEMON behind feature `spark-core`
+   (default OFF; installed daemon untouched): redact_secrets +
+   rollback bounds run in the proved core via the C ABI, Rust kept
+   verbatim as fallback + in-suite oracle. Verified on r1: feature
+   build 120/0 (incl. 3 spark differentials), default 117/0 (v1.0.4
+   baseline byte-preserved). Rust→C-ABI→SPARK chain byte-exact on
+   the TARGET (19+6 probes). LESSON kept: unveil needs "c" for
+   O_CREAT. kqueue/boot-cycle fold into W4. Remaining W3 follow-ups:
+   enable the feature in install.sh when you want it live (operator
+   decision), and extend Capi as more modules land (W1).
 2. **Everything else durable lives in:** this file (status below),
    `spark-core/README.md` (proof + differential + linking recipes),
    `SPARK-FEASIBILITY.md` (analysis of record), continuity records

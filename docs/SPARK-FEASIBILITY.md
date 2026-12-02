@@ -255,6 +255,14 @@ project**. A full port (incl. gateway) is not on the table.
 ### Phased roadmap (gated)
 
 - **Phase 0 (done):** this study + `spark-spike/` committed.
+- **Status update (2026-12-01):** the port is GO. Phase 1 is running
+  (GNAT 16.1 + Ada building on r1 from ports `lang/gcc/16`
+  `SUBPACKAGE=-ada`; 4 GB swapfile added). Phase 2's first production
+  module is DONE: `spark-core/` — `Omnid.Redact`, the `redact_secrets`
+  port, 149/149 checks proved + 20/20 differential parity with the
+  verbatim Rust function. Notably, GNATprove caught a real crash bug
+  (null-string actual subtype) during the port that tests would only
+  have surfaced at runtime — recorded in `spark-core/README.md`.
 - **Phase 1 — toolchain gate (1–2 weeks, on r1):** build GNAT from
   ports, run a minimal pledged Ada daemon with unveil, kqueue watcher,
   and a C-ABI callback; boot-cycle it. **No-go → stop; adopt §9 instead.**

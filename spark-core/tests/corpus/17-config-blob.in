@@ -1,0 +1,4 @@
+[[bgpd.neighbors]]
+  md5sig = "secretish"
+  remote_as = 65010
+  local-address = "10.99.9.1"

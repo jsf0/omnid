@@ -1,0 +1,2 @@
+wpakey_file = /var/omnid/secrets/wpa
+private_key_file = /var/omnid/secrets/wg0

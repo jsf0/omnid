@@ -18,6 +18,21 @@ if ! [ -x /usr/local/bin/wg ]; then
     }
 fi
 
+# v1.1.0: the proved SPARK core is a DEFAULT dependency. GNAT (Ada)
+# is required to build: redact_secrets and the rollback-index bounds
+# run in the GNATprove-proved core (spark-core/) linked via the C ABI.
+# Proof state: spark-core/README.md (272/272 checks, 0 unproved).
+if ! [ -x /usr/local/bin/gnatmake ]; then
+    echo "ERROR: GNAT (Ada compiler) not found - required since v1.1.0."
+    echo "The daemon ships its proved SPARK core by default; building"
+    echo "it needs GNAT:"
+    echo "  cd /usr/ports/lang/gcc/16 && env SUBPACKAGE=-ada make install"
+    echo "(~20h on a small VM, unattended; see docs/SPARK-PORT-PLAN.md)"
+    echo "Alternatively, build without the proved core (not recommended):"
+    echo "  cargo build --release --workspace --no-default-features"
+    exit 1
+fi
+
 # v0.8.0: DNSSEC root KSK trust anchor for [unbound] dnssec = true.
 # unbound.conf(5): the RFC5011 anchor file is WRITTEN by the daemon on
 # every probe — "the Unbound user must have write permission. Write

@@ -1,15 +1,19 @@
 [package]
 name = "omnid"
-version = "1.0.4"
+version = "1.1.0"
 edition = "2021"
 description = "omnid - transactional unified control plane for OpenBSD (mgd-style commit/verify/rollback)"
 license = "MIT"
 
 [features]
 # Proved SPARK core (spark-core/): redact_secrets and the rollback
-# bounds run in the GNATprove-proved Ada core through the C ABI.
-# v2.0 semantics (L3 key-token redaction) when enabled. OFF by
-# default; requires GNAT (OpenBSD ports lang/gcc, SUBPACKAGE=-ada).
+# bounds run in the GNATprove-proved Ada core through the C ABI
+# (v2.0 semantics, L3 key-token redaction). FULLY COMMITTED as the
+# DEFAULT since v1.1.0: the shipped daemon runs the proved core.
+# Requires GNAT (OpenBSD ports lang/gcc, SUBPACKAGE=-ada; the
+# installer checks and explains). Escape hatch (audited Rust paths
+# only): cargo build --no-default-features.
+default = ["spark-core"]
 spark-core = []
 
 [dependencies]

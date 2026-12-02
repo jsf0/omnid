@@ -3,6 +3,27 @@
 All notable changes to omnid. One section per release; the git
 history carries the full detail.
 
+## 1.1.0 — 2026-12-02
+
+**omnid fully commits to SPARK: the shipped daemon now runs its
+GNATprove-proved core.** The `spark-core` feature is DEFAULT-ON —
+`redact_secrets` and the rollback-index bounds execute inside the
+proved Ada core (spark-core/, 272/272 checks, 0 unproved) linked
+through the C ABI. Requires GNAT to build (the installer checks and
+explains); escape hatch `--no-default-features` keeps the audited
+Rust paths. The v1.x Rust implementations stay in the tree VERBATIM
+as fallback and as the live in-process oracle the suite
+differentials against. Verified on r1 (OpenBSD 8.0, GNAT 16.1):
+suite 120/0 with the core active, 117/0 without; the
+Rust→C-ABI→SPARK chain is byte-exact on the target (19+6 probes).
+
+v2.0 semantics carried by the core (liberties recorded in
+docs/SPARK-PORT-PLAN.md §1.5 — deliberate divergences from v1.x,
+goldens checked in): redaction classifies by parsed key token, so
+no-space/tab forms (`private_key=x`) are redacted too; strict
+integer grammar in the core's validators. Analysis of record:
+docs/SPARK-FEASIBILITY.md; plan of record: docs/SPARK-PORT-PLAN.md.
+
 ## 1.0.4 — 2026-11-24
 
 Fifth live pentest pass (r1): creative attacks from the

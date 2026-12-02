@@ -14,7 +14,7 @@ alr -n build >/dev/null
 PASS=0; FAIL=0
 for f in tests/corpus/*.in; do
     name=$(basename "$f" .in)
-    ./bin/omnid_core "$f" "tests/out/$name.ada"
+    ./bin/omnid_core redact "$f" "tests/out/$name.ada"
     ./tests/out/redact_ref "$f" "tests/out/$name.rs"
     if cmp -s "tests/out/$name.ada" "tests/out/$name.rs"; then
         PASS=$((PASS+1)); echo "  PASS: $name"

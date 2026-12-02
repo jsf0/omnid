@@ -3,3 +3,6 @@
 /alire/
 /config/
 tests/out/
+b_sparkcore.*
+obj-lib/
+lib/

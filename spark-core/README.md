@@ -9,11 +9,15 @@ differentially tested against the verbatim Rust original.
 
 | Module | Mirrors (v1.0.4 bd1694b) | Proof | Differential |
 |---|---|---|---|
-| `Omnid.Redact` | `txn.rs redact_secrets` (+ `text.lines()` semantics) | **149/149 checks (100%)**: AoRTE on all inputs, Gold functional contract on `Redact_Line` (output is either the line verbatim or prefix-through-first-'=' + `" ""<redacted>"""` — nothing else is possible), proved capacity bound, fail-closed overflow (`Out_Len = 0`) | **20/20** corpus byte-identical to Rust (`tests/run_diff.sh`) |
+| `Omnid.Redact` | `txn.rs redact_secrets` (+ `text.lines()` semantics) | AoRTE on all inputs, Gold functional contract on `Redact_Line` (output is either the line verbatim or prefix-through-first-'=' + redaction suffix — nothing else is possible), proved capacity bound, fail-closed overflow | **20/20** corpus byte-identical to Rust (`tests/run_diff.sh`) |
+| `Omnid.History` | `txn.rs:457-460` rollback-index bounds (the v1.0.1 u64-wrap panic class, fixed form) | Gold: the `Ok` result is exactly `len-1-n` and in bounds; the reject branch is exactly `n >= len`. The wrap is unrepresentable for every `(len, n)` | **87/87** vs the verbatim fixed Rust logic, incl. `2^63-1`, `2^63`, `u64::MAX` (`tests/run_rbidx.sh`) |
+| `Omnid.Capi` + `libsparkcore.gpr` | the Tier-1/Tier-2 boundary (C ABI) | plain Ada — unproven by design (address arithmetic, buffer overlays) | **Rust→C-ABI→SPARK chain byte-exact** over the corpus + rollback probes (`tests/run_cabi.sh`, 26/26) |
 
-Next increments (see feasibility study §7): seq/rollback history bounds
-(from `../spark-spike`), commit/revert ladder, `model.rs` validation,
-state-hash preimage.
+Whole-core proof state: **157/157 checks, 0 unproved** (gnatprove level 2).
+
+Next increments (see feasibility study §7): commit/revert ladder,
+`model.rs` validation, state-hash preimage, then wiring `omnid_capi`
+into the Rust daemon itself.
 
 ## Layout
 
@@ -33,9 +37,34 @@ state-hash preimage.
 
 ```sh
 alr -n with gnatprove        # first run downloads GNATprove
-alr -n gnatprove --level=2 -j8
-sh tests/run_diff.sh
+alr -n gnatprove --level=2 -j8    # 157/157, 0 unproved
+alr -n build                      # CLI harness
+sh tests/run_diff.sh              # 20/20 redact differential
+sh tests/run_rbidx.sh             # 87/87 rollback differential
+sh tests/run_cabi.sh              # Rust→C-ABI→SPARK interop gate
 ```
+
+## Rust → C ABI → SPARK: what linking actually takes (measured)
+
+`tests/run_cabi.sh` links a Rust main against `lib/libsparkcore.a` +
+the GNAT runtime. Working recipe, after hitting every one of these:
+
+1. Build the core as a static library with **`-fPIC`** — Rust links
+   PIE by default; non-PIC objects cannot be pulled into the link.
+2. **`Library_Auto_Init` is a no-op here** (the archive gets no init
+   symbols). Use the manual binder flow: `gnatbind -n -o
+   b_sparkcore.adb lib/omnid-capi.ali`, compile the binder unit with
+   the **toolchain** gcc (system gcc has no Ada) **with -fPIC**, and
+   call `adainit()` from the Rust main first (`adafinal()` at exit).
+   Without it the first call segfaults — the secondary stack is
+   never initialized.
+3. `gnatbind -o` requires a bare filename (no directory separator)
+   and emits an `.adb` (Ada) binder unit, not C.
+4. Link order is explicit: binder object, then `-l:libsparkcore.a`,
+   then the GNAT runtime **dynamic** (`-l:libgnat-13.so` + rpath) —
+   static libgnat is non-PIC and cannot enter a PIE link.
+5. GNAT 13 has no `Interfaces.C.Extensions.uint64_t`; use
+   `Interfaces.C.unsigned_long_long` (same C ABI on LP64).
 
 ## Lessons captured during this port (all live hits)
 

@@ -120,7 +120,12 @@ re-copy and re-run when the daemon side changes. Proof command:
 
 - **Dev box (Linux):** gnat-13 + gprbuild + alire (apt); gnatprove
   13.2.1 (Alire binary, CVC5/Z3/Alt-Ergo). Full core proof: seconds.
-- **Target (r1 = root@45.77.111.139, OpenBSD 8.0, 2 vCPU / 2 GB):**
+- **Target (r1 = root@45.77.111.139, OpenBSD 8.0, 8 vCPU / 32 GB as
+  of 2026-12-02 — upgraded from 2 vCPU / 2 GB by Joseph; the resize
+  reboot was the SECOND cold-boot of the proved-core daemon, clean):
+  the ~20 h GNAT build was measured on the OLD specs — expect the
+  per-release rebuild tax to drop to a few hours at MAKE_JOBS=8,
+  and cargo release builds (~11 min measured) to shrink ~4x.**
   ports tree fetched; `lang/gcc/16` building with
   `env SUBPACKAGE=-ada make install` (adastrap-style prebuilt
   bootstrap — no chicken-and-egg); log `/root/gnat-build.log`;
@@ -292,7 +297,7 @@ makes the swap incremental.
 
 | # | Risk | Status |
 |---|---|---|
-| 1 | OpenBSD GNAT toolchain rot (per-release rebuild tax) | Being retired-or-confirmed RIGHT NOW (W2). Mitigation if it bites: keep hybrid endgame; the core still ships inside the Rust daemon via the measured bridge. |
+| 1 | OpenBSD GNAT toolchain rot (per-release rebuild tax) | RETIRED as top risk: build measured clean (old 2 vCPU specs: ~20 h; r1 now 8 vCPU / 32 GB — expect hours), deployed live, cold-boot verified ×2, recipe recorded. Residual: re-run per OS release, unattended. |
 | 2 | Spec cost is the real cost (formalizing "correct config" semantics) | Confirmed real but tractable: the Auth/Ladder/History specs took hours, not weeks, because omnid's invariants were already crisply documented in DESIGN.md. Renderers (W1 last row) will be the hard one. |
 | 3 | Interop friction eroding the proof boundary | RETIRED by measurement: the C-ABI chain is byte-exact (26/26) and the recipe is written down. |
 | 4 | Proof-time growth stalling CI | Watch: whole-core proof is currently seconds at level 2. Re-measure at ~10 KLOC; budget `--level=3`/per-unit limits if needed. |

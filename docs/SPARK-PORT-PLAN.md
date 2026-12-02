@@ -1,0 +1,300 @@
+# omnid → SPARK/Ada Port — Plan of Record
+
+**Status line (2026-12-01):** GO (Joseph's decision). Phase 1 in
+progress — GNAT 16.1 + Ada building on r1 from ports (compiling gcc's
+own Ada frontend at last check). Phase 2 running ahead of plan:
+five core modules shipped and proved, **196/196 checks, 0 unproved**;
+four differential suites green (20 + 87 + 35 + 26). Interop gate
+(Rust→C-ABI→SPARK) measured and PASSED on Linux.
+
+This is the living plan; `SPARK-FEASIBILITY.md` is the analysis of
+record that justifies it. Update this file at every milestone.
+
+---
+
+## 1. Objective and end-state definition
+
+**The decision (2026-12-01, Joseph):** omnid becomes an all-Ada
+program. The Rust daemon is retired module-by-module; the gNMI gateway
+crate is **dropped** (not ported, not kept) and replaced by a small
+Ada-native authenticated control interface.
+
+**End-state semantics — stated precisely:**
+- *Not* "100% SPARK" — SPARK is the provable subset. The end state is:
+  **all-Ada codebase; everything provable proven** (Silver floor
+  everywhere = absence of runtime errors on all inputs; Gold on the
+  core = functional contracts); unproven code reduced to thin,
+  explicitly-contracted bindings (C-ABI glue, `pragma Import` syscalls,
+  buffer overlays).
+- The authorization gate lives **inside the proven core** (the
+  v0.14.0 CRITICAL class becomes a proof obligation — already
+  discharged in `Omnid.Auth`).
+- Remote management rides the control interface or native ssh.
+- The C-ABI bridge (`Omnid.Capi` + `libsparkcore.gpr`) is the
+  **migration path only** — it exists while the Rust daemon still
+  runs, then disappears.
+
+## 2. Status dashboard
+
+### Evidence so far (all committed on master)
+
+| Commit | What |
+|---|---|
+| `f7a52a1` | Feasibility study + proved spike (35/35: rollback wrap, CIDR bit-spec, ladder) |
+| `f5d44dc` | Decision docs + `Omnid.Redact` (Gold line contract; 20/20 differential vs verbatim Rust) |
+| `0531b07` | `Omnid.History` (v1.0.1 wrap class, Gold; 87/87) + Rust→C-ABI→SPARK interop gate PASSED (26/26) |
+| `624dd3f` | All-Ada endgame decision recorded in the study (gNMI dropped) |
+| `395aa14` | `Omnid.Auth` (v0.14.0 CRITICAL as a theorem; 35/35 ct_eq differential) + `Omnid.Ladder` productionized |
+
+### Proven core today (`spark-core/`)
+
+| Module | Mirrors (v1.0.4) | Assurance |
+|---|---|---|
+| `Omnid.Redact` | `txn.rs redact_secrets` + `lines()` semantics | Gold line contract; total over all inputs; fail-closed overflow |
+| `Omnid.History` | `txn.rs:457-460` rollback bounds (v1.0.1 class) | Gold: `Ok` ⇔ exactly `len-1-n` and in bounds; reject ⇔ `n ≥ len` |
+| `Omnid.Ladder` | validate→apply→verify→commit ladder + revert path | Commit requires verified run (type predicate makes the bad state unrepresentable); revert reachable pre-commit (v1.0.2 wedge class) |
+| `Omnid.Auth` | `gateway ct_eq` + v0.14.0 token auth | **Theorem: Denied ⇒ Committed bit-identical, all inputs**; mutators require auth ctx (call-site-enforced); Ct_Equal functional + constant-time shape |
+| `Omnid.Capi` | C ABI (`omnid_redact`, `omnid_rollback_index`) | Plain Ada by design (Tier-1/Tier-2 boundary) |
+
+Differential oracles are **verbatim copies** of the Rust originals
+(`tests/redact_ref.rs`, `tests/rollback_ref.rs`, `tests/ct_ref.rs`) —
+re-copy and re-run when the daemon side changes. Proof command:
+`alr -n gnatprove --level=2 -j8` (196/196).
+
+### Toolchain state
+
+- **Dev box (Linux):** gnat-13 + gprbuild + alire (apt); gnatprove
+  13.2.1 (Alire binary, CVC5/Z3/Alt-Ergo). Full core proof: seconds.
+- **Target (r1 = root@45.77.111.139, OpenBSD 8.0, 2 vCPU / 2 GB):**
+  ports tree fetched; `lang/gcc/16` building with
+  `env SUBPACKAGE=-ada make install` (adastrap-style prebuilt
+  bootstrap — no chicken-and-egg); log `/root/gnat-build.log`;
+  4 GB encrypted swapfile added. **GNATprove never runs on r1** —
+  proofs on the dev box, compilation on the target.
+- r1 config changes made through omnid itself: outbound pf rule
+  (commits 3939 → 3940; ordering fixed for pf last-match-wins).
+
+## 3. Target architecture
+
+```
+┌──────────────────────────────────────────────────┐
+│ omnidd / omnid  (all Ada)                        │
+│  ┌────────────────────────────────────────────┐  │
+│  │ PROVEN CORE (SPARK, Gold where specced)    │  │
+│  │  txn ladder · seq/history · validation ·   │  │
+│  │  redaction · state-hash · AUTH GATE        │  │
+│  └────────────────────────────────────────────┘  │
+│  plain-Ada shell (runtime-checked, contracted):  │
+│   pledge/unveil · kqueue · privsep · store ·     │
+│   adapters (render + exec) · TOML front end     │
+│  control interface (replaces gNMI):             │
+│   file-token + getpeereid two-gate,             │
+│   gate enforced by the proven core              │
+└──────────────────────────────────────────────────┘
+no tokio/axum/prost; no Rust anywhere in the end state
+```
+
+## 4. Workstreams
+
+### W0 — Analysis & decision (DONE)
+
+Study committed (`f7a52a1`); spike proved; endgame decided and recorded
+(`624dd3f`).
+
+### W1 — Proven core (IN PROGRESS; the proofs run on Linux now)
+
+Method per module (established and working): read the real Rust
+source → port faithfully into `spark-core/src/omnid-<module>.ad[sb]`
+with Gold contracts → prove (`alr -n gnatprove --level=2 -j8`, 0
+unproved accepted) → differential-test against a verbatim Rust oracle
+(`tests/<module>_ref.rs` + `tests/run_<module>.sh`) → anchor the unit
+in `src/omnid_core.adb` (gnatprove only analyzes the main's closure!)
+→ update README table → commit.
+
+| Module | Mirrors | Status |
+|---|---|---|
+| Redact | `txn.rs redact_secrets` | **DONE** (Gold, 20/20) |
+| History | `txn.rs:457-460` bounds | **DONE** (Gold, 87/87) |
+| Ladder | txn ladder model | **DONE** (proofs; no oracle by design) |
+| Auth | v0.14.0 gate + `ct_eq` | **DONE** (theorem, 35/35) |
+| Validation slice | `model.rs` pure validators (CIDR/port/name/psk-hex) | NEXT — oracle = extract the validator fns |
+| State-hash | `crypto.rs`/`store` hash preimage (v0.13.1 class) | QUEUED — needs a proven SHA-256 (port or embed; prior art: embedded-crypto-unit, spark-nacl) |
+| TOML semantics | post-parse validation + normalization invariants | QUEUED — pairs with the W5 front-end decision |
+| Event schema | `event.rs` log/emit shape + `omnid log` query semantics | QUEUED |
+| Config render | adapters' text generation (`pf.rs` etc.) | QUEUED — the "renderer pinned to spec" proofs |
+
+### W2 — OpenBSD toolchain gate (IN PROGRESS; the critical path)
+
+1. ~~Fetch ports tree; confirm Ada subpackage + bootstrap~~ DONE.
+2. Build GNAT 16.1 + Ada (running; hours remain; stages 1–3 of GCC).
+3. Smoke: `gnat` compiles+runs hello on r1; static hello-daemon.
+4. Pledged hello-daemon: pledge("rpath cpath wpath fattr proc exec
+   unix")-style promises, unveil, kqueue watcher, fork'd child, C-ABI
+   callback — the Phase 1 exit artifact.
+5. Boot-cycle it (rc.d + 2 power cycles, the v0.13.1 standard).
+6. **Gate decision:** toolchain maintained per release = acceptable
+   tax, or not. No-go fallback: stop at hybrid (core-in-Rust via the
+   already-proven C-ABI bridge) and revisit annually.
+
+### W3 — Migration bridge (prototype DONE on Linux; remaining on r1)
+
+`tests/run_cabi.sh` proves the whole chain on Linux (26/26). Remaining:
+build `libsparkcore.a` on r1 with the GNAT 16 toolchain; wire into the
+Rust daemon's `Cargo.toml`/`build.rs` (link recipe measured and
+recorded in `spark-core/README.md`: -fPIC lib, manual
+`gnatbind -n` binder, `adainit()` call, dynamic libgnat + rpath);
+swap the daemon's `redact_secrets` / rollback-bounds internals to call
+`omnid_capi` behind a feature flag; prove the daemon's suite still
+green on r1. This makes every later core module adoptable by flag.
+
+### W4 — Shell port (plain Ada; STARTS AFTER W2 GATE)
+
+Module list with source sizes (Rust LOC → estimated Ada effort), in
+porting order (riskiest-first after the C-ABI seam exists):
+
+| Order | Module | Rust LOC | Notes |
+|---|---|---|---|
+| 1 | `sys.rs` syscall layer | 853 | `pragma Import` bindings + assumed contracts; the oracle-pattern from the study |
+| 2 | `privsep.rs` | 1120 | fork/socketpair/getpeereid/uid-drop sequence; runtime-checked |
+| 3 | `store.rs` fs ops | ~250 of 443 | open/flock/atomic-rename; logic half already W1-eligible |
+| 4 | `watcher.rs` kqueue | 124 | smallest, validates the event loop idioms |
+| 5 | `adapters/*` exec halves | ~2000 | render half moves into W1 core; exec half = bindings |
+| 6 | `bin/omnidd.rs` + `bin/omnid.rs` | 1336 | Ada main replaces both |
+| 7 | TOML front end | (toml crate) | decision needed — see open questions |
+
+### W5 — Control interface (replaces gNMI; design then build)
+
+- Transport: Unix-domain socket (getpeereid two-gate, v0.13.2
+  semantics) + optional authenticated TCP listener for remote reach;
+  ssh is the fallback remote path. TLS optional (defer unless remote
+  TCP without ssh is actually needed — YAGNI).
+- Auth: v0.14.0 file-token (0600 root-owned, loaded once, never argv)
+  — the gate logic is ALREADY PROVEN (`Omnid.Auth`); the interface
+  adds only: token-file ownership/mode checks (assumed contracts on
+  stat), per-request `Authenticate`.
+- Protocol: small line-oriented or length-prefixed request/response
+  mapping the existing `omnid` CLI verbs (status/check/load/commit/
+  confirm/rollback/history/audit/secret/diff/log) — parser provable
+  (Silver) like `Redact` was; JSON where needed via a bounded
+  serializer with contracts, or a fixed text grammar (prefer the
+  latter — less to prove).
+- Exit criteria: differential vs the current CLI-over-UDS path, plus a
+  pentest pass replaying the v0.14.0/v1.0.3 attack classes against it
+  (unauth probes, port impersonation if TCP, token-file attacks).
+
+### W6 — Assembly & Rust deletion
+
+Ada main replaces `omnidd`+`omnid`; rc.d unit; install.sh rewritten
+(no Rust toolchain requirement — `pkg_add` of the built GNAT package
+or a binary package produced on the target); mdoc man pages updated;
+CHANGELOG; delete `src/`, `gateway/`, `Cargo.*`; release as omnid 2.0.
+
+### W7 — Validation program (runs throughout, formally at the end)
+
+- All differential suites green per module (never weaken an oracle).
+- Full proof gate in CI shape: `gnatprove --level=2` 0 unproved,
+  documented per-module check counts (today: 196).
+- Pentest re-run against the all-Ada box: unprivileged local pass,
+  compromised-child pass, boot-cycle convergence, 3am-reach (remote
+  observability) pass, and the new interface pass (W5).
+- Ktrace-verified pledge/unveil claims (the v0.4 discipline).
+
+## 5. Sequencing and gates
+
+```
+W2.2 build ──> W2.4 hello-daemon ──> GATE A (toolchain tax accepted?)
+                                        │ no → hybrid endgame (W3 only)
+                                        │ yes
+W1 core modules (parallel, anytime) ──> W3 wire C-ABI on r1 ──> GATE B
+                                        (daemon suite green w/ core-in)
+                                        │
+                                  W4 shell port (1..7) ──> W5 interface
+                                        │
+                              W6 assembly ──> W7 validation ──> v2.0
+```
+
+W1 proceeds independently throughout (Linux-side, no gates).
+W4/W5/W6 require GATE A. Nothing requires gNMI ever again.
+
+## 6. Effort and schedule (single maintainer, part-time, Ada-new)
+
+| Workstream | Remaining effort | Calendar |
+|---|---|---|
+| W1 core (validation, state-hash, TOML semantics, events, renderers) | ~4-5 KLOC Rust → ~7 KLOC SPARK + specs | 3-6 mo (runs in background) |
+| W2 toolchain gate | build (running) + hello-daemon + boot cycle | 1-2 wk of elapsed time; mostly waiting |
+| W3 bridge on r1 | link wiring + feature-flag swap + suite | 1-2 wk |
+| W4 shell port | ~6.5 KLOC Rust → plain Ada + bindings | 2-4 mo |
+| W5 control interface | design + build + pentest pass | 1-2 mo |
+| W6 assembly + installer + man pages | — | 2-4 wk |
+| W7 full validation + release | — | 3-4 wk |
+
+**Total to v2.0: roughly 6-10 months part-time**, consistent with the
+study's estimate minus the gateway work that was cut by the gNMI
+decision. The Rust daemon keeps running throughout (no big-bang); W3
+makes the swap incremental.
+
+## 7. Risk register (living)
+
+| # | Risk | Status |
+|---|---|---|
+| 1 | OpenBSD GNAT toolchain rot (per-release rebuild tax) | Being retired-or-confirmed RIGHT NOW (W2). Mitigation if it bites: keep hybrid endgame; the core still ships inside the Rust daemon via the measured bridge. |
+| 2 | Spec cost is the real cost (formalizing "correct config" semantics) | Confirmed real but tractable: the Auth/Ladder/History specs took hours, not weeks, because omnid's invariants were already crisply documented in DESIGN.md. Renderers (W1 last row) will be the hard one. |
+| 3 | Interop friction eroding the proof boundary | RETIRED by measurement: the C-ABI chain is byte-exact (26/26) and the recipe is written down. |
+| 4 | Proof-time growth stalling CI | Watch: whole-core proof is currently seconds at level 2. Re-measure at ~10 KLOC; budget `--level=3`/per-unit limits if needed. |
+| 5 | Single-maintainer bus factor (Ada skills) | Accepted with eyes open (Joseph's call). Mitigations: this plan, the README recipes, the skill, and differential oracles that a Rust-only reader can still verify. |
+| 6 | State-hash/SHA-256 port drags (crypto proofs are slow) | Pre-scoped: prior art exists; if it exceeds ~2 weeks, ship the hash as plain Ada + Gold-on-schema instead and revisit. |
+| 7 | GNATprove version lag (free 13.2.1 vs SPARK 25.x) | Benign so far (all constructs used are supported). Revisit if a needed feature (e.g., newer pointer model) appears. |
+| 8 | Empirical half never goes away | By design: W7 keeps the pentest/boot-cycle/3am program. Proofs cover the program; the program still gets attacked on the box. |
+
+## 8. Open questions (decide before the dependent workstream)
+
+1. **TOML front end (blocks W4.7):** (a) unproven Ada TOML parser (hand
+   or ported) with the validator proved, vs (b) write a proven
+   TOML-subset parser in SPARK (Silver is cheap now that Redact
+   established the string-handling idioms; Gold = formalizing the TOML
+   ABNF). Lean (a) first, (b) if the parser misbehaves in practice.
+2. **Control interface protocol (blocks W5):** fixed text grammar vs
+   JSON. Lean text (less to prove, friendlier for `omnid log` parsing).
+3. **TLS on the interface:** defer unless remote-TCP-without-ssh is a
+   real requirement (YAGNI; ssh exists).
+4. **Config format compatibility:** keep omnid.conf(5) TOML surface
+   byte-compatible in v2.0 (yes — the promise is "one TOML file is
+   the entire box").
+5. **Whether `omnid` CLI stays one binary with the daemon** — current
+   shape: two (omnidd + omnid). Keep two (matches rc.d + privsep).
+
+## 9. Definition of Done — omnid 2.0 (all-Ada)
+
+- [ ] Every provable module proved: `gnatprove --level=2` → **0
+      unproved**, no justified checks without written justification.
+- [ ] Every module with a Rust predecessor has a differential oracle
+      suite, green, and the oracle files re-verifiably verbatim.
+- [ ] No Rust anywhere in the shipped artifact; `cargo` not required
+      by install.sh.
+- [ ] Pledged/unveiled runtime ktrace-verified on r1 (v0.4 standard).
+- [ ] Boot-cycle convergence ×2 clean (v0.13.1 standard).
+- [ ] Pentest re-run: unpriv pass, compromised-child pass, interface
+      pass, 3am-reach pass — findings fixed or documented as ADVISORY
+      with the same discipline as v1.x.
+- [ ] mdoc man pages (omnid(8), omnidd(8), omnid.conf(5) — gateway
+      page retired), CHANGELOG, README, installer tested on a fresh
+      OpenBSD 8.0 box.
+- [ ] Committed, tagged `v2.0.0`, history intact.
+
+## 10. Appendix
+
+- Analysis of record: `docs/SPARK-FEASIBILITY.md` (verdict §1, decision
+  §7/§8, risk §8).
+- Core + recipes: `spark-core/README.md` (proof, differential, and
+  linking recipes; lessons 1-5 + interop recipe).
+- Skill (reusable procedure): `spark-proof-spike`.
+- r1: `root@45.77.111.139` (key `~/.ssh/r1`); build log
+  `/root/gnat-build.log`; omnid store `/var/omnid`.
+- Proof tooling: dev box only — `apt gnat-13 gprbuild alire` +
+  `alr with gnatprove` (13.2.1).
+- Every historical finding class this port kills or contains:
+  v1.0.1 wrap (proved dead), v1.0.2 traversal/re-fire (contracts),
+  v1.0.2 wedge (ladder lemma), v0.13.1 hash lie (hash contract, W1),
+  v0.14.0 auth bypass (proved dead, done), v0.13.2 gate logic
+  (contracts); the deployment-side classes (v1.0.3 impersonation,
+  v1.0.4 syslog forgery) remain empirical — W7's job, forever.

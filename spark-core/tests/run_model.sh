@@ -14,6 +14,7 @@ cd "$(dirname "$0")/.."
 
 mkdir -p tests/out
 rustc -O tests/model_ref.rs -o tests/out/model_ref 2>/dev/null
+rustc -O tests/peer_ref.rs -o tests/out/peer_ref 2>/dev/null
 alr -n build >/dev/null
 
 PASS=0; FAIL=0
@@ -209,6 +210,89 @@ print(".".join(l.strip("-") or "x" for l in labels))')
     check_endp "$h:$p"
     i=$((i + 1))
 done
+
+# ---------------------------------------------------------------
+# The WireGuard peer composite slice (per-peer TOML semantics):
+# Omnid.Model Peer_Ok / Valid_Wg_Key / Valid_Peer_Desc vs the
+# verbatim peer_ref oracle.  "-" marks an absent optional field.
+check_peer() {  # key aips ep psk pskfile ka desc — must MATCH
+    a=$(./bin/omnid_core wgpeer "$@")
+    b=$(./tests/out/peer_ref wgpeer "$@")
+    if [ "$a" = "$b" ]; then
+        PASS=$((PASS+1))
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL(peer): $* ada='$a' rust='$b'"
+    fi
+}
+check_peer_diverge() {  # expected key aips ... — bound/L1 divergence
+    expected=$1; shift
+    a=$(./bin/omnid_core wgpeer "$@")
+    b=$(./tests/out/peer_ref wgpeer "$@")
+    if [ "$a" = "$expected" ] && [ "$a" != "$b" ]; then
+        PASS=$((PASS+1))
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL(peer diverge): $* ada='$a' rust='$b' expected='$expected'"
+    fi
+}
+
+GKEY=$(python3 -c 'import base64; print(base64.b64encode(bytes(range(32))).decode())')
+GKEY2=$(python3 -c 'import base64; print(base64.b64encode(bytes(range(32,64))).decode())')
+
+# the accept form, then one reject per field class
+check_peer "$GKEY" 10.0.0.0/24 - - - - -
+check_peer "$GKEY" 10.0.0.0/24,192.168.1.0/24 edge.lan:53 - - 25 "backup link"
+check_peer "$GKEY" 0.0.0.0/0 - "$GKEY2" - - "all traffic"
+check_peer "$GKEY" 10.0.0.7/32 - - /var/omnid/secrets/site-a - -
+# key form
+check_peer BADKEY - - - - - -
+check_peer 43chars-not-a-real-key-at-all-aaaaaaaaaaaaa= - - - - - -
+check_peer "$GKEY=" - - - - - -            # 45 chars
+check_peer "$(printf 'A%.0s' $(seq 43))" - - - - - -   # no '='
+check_peer "$(printf 'A%.0s' $(seq 42))==" - - - - - - # two pads
+# aips
+check_peer "$GKEY" - - - - - -             # at least one required
+check_peer "$GKEY" 10.0.0.0/33 - - - - -  # plen over 32
+check_peer "$GKEY" 10.0.0.0 - - - - -     # missing plen
+check_peer "$GKEY" 10.0.0.0/24, - - - - - # trailing empty entry
+# endpoint
+check_peer "$GKEY" 10.0.0.0/24 1.2.3.4 - - - -     # no port
+check_peer "$GKEY" 10.0.0.0/24 1.2.3.4:0 - - - -
+check_peer "$GKEY" 10.0.0.0/24 1.2.3.4:99999 - - - -
+# psk
+check_peer "$GKEY" 10.0.0.0/24 - not-base64-psk-here-ok - - -
+check_peer "$GKEY" 10.0.0.0/24 - "$GKEY2" /var/omnid/secrets/x - -  # both set
+check_peer "$GKEY" 10.0.0.0/24 - - /var/omnid/secrets/../etc - -   # dot-dot
+# keepalive
+check_peer "$GKEY" 10.0.0.0/24 - - - 0 -
+check_peer "$GKEY" 10.0.0.0/24 - - - 3601 -
+check_peer "$GKEY" 10.0.0.0/24 - - - 3600 -  # boundary: exactly 3600 OK
+check_peer "$GKEY" 10.0.0.0/24 - - - 1 -    # boundary: exactly 1 OK
+# description
+check_peer "$GKEY" 10.0.0.0/24 - - - - ""
+check_peer "$GKEY" 10.0.0.0/24 - - - - "-leading dash"
+check_peer "$GKEY" 10.0.0.0/24 - - - - "tab	inside"
+check_peer "$GKEY" 10.0.0.0/24 - - - - "$(python3 -c "print('x'*129)")"
+check_peer "$GKEY" 10.0.0.0/24 - - - - "$(python3 -c "print('x'*128)")"  # boundary OK
+
+# the BOUND divergence: 33 valid aips — the unbounded Rust Vec
+# accepts, the typed model's Max_Peer_Aps = 32 rejects
+APS33=$(python3 -c "print(','.join('10.%d.0.0/24' % (i%256) for i in range(33)))")
+check_peer_diverge REJECT "$GKEY" "$APS33" - - - - -
+# the L1 divergence: the '+plen' aip form (u8::from_str accepts it)
+check_peer_diverge REJECT "$GKEY" 10.0.0.0/+24 - - - - -
+
+# randomized agreement: valid keys, mixed valid aip sets
+i=0
+while [ $i -lt 25 ]; do
+    k=$(python3 -c 'import base64,os; print(base64.b64encode(os.urandom(32)).decode())')
+    n=$(python3 -c 'import random; print(random.randint(1,4))')
+    aps=$(python3 -c "import random; print(','.join('10.%d.%d.0/24' % (random.randint(0,255), random.randint(0,255)) for _ in range($n)))")
+    ep=$(python3 -c 'import random; print("%d.%d.%d.%d:%d" % (random.randint(1,255),random.randint(0,255),random.randint(0,255),random.randint(0,255),random.randint(1,65535)) if random.random()<0.5 else "-")')
+    ka=$(python3 -c 'import random; print(random.choice(["-","-","1","25","1800","3600"]))')
+    check_peer "$k" "$aps" "$ep" - - "$ka" -
+    i=$((i+1))
+done
+
 
 echo "model differential (+L1 divergences + fixed points): $PASS pass, $FAIL fail"
 [ "$FAIL" -eq 0 ]

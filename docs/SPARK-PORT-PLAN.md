@@ -26,8 +26,17 @@
        Endpoint_Result is the FLAT Key_Result shape (GNAT 13.2
        miscompiles returns of records with discriminant-constrained
        components).  268/268 model differential incl. fixed points
-       + L1 divergences.  REMAINING: composite records (keyed by
-       the canonical forms — pairs with the TOML-semantics work).**
+       + L1 divergences.  WG PEER FIELD SEMANTICS DONE (per-peer
+       TOML semantics): Valid_Wg_Key (the 44-char/one-pad/b64
+       accept language, exactly crypto.rs valid_wg_key),
+       Valid_Peer_Desc, Peer_Ok (psk exactly-one-of, endpoint
+       grammar, keepalive 1-3600) vs the verbatim peer_ref oracle;
+       323/323; gate 2717 checks, 0 unproved; the Max_Peer_Aps=32
+       bound is a recorded divergence asserted in the corpus.
+       REMAINING: the section-level composite — duplicate public
+       keys, self-peer, the matching [interfaces.<name>] — where
+       the typed peer RECORD (keyed by the canonical forms) gets
+       its consumer.**
    (b) validation remainder — **DONE, LIVE (Omnid.Valid + W1(b)
        wiring landed, v1.2.0): the nine validators (valid_mac/
        valid_hostname/parse_endpoint/valid_md5_password/

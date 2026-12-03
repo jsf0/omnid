@@ -302,6 +302,102 @@ procedure Omnid_Core is
       end if;
    end Do_Normendp;
 
+   --  wgpeer <key> <aips|-> <ep|-> <psk|-> <pskfile|-> <ka|-> <desc|->
+   --  -> "OK" | "REJECT" — the per-peer TOML semantics ("-" marks
+   --  an absent optional field; aips are comma-separated, "-" is
+   --  the empty list; more than 32 aips is the typed model's
+   --  recorded BOUND and rejects).  Byte-compatible with the
+   --  peer_ref oracle.  NOTE: a field whose value is literally
+   --  "-" cannot be expressed in this protocol (a documented
+   --  harness limit, not a validator limit).
+   procedure Do_Wgpeer is
+      use Ada.Command_Line;
+
+      Aps_Str : constant String := Argument (3);
+      Ep_Arg  : constant String := Argument (4);
+      Psk_Arg : constant String := Argument (5);
+      Pf_Arg  : constant String := Argument (6);
+      Ka_Arg  : constant String := Argument (7);
+      Dsc_Arg : constant String := Argument (8);
+
+      Count  : Natural := 0;
+      All_Ok : Boolean := True;
+
+      function Ka_Value return Natural is
+         X : Natural := 0;
+      begin
+         for K in Ka_Arg'Range loop
+            if Ka_Arg (K) not in '0' .. '9' then
+               return 0;
+            end if;
+            X := X * 10 + (Character'Pos (Ka_Arg (K)) - Character'Pos ('0'));
+            exit when X > 3600;
+         end loop;
+         return X;
+      end Ka_Value;
+
+      Ka_Num : constant Natural := Ka_Value;
+   begin
+      --  allowed_ips: split on ',' (unproven harness code; each
+      --  piece is COPIED to 1-based bounds before the proved
+      --  parser sees it — slid slices don't transfer)
+      if Aps_Str /= "-" then
+         declare
+            F : Natural := Aps_Str'First;
+         begin
+            loop
+               declare
+                  L : Natural := F - 1;
+               begin
+                  while L < Aps_Str'Last
+                    and then Aps_Str (L + 1) /= ','
+                  loop
+                     L := L + 1;
+                  end loop;
+                  Count := Count + 1;
+                  if Count > Omnid.Model.Max_Peer_Aps then
+                     All_Ok := False;
+                  else
+                     declare
+                        Piece : constant String (1 .. L - F + 1) :=
+                          Aps_Str (F .. L);
+                     begin
+                        if not Omnid.Net.Parse_Addr_Prefix (Piece).Ok then
+                           All_Ok := False;
+                        end if;
+                     end;
+                  end if;
+                  F := L + 2;
+               end;
+               exit when not All_Ok or else F > Aps_Str'Last + 1;
+            end loop;
+         end;
+      end if;
+
+      if Count = 0 then
+         All_Ok := False;
+      end if;
+
+      if All_Ok
+        and then Omnid.Model.Peer_Ok
+                   (Key          => Argument (2),
+                    Ep_Has       => Ep_Arg /= "-",
+                    Ep           => Ep_Arg,
+                    Psk_Has      => Psk_Arg /= "-",
+                    Psk          => Psk_Arg,
+                    Psk_File_Has => Pf_Arg /= "-",
+                    Psk_File     => Pf_Arg,
+                    Ka_Has       => Ka_Arg /= "-",
+                    Ka           => Ka_Num,
+                    Desc_Has     => Dsc_Arg /= "-",
+                    Desc         => Dsc_Arg)
+      then
+         Ada.Text_IO.Put_Line ("OK");
+      else
+         Ada.Text_IO.Put_Line ("REJECT");
+      end if;
+   end Do_Wgpeer;
+
    procedure Do_Boolean_Mode
      (B : Boolean; Extra : String := "") is
    begin
@@ -351,6 +447,8 @@ begin
       Do_Normmac;
    elsif Mode = "normendp" then
       Do_Normendp;
+   elsif Mode = "wgpeer" then
+      Do_Wgpeer;
    elsif Mode = "vendpoint" then
       Do_Vendpoint;
    elsif Mode = "vhost" then

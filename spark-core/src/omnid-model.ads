@@ -796,4 +796,90 @@ package Omnid.Model with SPARK_Mode is
              Normalize_Endpoint (Normalize_Endpoint (S).Text)
                = Normalize_Endpoint (S));
 
+   ----------------------------------------------------------------
+   --  The WireGuard peer field semantics (TOML-semantics slice:
+   --  the per-peer record of [[wireguard.<name>.peers]]; the
+   --  section-level aggregation — duplicate keys, self-peer,
+   --  the matching [interfaces.<name>] — lands with the
+   --  section composite, where the typed record has a consumer)
+   ----------------------------------------------------------------
+
+   Max_Peer_Aps  : constant := 32;
+   --  The model bound on allowed_ips entries per peer.  The Rust
+   --  Vec is unbounded — a peer with MORE than 32 entries is
+   --  REJECTED by the typed layer (a recorded bound, asserted in
+   --  the differential corpus).
+
+   Max_Peer_Desc : constant := 128;
+
+   --  base64 alphabet (crypto.rs b64_val)
+   function Is_B64 (C : Character) return Boolean is
+     (C in 'A' .. 'Z' or else C in 'a' .. 'z'
+      or else C in '0' .. '9' or else C = '+' or else C = '/');
+
+   --  A WireGuard key, EXACTLY crypto.rs valid_wg_key's accept
+   --  language: 44 chars, one trailing '=' (32 decoded bytes;
+   --  two pads would decode to 31 and are rejected), the other
+   --  43 in the base64 alphabet.
+   function Valid_Wg_Key (S : String) return Boolean is
+     (S'Last = 44
+      and then S (44) = '='
+      and then S (43) /= '='
+      and then (for all K in 1 .. 43 => Is_B64 (S (K))))
+   with
+     Pre => S'First = 1 and then S'Last <= Omnid.Net.Max_Input;
+
+   --  A peer description, EXACTLY the model.rs rules: non-empty,
+   --  at most 128 bytes, not starting with '-', every character
+   --  ASCII graphic or space.
+   function Valid_Peer_Desc (S : String) return Boolean is
+     (S'Last in 1 .. Max_Peer_Desc
+      and then S (1) /= '-'
+      and then
+      (for all K in S'Range =>
+         S (K) in '!' .. '~' or else S (K) = ' '))
+   with
+     Pre => S'First = 1 and then S'Last <= Omnid.Net.Max_Input;
+
+   --  The per-peer accept language over the NON-aip fields
+   --  (model.rs peers[i] block, minus the section context):
+   --  a valid public key; at most one of preshared_key /
+   --  preshared_key_file, each in its own valid form; the
+   --  endpoint (when present) under the strict L1 grammar;
+   --  keepalive 1-3600; the description rules.
+   function Peer_Ok
+     (Key          : String;
+      Ep_Has       : Boolean;
+      Ep           : String;
+      Psk_Has      : Boolean;
+      Psk          : String;
+      Psk_File_Has : Boolean;
+      Psk_File     : String;
+      Ka_Has       : Boolean;
+      Ka           : Natural;
+      Desc_Has     : Boolean;
+      Desc         : String) return Boolean is
+     (Valid_Wg_Key (Key)
+      and then
+      (if not Psk_Has and then not Psk_File_Has then True
+       elsif Psk_Has and then not Psk_File_Has
+       then Valid_Wg_Key (Psk)
+       elsif Psk_Has and then Psk_File_Has then False
+       else Omnid.Valid.Valid_Secret_Path (Psk_File))
+      and then (if Ep_Has then Parse_Endpoint (Ep).Ok)
+      and then (if Ka_Has then Ka in 1 .. 3600)
+      and then (if Desc_Has then Valid_Peer_Desc (Desc)))
+   with
+     Pre =>
+       Key'First = 1 and then Key'Last <= Omnid.Net.Max_Input
+       and then Ep'First = 1 and then Ep'Last <= Omnid.Net.Max_Input
+       and then Psk'First = 1
+       and then Psk'Last <= Omnid.Net.Max_Input
+       and then Psk_File'First = 1
+       and then Psk_File'Last <= Omnid.Net.Max_Input
+       and then Desc'First = 1
+       and then Desc'Last <= Omnid.Net.Max_Input
+       and then Ep'Last >= Ep'First - 1
+       and then Psk_File'Last >= Psk_File'First - 1;
+
 end Omnid.Model;

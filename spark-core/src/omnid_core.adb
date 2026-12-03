@@ -697,6 +697,93 @@ procedure Omnid_Core is
       end if;
    end Do_Vendpoint;
 
+   --  vsubnet <key> <sn|-> <router|-> <rangecount> <lo|-> <hi|->
+   --         <dnscount> [dns...]
+   --  -> "OK" | "REJECT" — the [dhcpd.subnets."<key>"] record
+   --  semantics ("-" marks an absent optional; lo/hi are "-" when
+   --  rangecount is not 2).  More than Max_Sub_Dns (8) dns entries
+   --  is the typed model's recorded BOUND and rejects here.  A dns
+   --  entry longer than 15 bytes is pre-rejected (no IPv4 text
+   --  exceeds 15 bytes — both grammars reject such entries).
+   --  Byte-compatible with the subnet_ref oracle.
+   procedure Do_Vsubnet is
+      use Ada.Command_Line;
+
+      Key_Arg    : constant String := Argument (2);
+      Sn_Arg     : constant String := Argument (3);
+      Router_Arg : constant String := Argument (4);
+      Rc_Arg     : constant String := Argument (5);
+      Lo_Arg     : constant String := Argument (6);
+      Hi_Arg     : constant String := Argument (7);
+      Dc_Arg     : constant String := Argument (8);
+
+      function Parse_Count (A : String) return Natural is
+         X : Natural := 0;
+      begin
+         if A'Length = 0 then
+            return 1;
+         end if;
+         for K in A'Range loop
+            if A (K) not in '0' .. '9' then
+               return 1;
+            end if;
+            X := X * 10 + (Character'Pos (A (K)) - Character'Pos ('0'));
+            exit when X > 99;
+         end loop;
+         return X;
+      end Parse_Count;
+
+      Range_Count : constant Natural := Parse_Count (Rc_Arg);
+      Dns_Count   : constant Natural := Parse_Count (Dc_Arg);
+
+      Dns     : Omnid.Model.Sub_Dns_Text_Array :=
+                  (others => (others => ' '));
+      Dns_Lens : Omnid.Model.Sub_Dns_Len_Array :=
+                  (others => 0);
+      All_Ok  : Boolean := True;
+   begin
+      --  the recorded bound: more than Max_Sub_Dns entries is a
+      --  typed-layer reject (the harness mirrors the glue)
+      if Dns_Count > Omnid.Model.Max_Sub_Dns then
+         All_Ok := False;
+      end if;
+
+      --  copy the dns entries into the fixed cells; oversize
+      --  entries pre-reject (unparseable as IPv4 in BOTH grammars)
+      for I in 1 .. Dns_Count loop
+         exit when I > Omnid.Model.Max_Sub_Dns or else not All_Ok;
+         declare
+            E : constant String := Argument (8 + I);
+         begin
+            if E'Length > Omnid.Model.Max_Ipv4_Image then
+               All_Ok := False;
+            else
+               Dns (I) (1 .. E'Length) := E;
+               Dns_Lens (I) := E'Length;
+            end if;
+         end;
+      end loop;
+
+      if All_Ok
+        and then Omnid.Model.Subnet_Ok
+                   (Key         => Key_Arg,
+                    Sn_Has      => Sn_Arg /= "-",
+                    Sn          => Sn_Arg,
+                    Router_Has  => Router_Arg /= "-",
+                    Router      => Router_Arg,
+                    Range_Count => Range_Count,
+                    Range_Lo    => Lo_Arg,
+                    Range_Hi    => Hi_Arg,
+                    Dns         => Dns,
+                    Dns_Lens    => Dns_Lens,
+                    N_Dns       => Dns_Count)
+      then
+         Ada.Text_IO.Put_Line ("OK");
+      else
+         Ada.Text_IO.Put_Line ("REJECT");
+      end if;
+   end Do_Vsubnet;
+
 begin
    if Mode = "rbidx" then
       Do_Rbidx;
@@ -732,6 +819,8 @@ begin
       Do_Dhcphosts;
    elsif Mode = "vendpoint" then
       Do_Vendpoint;
+   elsif Mode = "vsubnet" then
+      Do_Vsubnet;
    elsif Mode = "vhost" then
       Do_Boolean_Mode
         (Omnid.Valid.Valid_Hostname (Ada.Command_Line.Argument (2)));

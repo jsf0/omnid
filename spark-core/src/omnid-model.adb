@@ -246,11 +246,20 @@ package body Omnid.Model with SPARK_Mode is
          pragma Assert
            (Omnid.Net.Field_Value (S (Q + 1 .. S'Last)) = U32 (Len));
          --  the address slice is the staged quad T6: establish its
-         --  parse via its own (flat, concrete) layout facts
+         --  parse via its own (flat, concrete) layout facts.
+         --  The middle segment (FB) is lifted through ONE-LEVEL
+         --  prefix facts (deep one-shot extensionality flakes
+         --  under prover load).
          pragma Assert (S (1 .. Q - 1) = T6);
          pragma Assert (T6 (P1) = '.' and then T6 (P2) = '.'
                         and then T6 (P3) = '.');
          pragma Assert (T6 (1 .. P1 - 1) = FA);
+         pragma Assert (T2 (P1 + 1 .. P2 - 1) = FB);
+         pragma Assert (T6 (1 .. T5'Last) = T5);
+         pragma Assert (T5 (1 .. T4'Last) = T4);
+         pragma Assert (T4 (1 .. T3'Last) = T3);
+         pragma Assert (T3 (1 .. T2'Last) = T2);
+         pragma Assert (T6 (1 .. T2'Last) = T2);
          pragma Assert (T6 (P1 + 1 .. P2 - 1) = FB);
          pragma Assert (T6 (P2 + 1 .. P3 - 1) = FC);
          pragma Assert (T6 (P3 + 1 .. Q - 1) = FD);

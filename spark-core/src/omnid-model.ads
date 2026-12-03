@@ -1040,4 +1040,118 @@ package Omnid.Model with SPARK_Mode is
      (for all I in 1 .. N =>
         (for all J in I + 1 .. N => Addrs (I) /= Addrs (J)));
 
+   ----------------------------------------------------------------
+   --  The DHCP subnet composite (TOML-semantics slice): the
+   --  [dhcpd.subnets."<prefix>"] records of Config::check
+   --  (model.rs @ 1593-1631).  The key parses under the STRICT
+   --  grammar (v1.x alias keys like "+1.2.3.4/8" or "/024" are
+   --  L1 divergences, asserted in the corpus); an optional
+   --  shared-network name; an optional router INSIDE the subnet;
+   --  per-subnet dns entries; and the dynamic-pool range — absent,
+   --  or exactly two addresses, in order, both inside.
+   ----------------------------------------------------------------
+
+   Max_Sub_Dns : constant := 8;
+   --  Model bound on per-subnet dns entries; the Rust Vec is
+   --  unbounded — more is REJECTED by the typed layer (recorded
+   --  bound, asserted in the differential corpus).
+
+   subtype Sub_Dns_Count_T is Natural range 0 .. Max_Sub_Dns;
+
+   --  shared-network membership name (v0.8.0): [a-z0-9-], 1..=24
+   --  bytes, no leading or trailing '-'.
+   function Valid_Shared_Network_Name (S : String) return Boolean is
+     (S'Last in 1 .. 24
+      and then S (S'First) /= '-'
+      and then S (S'Last) /= '-'
+      and then
+      (for all K in S'Range =>
+         S (K) in 'a' .. 'z' or else S (K) in '0' .. '9'
+         or else S (K) = '-'))
+   with
+     Pre => S'First = 1 and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1;
+
+   --  Per-subnet dns entries as fixed 15-byte cells (no IPv4 text
+   --  exceeds 15 bytes, and BOTH grammars reject anything longer,
+   --  so the harness pre-rejects oversize entries — the lengths
+   --  array carries the true entry length).
+   type Sub_Dns_Text_Array is
+     array (1 .. Max_Sub_Dns) of String (1 .. Max_Ipv4_Image);
+   type Sub_Dns_Len_Array is
+     array (1 .. Max_Sub_Dns) of Natural range 0 .. Max_Ipv4_Image;
+
+   --  One subnet record.  Range_Count is the raw pool length:
+   --  0 = absent, 2 = the (Range_Lo, Range_Hi) pair, anything else
+   --  is the "needs exactly two addresses" config error.  Call
+   --  terms are spelled identically so they memoize to one call
+   --  node (the Valid-package pattern).
+   function Subnet_Ok
+     (Key         : String;
+      Sn_Has      : Boolean;
+      Sn          : String;
+      Router_Has  : Boolean;
+      Router      : String;
+      Range_Count : Natural;
+      Range_Lo    : String;
+      Range_Hi    : String;
+      Dns         : Sub_Dns_Text_Array;
+      Dns_Lens    : Sub_Dns_Len_Array;
+      N_Dns       : Sub_Dns_Count_T) return Boolean is
+     (Omnid.Net.Parse_Addr_Prefix (Key).Ok
+      and then
+      (if Omnid.Net.Parse_Addr_Prefix (Key).Ok
+       then
+         (if Sn_Has then Valid_Shared_Network_Name (Sn))
+         and then
+         (if Router_Has
+          then Omnid.Net.Parse_Ipv4 (Router).Ok
+               and then
+               (if Omnid.Net.Parse_Ipv4 (Router).Ok
+                then Omnid.Net.Ip_In_Prefix
+                       (Omnid.Net.Parse_Ipv4 (Router).Value,
+                        Omnid.Net.Parse_Addr_Prefix (Key).Addr,
+                        Omnid.Net.Parse_Addr_Prefix (Key).Len)))
+         and then
+         (for all I in 1 .. N_Dns =>
+            Omnid.Net.Parse_Ipv4
+              (Dns (I) (1 .. Dns_Lens (I))).Ok)
+         and then
+         (if Range_Count = 0 then True
+          elsif Range_Count = 2
+          then
+            Omnid.Net.Parse_Ipv4 (Range_Lo).Ok
+            and then Omnid.Net.Parse_Ipv4 (Range_Hi).Ok
+            and then
+            (if Omnid.Net.Parse_Ipv4 (Range_Lo).Ok
+                  and then Omnid.Net.Parse_Ipv4 (Range_Hi).Ok
+             then
+               Omnid.Net.Parse_Ipv4 (Range_Lo).Value
+                 <= Omnid.Net.Parse_Ipv4 (Range_Hi).Value
+               and then Omnid.Net.Ip_In_Prefix
+                          (Omnid.Net.Parse_Ipv4 (Range_Lo).Value,
+                           Omnid.Net.Parse_Addr_Prefix (Key).Addr,
+                           Omnid.Net.Parse_Addr_Prefix (Key).Len)
+               and then Omnid.Net.Ip_In_Prefix
+                          (Omnid.Net.Parse_Ipv4 (Range_Hi).Value,
+                           Omnid.Net.Parse_Addr_Prefix (Key).Addr,
+                           Omnid.Net.Parse_Addr_Prefix (Key).Len))
+          else False)))
+   with
+     Pre =>
+       Key'First = 1 and then Key'Last <= Omnid.Net.Max_Input
+       and then Key'Last >= Key'First - 1
+       and then Sn'First = 1
+       and then Sn'Last <= Omnid.Net.Max_Input
+       and then Sn'Last >= Sn'First - 1
+       and then Router'First = 1
+       and then Router'Last <= Omnid.Net.Max_Input
+       and then Router'Last >= Router'First - 1
+       and then Range_Lo'First = 1
+       and then Range_Lo'Last <= Omnid.Net.Max_Input
+       and then Range_Lo'Last >= Range_Lo'First - 1
+       and then Range_Hi'First = 1
+       and then Range_Hi'Last <= Omnid.Net.Max_Input
+       and then Range_Hi'Last >= Range_Hi'First - 1;
+
 end Omnid.Model;

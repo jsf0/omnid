@@ -300,7 +300,19 @@ package Omnid.Net with SPARK_Mode is
                 and then Parse_Addr_Prefix'Result.Len
                   = Natural
                       (Field_Value (S (Q + 1 .. S'Last)))
-                and then Parse_Addr_Prefix'Result.Len <= 32))
+                and then Parse_Addr_Prefix'Result.Len <= 32
+                --  SKOLEM-FREE Len pinning: the first slash is
+                --  unique, so the equation holds at EVERY layout
+                --  position — callers instantiate this at their
+                --  concrete, asserted Q instead of pinning the
+                --  existential's witness (which is E-matching
+                --  fragile under load).
+                and then
+                (for all Q in 1 .. Max_Input =>
+                   (if Slash_Layout (S, Q)
+                    then Parse_Addr_Prefix'Result.Len
+                         = Natural
+                             (Field_Value (S (Q + 1 .. S'Last)))))))
        and then
        (if (for some Q in 1 .. Max_Input =>
               Slash_Layout (S, Q)

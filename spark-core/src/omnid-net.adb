@@ -325,15 +325,26 @@ package body Omnid.Net with SPARK_Mode is
             return (Ok => False);
          end if;
 
-         --  Parse_Plain and Parse_Octet share the grammar and the
-         --  value formulas, so Field_Value of the tail is the
-         --  accepted plen value.
+         --  Parse_Plain and Parse_Octet share the grammar and
+         --  the value formulas, so Field_Value of the tail is
+         --  the accepted plen value.
          pragma Assert
            (Field_Value (S (Slash + 1 .. S'Last)) = Len_R.Value);
          --  the tail is all digits (Grammar): no dot at or after
          --  the slash
          pragma Assert
            (for all K in Slash + 1 .. S'Last => Is_Digit (S (K)));
+
+         --  the first slash is unique (the scan's no-slash-before
+         --  facts), so the plen equation holds at EVERY layout
+         --  position — this is the Post's skolem-free for-all
+         --  conjunct, proved once here.
+         pragma Assert
+           (for all K in 1 .. Max_Input =>
+              (if Slash_Layout (S, K)
+               then Natural (Len_R.Value)
+                    = Natural
+                        (Field_Value (S (K + 1 .. S'Last)))));
 
          --  the address part: exactly three dots, four fields
          declare

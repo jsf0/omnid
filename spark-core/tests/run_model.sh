@@ -16,6 +16,7 @@ mkdir -p tests/out
 rustc -O tests/model_ref.rs -o tests/out/model_ref 2>/dev/null
 rustc -O tests/peer_ref.rs -o tests/out/peer_ref 2>/dev/null
 rustc -O tests/host_ref.rs -o tests/out/host_ref 2>/dev/null
+rustc -O tests/subnet_ref.rs -o tests/out/subnet_ref 2>/dev/null
 alr -n build >/dev/null
 
 PASS=0; FAIL=0
@@ -474,6 +475,87 @@ print(','.join(hs) if hs else '-')")
     i=$((i+1))
 done
 
+
+# ---------------------------------------------------------------------
+# The DHCP subnet composite slice ([dhcpd.subnets]): the record
+# semantics vs the verbatim subnet_ref oracle (the Config::check
+# block @ 1593-1631).  "-" marks an absent optional; lo/hi are "-"
+# when rangecount is not 2.
+check_subnet() {  # key sn router rangecount lo hi dnscount [dns...]
+    a=$(./bin/omnid_core vsubnet "$@")
+    b=$(./tests/out/subnet_ref vsubnet "$@")
+    if [ "$a" = "$b" ]; then
+        PASS=$((PASS+1))
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL(subnet): $* ada='$a' rust='$b'"
+    fi
+}
+check_subnet_diverge() {  # expected key sn ... — L1/bound divergence
+    expected=$1; shift
+    a=$(./bin/omnid_core vsubnet "$@")
+    b=$(./tests/out/subnet_ref vsubnet "$@")
+    if [ "$a" = "$expected" ] && [ "$a" != "$b" ]; then
+        PASS=$((PASS+1))
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL(subnet-diverge): $* ada='$a' rust='$b' expected='$expected'"
+    fi
+}
+
+# --- the key grammar ---
+for k in 10.0.0.0/8 10.0.0.0/24 10.0.0.0/32 10.0.0.0/0 192.168.1.0/24 \
+         10.0.0.0/33 10.0.0.0/ 10.0.0.0 noip/8 10.0.0.1/8; do
+    check_subnet "$k" - - 0 - - 0
+done
+
+# --- shared_network names ---
+check_subnet 10.0.0.0/8 floor1 - 0 - - 0
+check_subnet 10.0.0.0/8 fl-1 - 0 - - 0
+check_subnet 10.0.0.8 "$(python3 -c "print('x'*24)")" - 0 - - 0
+check_subnet 10.0.0.0/8 Floor1 - 0 - - 0
+check_subnet 10.0.0.0/8 -floor - 0 - - 0
+check_subnet 10.0.0.0/8 floor- - 0 - - 0
+check_subnet 10.0.0.0/8 fl_1 - 0 - - 0
+check_subnet 10.0.0.0/8 "$(python3 -c "print('x'*25)")" - 0 - - 0
+check_subnet 10.0.0.0/8 "" - 0 - - 0
+
+# --- router inside / outside / unparseable ---
+check_subnet 10.0.0.0/8 - 10.0.0.1 0 - - 0
+check_subnet 10.0.0.0/8 - 10.255.255.255 0 - - 0
+check_subnet 10.0.0.0/8 - 11.0.0.1 0 - - 0
+check_subnet 10.0.0.0/8 - 10.0.0.256 0 - - 0
+check_subnet 10.0.0.0/32 - 10.0.0.1 0 - - 0
+check_subnet 10.0.0.1/32 - 10.0.0.1 0 - - 0
+check_subnet 10.0.0.0/0 - 9.9.9.9 0 - - 0
+
+# --- dns entries ---
+check_subnet 10.0.0.0/8 - - 0 - - 1 10.0.0.5
+check_subnet 10.0.0.0/8 - - 0 - - 3 10.0.0.5 10.0.0.6 10.1.2.3
+check_subnet 10.0.0.0/8 - - 0 - - 1 300.1.1.1
+check_subnet 10.0.0.0/8 - - 0 - - 1 10.0.0.05
+check_subnet 10.0.0.0/8 - - 0 - - 8 10.0.0.1 10.0.0.2 10.0.0.3 10.0.0.4 10.0.0.5 10.0.0.6 10.0.0.7 10.0.0.8
+#  the Max_Sub_Dns = 8 recorded bound: 9 entries is the typed
+#  layer's reject, the v1 oracle accepts — DIVERGENCE
+check_subnet_diverge REJECT 10.0.0.0/8 - - 0 - - 9 10.0.0.1 10.0.0.2 10.0.0.3 10.0.0.4 10.0.0.5 10.0.0.6 10.0.0.7 10.0.0.8 10.0.0.9
+
+# --- the range pool ---
+check_subnet 10.0.0.0/24 - - 2 10.0.0.10 10.0.0.20 0
+check_subnet 10.0.0.0/24 - - 2 10.0.0.10 10.0.0.10 0
+check_subnet 10.0.0.0/24 - - 2 10.0.0.20 10.0.0.10 0
+check_subnet 10.0.0.0/24 - - 2 10.0.0.10 10.1.0.20 0
+check_subnet 10.0.0.0/24 - - 2 10.1.0.10 10.0.0.20 0
+check_subnet 10.0.0.0/24 - - 2 10.0.0.999 10.0.0.20 0
+check_subnet 10.0.0.0/24 - - 1 10.0.0.10 10.0.0.20 0
+check_subnet 10.0.0.0/24 - - 3 10.0.0.10 10.0.0.20 0
+
+# --- full records ---
+check_subnet 192.168.1.0/24 lan 192.168.1.1 2 192.168.1.100 192.168.1.200 2 192.168.1.1 8.8.8.8
+check_subnet 192.168.1.0/24 lan 192.168.1.1 0 - - 0
+
+# --- L1: alias keys the v1.x oracle accepts, v2.0 rejects ---
+check_subnet_diverge REJECT +1.2.3.4/8 - - 0 - - 0
+check_subnet_diverge REJECT 10.0.0.0/024 - - 0 - - 0
+check_subnet_diverge REJECT 10.0.0.0/+24 - - 0 - - 0
+check_subnet_diverge REJECT +10.0.0.0/8 - 10.0.0.1 0 - - 0
 
 echo "model differential (+L1 divergences + fixed points): $PASS pass, $FAIL fail"
 [ "$FAIL" -eq 0 ]

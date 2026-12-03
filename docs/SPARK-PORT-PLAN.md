@@ -55,9 +55,23 @@
        asserted with boundary-adjacent goldens); 411/411; gate
        2749 checks, 0 unproved; host_ref oracle (verbatim
        valid_mac/parse_ipv4/parse_addr_prefix/ip_in_prefix).
-       NEXT: the DhcpdSubnet records (router-inside, range
-       endpoints), the state-hash/SHA-256 port, or W4 shell port
-       (sys.rs).**
+       NEXT: the [dhcpd] header slice (listen/domain/dns/
+       lease-times), the state-hash/SHA-256 port, or W4 shell
+       port (sys.rs).  DHCPD SUBNET RECORDS DONE
+       ([dhcpd.subnets], model.rs @ 1593-1631):
+       Valid_Shared_Network_Name ([a-z0-9-], 1..=24, no lead/
+       trail '-'), Subnet_Ok — the STRICT key parse (alias keys
+       are L1 divergences, asserted: '+1.2.3.4/8', '/024',
+       '/+24'), optional router INSIDE the subnet, per-subnet
+       dns entries (fixed 15-byte cells; oversize entries are
+       unparseable in BOTH grammars, pre-rejected by the
+       harness/glue), and the range pool: absent, or exactly two
+       inside-and-ordered addresses (Range_Count raw:
+       0/2/else-reject, mirroring the "needs exactly two
+       addresses" rule); Max_Sub_Dns = 8 recorded bound (the 9th
+       entry asserted as a divergence); 457/457 model
+       differential; subnet_ref oracle (the check() subnet block
+       extracted verbatim into a function).**
    (b) validation remainder — **DONE, LIVE (Omnid.Valid + W1(b)
        wiring landed, v1.2.0): the nine validators (valid_mac/
        valid_hostname/parse_endpoint/valid_md5_password/
@@ -102,24 +116,29 @@
 
 ---
 
-**Status line (2026-12-03, post W1(b) wiring / v1.2.0):** GO — FULLY
+**Status line (2026-12-03, post [dhcpd.subnets]):** GO — FULLY
 COMMITTED. Proved core is the DEFAULT build, DEPLOYED LIVE on r1
-(cold-boot verified ×2). W1: **eight modules proved — 1287/1287
-checks, 0 unproved (gnatprove level 3 gate; level 2 covers all
-except the Net/Model/Valid concat/witness/window checks)**;
-eight differential suites green (21 + 87 + 35 + 73 + 26 + 192 +
-**158** + the C-ABI chain's own 158 valid + 19 redact + 6 rbidx),
-with **20** asserted L1 liberty divergences (8 Net + 7 Model +
-5 Valid) plus the 2 L3 redaction goldens inside the 21. **W1(b)
-LIVE WIRING LANDED (v1.2.0): all nine model.rs validators dispatch
-into the proved core through the C ABI (tri-state: proved reject is
-final; -1 falls back to the retained verbatim Rust reference);
-r1 suite 128/0 with the core active.** Liberties L1/L3/L4/L5
-shipped; L2 address-leaf slice landed (Omnid.Model); the L1
-endpoint ports/hosts grammars are now LIVE in the daemon. r1:
-OpenBSD 8.0, GNAT 16.1, 8 vCPU / 32 GB. GATE A passed; risk #1
-(toolchain rot) retired. Next: W1(a) composite records (with TOML
-semantics), then W4 shell port, W5 interface, W6 assembly, W7
+(cold-boot verified ×2; the nine W1(b) validators dispatch into
+it since v1.2.0 — r1 suite 128/0 with the core active). W1:
+**eight modules — 2810/2810 checks, 0 unproved (gnatprove level
+3, --timeout=120 gate)**; differential suites green: net 73,
+redact 21, rbidx 87, auth 35, valid 158, **model 457** (images,
+normalizations, fixed points, WG peer/section, [dhcpd.hosts],
+[dhcpd.subnets]), C-ABI chain (19 redact + 6 rbidx + 158 valid).
+Asserted liberty divergences: 8 Net + 7 Model-endpoint + 5 Valid
++ the model composites' recorded bounds (Max_Peer_Aps/Section_
+Peers/Hosts/Subnets/Sub_Dns) and subnet alias keys. Liberties
+L1/L3/L4/L5 shipped; L2 leaves + Mac/Endpoint + WG TOML semantics
+(closed end to end) + [dhcpd.hosts] + [dhcpd.subnets] composites
+landed. NOTE (proof hygiene): the two Image_Prefix straggler
+checks were made robust — a SKOLEM-FREE Len-pinning conjunct in
+Net's Post (callers instantiate at their concrete asserted Q) +
+one-level prefix stepping stones for the middle concat segment;
+deep one-shot extensionality and skolem pinning flake under
+-j8 load even when a solo per-line run closes them. r1: OpenBSD
+8.0, GNAT 16.1, 8 vCPU / 32 GB. GATE A passed; risk #1 retired.
+Next: the [dhcpd] header slice, the state-hash/SHA-256 port, or
+W4 shell port (sys.rs), then W5 interface, W6 assembly, W7
 validation → omnid 2.0.
 
 ## 1. Objective and end-state definition
@@ -255,7 +274,7 @@ in `src/omnid_core.adb` (gnatprove only analyzes the main's closure!)
 | Ladder | txn ladder model | **DONE** (proofs; no oracle by design) |
 | Auth | v0.14.0 gate + `ct_eq` | **DONE** (theorem, 35/35) |
 | Validation slice | `model.rs` pure validators — **DONE**: IPv4/CIDR via `Omnid.Net` (functional Gold), the remaining nine via `Omnid.Valid` (exact accept-language Gold, 158/158, live wiring remains) | **DONE (core)** |
-| Model types (L2) | typed normalized model — **address leaf slice DONE (Omnid.Model): canonical images, round trip, collapse, idempotence, 192/192**; composite records land with TOML semantics | IN PROGRESS |
+| Model types (L2) | typed normalized model — **leaves DONE (canonical images, round trip, collapse, idempotence) + Mac/Endpoint leaves + WG TOML semantics (peer + section, closed end to end) + [dhcpd.hosts] + [dhcpd.subnets] composites (Subnet_Ok: strict key, router-inside, dns, range — 457/457)**; remaining: the [dhcpd] header + the other sections' composites | IN PROGRESS |
 | State-hash | `crypto.rs`/`store` hash preimage (v0.13.1 class) | QUEUED — needs a proven SHA-256 (port or embed; prior art: embedded-crypto-unit, spark-nacl) |
 | TOML semantics | post-parse validation + normalization invariants | QUEUED — pairs with the W5 front-end decision |
 | Event schema | `event.rs` log/emit shape + `omnid log` query semantics | QUEUED |

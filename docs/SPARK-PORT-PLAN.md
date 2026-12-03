@@ -130,6 +130,28 @@
        green.  NEXT: [bgpd] composites, or W4 sys.rs; Capi
        live-wiring of composites+sha256 when an operator
        consumer exists.**
+       **DONE (session 4, commit 37154c0): the [bgpd] header +
+       networks + raw-policy slice landed — Valid_Raw_Line
+       (the raw_line_lexeme discipline: 1..512, printable
+       ASCII+space — excludes newlines AND tabs by
+       construction — no #/- leading, the md5sig keyword
+       banned anywhere), First_Token_Is (skolem-free
+       first-token equality; W'Last needed bounding in the
+       Pre for the I + W'Length overflow), rules headed
+       allow|deny|match, defines free of the typed-owned
+       tokens, strict router_id/local_as/networks.  Bounds
+       Max_Bgpd_Networks/Defines/Rules = 64/32/64.  Gate
+       3285 checks, 3261 proved, 0 unproved at level 3/120.
+       NEW bgpd differential 163/163.  BUGFIX carried: an
+       else-less Ada if-expression is the IMPLICATION
+       operator — Valid_Fqdn (landed 24e4286) accepted the
+       EMPTY record name (Rust rejects); both guards now
+       carry explicit 'else False'; empty-string cases added
+       to the unbound corpus (212/212).  The neighbors
+       composite (valid_ip46 — the std Ipv6Addr parser
+       leaf) remains; the bgpd_ref oracle already carries
+       the verbatim neighbors machinery for it.  All 11
+       suites green.**
        **LANE CLAIMED (2026-12-03, this session): the [dhcpd]
        header slice** — Valid_Listen_Iface/Valid_Domain/
        Dhcpd_Ok in Omnid.Model + dhcpd_ref oracle (model.rs
@@ -221,7 +243,7 @@
 COMMITTED. Proved core is the DEFAULT build, DEPLOYED LIVE on r1
 (cold-boot verified ×2; the nine W1(b) validators dispatch into
 it since v1.2.0 — r1 suite 128/0 with the core active). W1:
-**nine modules — 3235 checks, 3211 proved, 0 unproved (gnatprove level
+**nine modules — 3285 checks, 3261 proved, 0 unproved (gnatprove level
 3, --timeout=120 gate)**; differential suites green: net 73,
 redact 21, rbidx 87, auth 35, valid 158, **model 457** (images,
 normalizations, fixed points, WG peer/section, [dhcpd.hosts],
@@ -229,12 +251,14 @@ normalizations, fixed points, WG peer/section, [dhcpd.hosts],
 (NIST KATs three-way, padding sweep, CRLF edges, marker
 near-misses, transaction-independence, 1 MiB bound), **unbound 210**
        ('lo' case, tls fence, split edges, bounds, L1 forms),
-       C-ABI chain
-(19 redact + 6 rbidx + 158 valid).
+       **bgpd 163** (lexeme/token edges, the md5sig ban, owned
+       tokens, u32 parity), C-ABI chain
+       (19 redact + 6 rbidx + 158 valid).
 Asserted liberty divergences: 8 Net + 7 Model-endpoint + 5 Valid
 + the model composites' recorded bounds (Max_Peer_Aps/Section_
 Peers/Hosts/Subnets/Sub_Dns/Dhcpd_Listen/Dhcpd_Dns/Max_Hash_
-Input/Ub_Listen/Ub_Access/Ub_Fw/Ub_Records) and subnet alias
+Input/Ub_Listen/Ub_Access/Ub_Fw/Ub_Records/Bgpd_Networks/
+Bgpd_Defines/Bgpd_Rules) and subnet alias
 keys. Liberties
 L1/L3/L4/L5 shipped; L2 leaves + Mac/Endpoint + WG TOML semantics
 (closed end to end) + [dhcpd.hosts] + [dhcpd.subnets] + [dhcpd]
@@ -385,7 +409,7 @@ in `src/omnid_core.adb` (gnatprove only analyzes the main's closure!)
 | Ladder | txn ladder model | **DONE** (proofs; no oracle by design) |
 | Auth | v0.14.0 gate + `ct_eq` | **DONE** (theorem, 35/35) |
 | Validation slice | `model.rs` pure validators — **DONE**: IPv4/CIDR via `Omnid.Net` (functional Gold), the remaining nine via `Omnid.Valid` (exact accept-language Gold, 158/158, live wiring remains) | **DONE (core)** |
-| Model types (L2) | typed normalized model — **leaves DONE (canonical images, round trip, collapse, idempotence) + Mac/Endpoint leaves + WG TOML semantics (peer + section, closed end to end) + [dhcpd.hosts] + [dhcpd.subnets] + [dhcpd] header composites (457/457 model + 166/166 dhcpd header — the [dhcpd.*] semantics closed end to end) + [unbound] composite (210/210)**; remaining: [bgpd] | IN PROGRESS |
+| Model types (L2) | typed normalized model — **leaves DONE (canonical images, round trip, collapse, idempotence) + Mac/Endpoint leaves + WG TOML semantics (peer + section, closed end to end) + [dhcpd.hosts] + [dhcpd.subnets] + [dhcpd] header composites (457/457 model + 166/166 dhcpd header — the [dhcpd.*] semantics closed end to end) + [unbound] composite (212/212) + [bgpd] header/networks/policy (163/163)**; remaining: the [bgpd] neighbors composite (the std-Ipv6Addr leaf) | IN PROGRESS |
 | State-hash | `crypto.rs`/`store` hash preimage (v0.13.1 class) | **DONE (core)** — `Omnid.Sha256`: proved SHA-256 (padding/render Gold, modular-arithmetic totality) + the `state_hash` marker filter; FIPS round conformance + marker-freedom via the 222-case differential (scope documented in the spec); the hash-universe PREIMAGE assembly remains shell-side |
 | TOML semantics | post-parse validation + normalization invariants | QUEUED — pairs with the W5 front-end decision |
 | Event schema | `event.rs` log/emit shape + `omnid log` query semantics | QUEUED |

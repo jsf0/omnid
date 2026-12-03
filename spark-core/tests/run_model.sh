@@ -294,5 +294,96 @@ while [ $i -lt 25 ]; do
 done
 
 
+# ---------------------------------------------------------------
+# The WireGuard SECTION composite (TOML-semantics slice):
+# Omnid.Model Wg_Section_Ok / No_Dup_Peer_Keys vs the verbatim
+# peer_ref wgsect oracle (with the real X25519 derivation).
+# Protocol: wgsect <name> <ifaces|-> <priv|-> <privfile|-> <lp|->
+#           <ownpub|-> <peerkeys|->; "-" marks absence.
+check_sect() {  # name ifaces priv privfile lp ownpub keys — MATCH
+    a=$(./bin/omnid_core wgsect "$@")
+    b=$(./tests/out/peer_ref wgsect "$@")
+    if [ "$a" = "$b" ]; then
+        PASS=$((PASS+1))
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL(sect): $* ada='$a' rust='$b'"
+    fi
+}
+check_sect_diverge() {  # expected then the args — bound divergence
+    expected=$1; shift
+    a=$(./bin/omnid_core wgsect "$@")
+    b=$(./tests/out/peer_ref wgsect "$@")
+    if [ "$a" = "$expected" ] && [ "$a" != "$b" ]; then
+        PASS=$((PASS+1))
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL(sect diverge): $* ada='$a' rust='$b' expected='$expected'"
+    fi
+}
+
+SKEY1=$(python3 -c 'import base64; print(base64.b64encode(bytes([1]*32)).decode())')
+SKEY2=$(python3 -c 'import base64; print(base64.b64encode(bytes([2]*32)).decode())')
+SKEY3=$(python3 -c 'import base64; print(base64.b64encode(bytes([3]*32)).decode())')
+SPRIV=dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=   # RFC 7748 vector
+SPUB=$(./tests/out/peer_ref derive "$SPRIV")
+
+# the accept form, then one reject per section class
+check_sect wg0 wg0,wg1 - /var/omnid/secrets/k 51820 - "$SKEY1,$SKEY2"
+check_sect wg0 wg0 "$SPRIV" - - "$SPUB" "$SKEY1,$SKEY2"
+check_sect wg13 wg0,wg13 - - - - -
+check_sect wg0 wg0 - - 1 - "$SKEY1"
+check_sect wg0 wg0 - - 65535 - "$SKEY1"
+# section name grammar
+check_sect lan0 lan0 - /var/omnid/secrets/k 51820 - "$SKEY1"
+check_sect wg wg - /var/omnid/secrets/k 51820 - "$SKEY1"
+check_sect wg1234567890123 wg1234567890123 - /var/omnid/secrets/k 51820 - "$SKEY1"  # 13 digits OK
+check_sect wg12345678901234 wg12345678901234 - /var/omnid/secrets/k 51820 - "$SKEY1" # 14 digits
+# matching interfaces section
+check_sect wg9 wg0,wg1 - /var/omnid/secrets/k 51820 - "$SKEY1"
+# private key / file forms
+check_sect wg0 wg0 not-a-valid-key - 51820 - "$SKEY1"
+check_sect wg0 wg0 - /var/omnid/secrets/../x 51820 - "$SKEY1"
+check_sect wg0 wg0 "$SPRIV" /var/omnid/secrets/k 51820 - "$SKEY1"    # both set
+check_sect wg0 wg0 - - 51820 - "$SKEY1"                              # neither
+# listen port
+check_sect wg0 wg0 - /var/omnid/secrets/k 0 - "$SKEY1"
+check_sect wg0 wg0 - /var/omnid/secrets/k 65536 - "$SKEY1"
+# self-peer (the real derived public key)
+check_sect wg0 wg0 "$SPRIV" - - "$SPUB" "$SKEY1,$SPUB,$SKEY2"
+# peer key form + duplicates
+check_sect wg0 wg0 - /var/omnid/secrets/k 51820 - "shortkey"
+check_sect wg0 wg0 - /var/omnid/secrets/k 51820 - "$SKEY1,$SKEY1"
+check_sect wg0 wg0 - /var/omnid/secrets/k 51820 - "$SKEY1,$SKEY2,$SKEY1"
+
+# the BOUND divergence: 129 valid peer keys — the unbounded Rust
+# Vec accepts, the typed model's Max_Section_Peers = 128 rejects
+K129=$(python3 -c "import base64; print(','.join(base64.b64encode(bytes([i%256]*32)).decode() for i in range(129)))")
+check_sect_diverge REJECT wg0 wg0 - /var/omnid/secrets/k 51820 - "$K129"
+# and exactly 128 stays an accept on both sides
+K128=$(python3 -c "import base64; print(','.join(base64.b64encode(bytes([i%256]*32)).decode() for i in range(128)))")
+check_sect wg0 wg0 - /var/omnid/secrets/k 51820 - "$K128"
+
+# randomized section agreement
+i=0
+while [ $i -lt 20 ]; do
+    n=$(python3 -c 'import random; print(random.choice([0,1,2,3]))')
+    name=$(python3 -c 'import random; print("wg%d" % random.randint(0,40))')
+    ifaces=$(python3 -c "import random; names=['$name']+[('wg%d'%random.randint(0,40)) for _ in range(random.randint(0,3))]; random.shuffle(names); print(','.join(names)) if names else print('-')")
+    if python3 -c 'import random; exit(0 if random.random()<0.5 else 1)'; then
+        priv="-"; pf="/var/omnid/secrets/k$((i%9))"; pub="-"
+    else
+        priv=$(python3 -c 'import base64,os; print(base64.b64encode(os.urandom(32)).decode())')
+        pf="-"; pub=$(./tests/out/peer_ref derive "$priv")
+    fi
+    lp=$(python3 -c 'import random; print(random.choice(["-","-","1","12345","65535"]))')
+    keys=$(python3 -c "import base64,random
+ks=[base64.b64encode(bytes([random.randint(0,255)]*32)).decode() for _ in range($n)]
+if '$pub' != '-' and random.random()<0.3: ks.append('$pub')
+if $n>1 and random.random()<0.3: ks.append(ks[0])
+print(','.join(ks) if ks else '-')")
+    check_sect "$name" "$ifaces" "$priv" "$pf" "$lp" "$pub" "$keys"
+    i=$((i+1))
+done
+
+
 echo "model differential (+L1 divergences + fixed points): $PASS pass, $FAIL fail"
 [ "$FAIL" -eq 0 ]

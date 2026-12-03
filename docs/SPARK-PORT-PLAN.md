@@ -33,10 +33,20 @@
        grammar, keepalive 1-3600) vs the verbatim peer_ref oracle;
        323/323; gate 2717 checks, 0 unproved; the Max_Peer_Aps=32
        bound is a recorded divergence asserted in the corpus.
-       REMAINING: the section-level composite — duplicate public
-       keys, self-peer, the matching [interfaces.<name>] — where
-       the typed peer RECORD (keyed by the canonical forms) gets
-       its consumer.**
+       SECTION-LEVEL COMPOSITE DONE: Wg_Section_Ok /
+       No_Dup_Peer_Keys — the wgN name grammar, the
+       [interfaces.<name>] presence (a shell-supplied lookup, like
+       the X25519-derived own public key — the core owns the
+       decision over them), private_key/private_key_file
+       exactly-one-of, self-peer, listen_port 1-65535,
+       duplicate-free peer keys; Max_Section_Peers = 128 bound
+       (recorded divergence, asserted).  peer_ref oracle now
+       carries the daemon's real X25519 (verified against the
+       RFC 7748 vector); 365/365; gate 2726 checks, 0 unproved.
+       The [wireguard.*] TOML semantics are now CLOSED END TO
+       END in the proved core.  NEXT: the remaining config
+       sections (DhcpdHost: hostname+mac+ip all proved leaves),
+       the state-hash/SHA-256 port, or W4 shell port (sys.rs).**
    (b) validation remainder — **DONE, LIVE (Omnid.Valid + W1(b)
        wiring landed, v1.2.0): the nine validators (valid_mac/
        valid_hostname/parse_endpoint/valid_md5_password/

@@ -398,6 +398,145 @@ procedure Omnid_Core is
       end if;
    end Do_Wgpeer;
 
+   --  wgsect <name> <ifaces|-> <priv|-> <privfile|-> <lp|->
+   --        <ownpub|-> <peerkeys|->
+   --  -> "OK" | "REJECT" — the [wireguard.<name>] SECTION
+   --  semantics.  "-" marks absence; ifaces/peerkeys are
+   --  comma-separated.  The two shell-supplied lookups: Has_Iface
+   --  (computed here from the ifaces list, as the daemon does
+   --  against its map) and Own_Pub — the interface's X25519-derived
+   --  public key (the DERIVATION is the shell's; the corpus
+   --  computes it with `peer_ref derive`).  Peer count >
+   --  Max_Section_Peers is the typed model's recorded BOUND and
+   --  rejects.  Byte-compatible with the peer_ref wgsect mode.
+   procedure Do_Wgsect is
+      use Ada.Command_Line;
+
+      Name_Arg  : constant String := Argument (2);
+      Ifaces    : constant String := Argument (3);
+      Priv_Arg  : constant String := Argument (4);
+      Pf_Arg    : constant String := Argument (5);
+      Lp_Arg    : constant String := Argument (6);
+      Own_Arg   : constant String := Argument (7);
+      Keys_Arg  : constant String := Argument (8);
+
+      Has_Iface : Boolean := False;
+      Keys      : Omnid.Model.Wg_Key_Array :=
+                    (others => (others => ' '));
+      N_Peers   : Natural := 0;
+      All_Ok    : Boolean := True;
+
+      function Lp_Value return Natural is
+         X : Natural := 0;
+      begin
+         for K in Lp_Arg'Range loop
+            if Lp_Arg (K) not in '0' .. '9' then
+               return 0;
+            end if;
+            X := X * 10 + (Character'Pos (Lp_Arg (K)) - Character'Pos ('0'));
+            exit when X > 65535;
+         end loop;
+         return X;
+      end Lp_Value;
+
+      Lp_Num : constant Natural := Lp_Value;
+   begin
+      --  Has_Iface: exact comma-element membership (the daemon's
+      --  interfaces map lookup, over the harness list)
+      if Ifaces /= "-" then
+         declare
+            F : Natural := Ifaces'First;
+         begin
+            loop
+               declare
+                  L : Natural := F - 1;
+               begin
+                  while L < Ifaces'Last
+                    and then Ifaces (L + 1) /= ','
+                  loop
+                     L := L + 1;
+                  end loop;
+                  if L - F + 1 = Name_Arg'Last then
+                     declare
+                        Piece : constant String (1 .. L - F + 1) :=
+                          Ifaces (F .. L);
+                     begin
+                        if Piece = Name_Arg then
+                           Has_Iface := True;
+                        end if;
+                     end;
+                  end if;
+                  F := L + 2;
+               end;
+               exit when Has_Iface or else F > Ifaces'Last + 1;
+            end loop;
+         end;
+      end if;
+
+      --  peer keys: split, validate the form, load the key array
+      --  (pieces are COPIED to 1-based bounds)
+      if Keys_Arg /= "-" then
+         declare
+            F : Natural := Keys_Arg'First;
+         begin
+            loop
+               declare
+                  L : Natural := F - 1;
+               begin
+                  while L < Keys_Arg'Last
+                    and then Keys_Arg (L + 1) /= ','
+                  loop
+                     L := L + 1;
+                  end loop;
+                  N_Peers := N_Peers + 1;
+                  if N_Peers > Omnid.Model.Max_Section_Peers then
+                     All_Ok := False;
+                  else
+                     if L - F + 1 = 44 then
+                        declare
+                           Piece : constant String (1 .. L - F + 1) :=
+                             Keys_Arg (F .. L);
+                        begin
+                           if Omnid.Model.Valid_Wg_Key (Piece) then
+                              Keys (N_Peers) := Piece;
+                           else
+                              All_Ok := False;
+                           end if;
+                        end;
+                     else
+                        All_Ok := False;
+                     end if;
+                  end if;
+                  F := L + 2;
+               end;
+               exit when not All_Ok or else F > Keys_Arg'Last + 1;
+            end loop;
+         end;
+      end if;
+
+      --  N_Peers'Last stored key index must match the count even
+      --  on early exit
+      if All_Ok
+        and then Omnid.Model.Wg_Section_Ok
+                   (Name          => Name_Arg,
+                    Has_Iface     => Has_Iface,
+                    Priv_Has      => Priv_Arg /= "-",
+                    Priv          => Priv_Arg,
+                    Priv_File_Has => Pf_Arg /= "-",
+                    Priv_File     => Pf_Arg,
+                    Own_Pub_Has   => Own_Arg /= "-",
+                    Own_Pub       => Own_Arg,
+                    Lp_Has        => Lp_Arg /= "-",
+                    Lp            => Lp_Num,
+                    Keys          => Keys,
+                    N_Peers       => N_Peers)
+      then
+         Ada.Text_IO.Put_Line ("OK");
+      else
+         Ada.Text_IO.Put_Line ("REJECT");
+      end if;
+   end Do_Wgsect;
+
    procedure Do_Boolean_Mode
      (B : Boolean; Extra : String := "") is
    begin
@@ -449,6 +588,8 @@ begin
       Do_Normendp;
    elsif Mode = "wgpeer" then
       Do_Wgpeer;
+   elsif Mode = "wgsect" then
+      Do_Wgsect;
    elsif Mode = "vendpoint" then
       Do_Vendpoint;
    elsif Mode = "vhost" then

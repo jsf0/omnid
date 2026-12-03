@@ -882,4 +882,69 @@ package Omnid.Model with SPARK_Mode is
        and then Ep'Last >= Ep'First - 1
        and then Psk_File'Last >= Psk_File'First - 1;
 
+
+   ----------------------------------------------------------------
+   --  The WireGuard SECTION semantics (TOML-semantics slice, the
+   --  section-level composite): the [wireguard.<name>] block of
+   --  Config::check, minus the per-peer field work (Peer_Ok).
+   --  The shell supplies two lookups as inputs — the
+   --  [interfaces.<name>] presence (a map lookup) and the
+   --  interface's OWN public key (X25519 derivation) — the core
+   --  owns the DECISION over them.
+   ----------------------------------------------------------------
+
+   Max_Section_Peers : constant := 128;
+   --  Model bound on peers per section; the Rust Vec is unbounded
+   --  — a section with MORE peers is REJECTED by the typed layer
+   --  (a recorded bound, asserted in the differential corpus).
+
+   type Wg_Key_Array is
+     array (1 .. Max_Section_Peers) of String (1 .. 44);
+
+   subtype Peer_Count_T is Natural range 0 .. Max_Section_Peers;
+
+   function No_Dup_Peer_Keys
+     (Keys : Wg_Key_Array; N : Peer_Count_T) return Boolean is
+     (for all I in 1 .. N =>
+        (for all J in I + 1 .. N => Keys (I) /= Keys (J)));
+
+   function Wg_Section_Ok
+     (Name          : String;
+      Has_Iface     : Boolean;
+      Priv_Has      : Boolean;
+      Priv          : String;
+      Priv_File_Has : Boolean;
+      Priv_File     : String;
+      Own_Pub_Has   : Boolean;
+      Own_Pub       : String;
+      Lp_Has        : Boolean;
+      Lp            : Natural;
+      Keys          : Wg_Key_Array;
+      N_Peers       : Peer_Count_T)
+      return Boolean is
+     (Omnid.Valid.Valid_Wg_Iface_Name (Name)
+      and then Has_Iface
+      and then
+      (if Priv_Has and then not Priv_File_Has
+       then Valid_Wg_Key (Priv)
+       elsif not Priv_Has and then Priv_File_Has
+       then Omnid.Valid.Valid_Secret_Path (Priv_File)
+       else False)
+      and then (if Lp_Has then Lp in 1 .. 65535)
+      and then
+      (if Own_Pub_Has
+       then (for all I in 1 .. N_Peers => Keys (I) /= Own_Pub))
+      and then No_Dup_Peer_Keys (Keys, N_Peers))
+   with
+     Pre =>
+       Name'First = 1 and then Name'Last <= Omnid.Net.Max_Input
+       and then Name'Last >= Name'First - 1
+       and then Priv'First = 1
+       and then Priv'Last <= Omnid.Net.Max_Input
+       and then Priv_File'First = 1
+       and then Priv_File'Last <= Omnid.Net.Max_Input
+       and then Priv_File'Last >= Priv_File'First - 1
+       and then Own_Pub'First = 1
+       and then Own_Pub'Last <= Omnid.Net.Max_Input;
+
 end Omnid.Model;

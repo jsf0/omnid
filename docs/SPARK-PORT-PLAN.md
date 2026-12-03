@@ -107,14 +107,29 @@
        lane is DONE.  (Also queued: the [unbound]/[bgpd]
        composites, the Capi/live wiring of the composites +
        sha256 when an operator consumer exists.)
-       **LANE CLAIMED (2026-12-03, session 3): the
-       [unbound] composite** — Valid_Fqdn/Valid_Forwarder/
-       Unbound_Ok in Omnid.Model (model.rs @ 1680-1742
-       verbatim) + unbound_ref oracle + vunbound CLI mode +
-       run_unbound.sh.  Reuses the proved Valid_Listen_Iface
-       (the 'lo' special case added) and Omnid.Valid's
-       Valid_Hostname (DoT tls names).  [bgpd] and sys.rs
-       lanes remain free.
+       **DONE (session 3, commit 24e4286): the [unbound]
+       composite landed — Valid_Fqdn (static-A grammar,
+       UPPERCASE legal, 2-labels == contains-a-dot),
+       Valid_Forwarder ("ip"/"ip#tls-name" — the WHOLE split
+       inside the core via the skolem-free for-all-# spelling
+       (every '#' a valid split point == split_once
+       semantics) + Valid_Hostname's S'First >= 1 Pre
+       admitting the P+1-based tls slice; the v0.8.0
+       tls_upstream silent-MITM-downgrade fence), Unbound_Ok
+       (enabled gate on forwarders, the 'lo' special case,
+       strict access prefixes; record dups unrepresentable
+       upstream).  Recorded bounds Max_Ub_Listen/Access = 16,
+       Max_Ub_Fw = 8, Max_Ub_Records = 128.  Gate 3235
+       checks, 3211 proved, 0 unproved at level 3/120 — FIRST
+       TRY (+46 checks).  NEW unbound differential 210/210
+       (edges + 150 seeded randoms + 4 bound + 5 L1
+       '+/024/08' divergences).  Oracle gotcha: model.rs's
+       valid_hostname is now the spark-core DISPATCHER — the
+       oracle carries the retained valid_hostname_rust
+       reference (cross-checked vs valid_ref).  All 10 suites
+       green.  NEXT: [bgpd] composites, or W4 sys.rs; Capi
+       live-wiring of composites+sha256 when an operator
+       consumer exists.**
        **LANE CLAIMED (2026-12-03, this session): the [dhcpd]
        header slice** — Valid_Listen_Iface/Valid_Domain/
        Dhcpd_Ok in Omnid.Model + dhcpd_ref oracle (model.rs
@@ -206,23 +221,27 @@
 COMMITTED. Proved core is the DEFAULT build, DEPLOYED LIVE on r1
 (cold-boot verified ×2; the nine W1(b) validators dispatch into
 it since v1.2.0 — r1 suite 128/0 with the core active). W1:
-**nine modules — 3189 checks, 3165 proved, 0 unproved (gnatprove level
+**nine modules — 3235 checks, 3211 proved, 0 unproved (gnatprove level
 3, --timeout=120 gate)**; differential suites green: net 73,
 redact 21, rbidx 87, auth 35, valid 158, **model 457** (images,
 normalizations, fixed points, WG peer/section, [dhcpd.hosts],
 [dhcpd.subnets]), **dhcpd header 166**, **sha256/statehash 222**
 (NIST KATs three-way, padding sweep, CRLF edges, marker
-near-misses, transaction-independence, 1 MiB bound), C-ABI chain
+near-misses, transaction-independence, 1 MiB bound), **unbound 210**
+       ('lo' case, tls fence, split edges, bounds, L1 forms),
+       C-ABI chain
 (19 redact + 6 rbidx + 158 valid).
 Asserted liberty divergences: 8 Net + 7 Model-endpoint + 5 Valid
 + the model composites' recorded bounds (Max_Peer_Aps/Section_
 Peers/Hosts/Subnets/Sub_Dns/Dhcpd_Listen/Dhcpd_Dns/Max_Hash_
-Input) and subnet alias keys. Liberties
+Input/Ub_Listen/Ub_Access/Ub_Fw/Ub_Records) and subnet alias
+keys. Liberties
 L1/L3/L4/L5 shipped; L2 leaves + Mac/Endpoint + WG TOML semantics
 (closed end to end) + [dhcpd.hosts] + [dhcpd.subnets] + [dhcpd]
 header composites landed (the [dhcpd.*] TOML semantics CLOSED
 END TO END) + the state-hash/SHA-256 module (Omnid.Sha256, the
-ninth) landed. NOTE (proof hygiene): the two Image_Prefix straggler
+ninth) + the [unbound] composite (the [bgpd] TOML semantics
+are the last W1(a) section) landed. NOTE (proof hygiene): the two Image_Prefix straggler
 checks were made robust — a SKOLEM-FREE Len-pinning conjunct in
 Net's Post (callers instantiate at their concrete asserted Q) +
 one-level prefix stepping stones for the middle concat segment;
@@ -366,7 +385,7 @@ in `src/omnid_core.adb` (gnatprove only analyzes the main's closure!)
 | Ladder | txn ladder model | **DONE** (proofs; no oracle by design) |
 | Auth | v0.14.0 gate + `ct_eq` | **DONE** (theorem, 35/35) |
 | Validation slice | `model.rs` pure validators — **DONE**: IPv4/CIDR via `Omnid.Net` (functional Gold), the remaining nine via `Omnid.Valid` (exact accept-language Gold, 158/158, live wiring remains) | **DONE (core)** |
-| Model types (L2) | typed normalized model — **leaves DONE (canonical images, round trip, collapse, idempotence) + Mac/Endpoint leaves + WG TOML semantics (peer + section, closed end to end) + [dhcpd.hosts] + [dhcpd.subnets] + [dhcpd] header composites (457/457 model + 166/166 dhcpd header — the [dhcpd.*] semantics closed end to end)**; remaining: the other sections' composites ([unbound]/[bgpd]) | IN PROGRESS |
+| Model types (L2) | typed normalized model — **leaves DONE (canonical images, round trip, collapse, idempotence) + Mac/Endpoint leaves + WG TOML semantics (peer + section, closed end to end) + [dhcpd.hosts] + [dhcpd.subnets] + [dhcpd] header composites (457/457 model + 166/166 dhcpd header — the [dhcpd.*] semantics closed end to end) + [unbound] composite (210/210)**; remaining: [bgpd] | IN PROGRESS |
 | State-hash | `crypto.rs`/`store` hash preimage (v0.13.1 class) | **DONE (core)** — `Omnid.Sha256`: proved SHA-256 (padding/render Gold, modular-arithmetic totality) + the `state_hash` marker filter; FIPS round conformance + marker-freedom via the 222-case differential (scope documented in the spec); the hash-universe PREIMAGE assembly remains shell-side |
 | TOML semantics | post-parse validation + normalization invariants | QUEUED — pairs with the W5 front-end decision |
 | Event schema | `event.rs` log/emit shape + `omnid log` query semantics | QUEUED |

@@ -784,6 +784,170 @@ procedure Omnid_Core is
       end if;
    end Do_Vsubnet;
 
+   --  vdhcpd: the [dhcpd] header composite (model.rs @ 1562-1592).
+   --  Protocol mirrors the dhcpd_ref oracle byte-for-byte:
+   --    vdhcpd <enabled 1|0> <listen|-> <domain|-> <dns|->
+   --           <deflease|-> <maxlease|-> <subnets|->
+   --  Oversize listen/dns entries (> 15 bytes) are unparseable in
+   --  BOTH grammars and pre-reject in the harness (the fixed cells
+   --  cannot carry them); more than Max_Dhcpd_Listen /
+   --  Max_Dhcpd_Dns entries is the typed model's recorded BOUND
+   --  and rejects.  Lease args are plain decimal u64 or '-'
+   --  (junk parses as absent in both harnesses — the protocol
+   --  limit, documented in the oracle); a domain/list slot exactly
+   --  '-' is the absence marker.
+   procedure Do_Vdhcpd is
+      use Ada.Command_Line;
+
+      Enabled_S : constant String := Argument (2);
+      Listen_S  : constant String := Argument (3);
+      Domain_S  : constant String := Argument (4);
+      Dns_S     : constant String := Argument (5);
+      Def_S     : constant String := Argument (6);
+      Max_S     : constant String := Argument (7);
+      Subs_S    : constant String := Argument (8);
+
+      use type Omnid.Model.Lease_T;
+
+      Listen : Omnid.Model.Listen_Text_Array :=
+                 (others => (others => ' '));
+      Listen_Lens : Omnid.Model.Listen_Len_Array := (others => 0);
+      N_Listen   : Natural := 0;
+
+      Dns      : Omnid.Model.Dhcpd_Dns_Text_Array :=
+                   (others => (others => ' '));
+      Dns_Lens : Omnid.Model.Dhcpd_Dns_Len_Array := (others => 0);
+      N_Dns    : Natural := 0;
+
+      N_Subnets : Natural := 0;
+      All_Ok    : Boolean := True;
+
+      function Has_Lease (A : String) return Boolean is
+        (A /= "-" and then A'Length > 0
+         and then (for all K in A'Range => A (K) in '0' .. '9'));
+
+      function Parse_Lease (A : String) return Omnid.Model.Lease_T is
+         X : Omnid.Model.Lease_T := 0;
+      begin
+         if not Has_Lease (A) then
+            return 0;
+         end if;
+         for K in A'Range loop
+            X := X * 10
+                 + Omnid.Model.Lease_T
+                     (Character'Pos (A (K)) - Character'Pos ('0'));
+         end loop;
+         return X;
+      end Parse_Lease;
+
+   begin
+      --  listen: split on ',' into fixed cells
+      if Listen_S /= "-" then
+         declare
+            F : Natural := Listen_S'First;
+         begin
+            loop
+               declare
+                  L : Natural := F - 1;
+               begin
+                  while L < Listen_S'Last
+                    and then Listen_S (L + 1) /= ','
+                  loop
+                     L := L + 1;
+                  end loop;
+                  if N_Listen >= Omnid.Model.Max_Dhcpd_Listen then
+                     All_Ok := False;
+                  elsif L - F + 1 > Omnid.Model.Max_Listen_Name then
+                     All_Ok := False;
+                  else
+                     N_Listen := N_Listen + 1;
+                     Listen (N_Listen) (1 .. L - F + 1) :=
+                       Listen_S (F .. L);
+                     Listen_Lens (N_Listen) := L - F + 1;
+                  end if;
+                  F := L + 2;
+               end;
+               exit when not All_Ok or else F > Listen_S'Last + 1;
+            end loop;
+         end;
+      end if;
+
+      --  dns: split on ',' into fixed cells
+      if All_Ok and then Dns_S /= "-" then
+         declare
+            F : Natural := Dns_S'First;
+         begin
+            loop
+               declare
+                  L : Natural := F - 1;
+               begin
+                  while L < Dns_S'Last
+                    and then Dns_S (L + 1) /= ','
+                  loop
+                     L := L + 1;
+                  end loop;
+                  if N_Dns >= Omnid.Model.Max_Dhcpd_Dns then
+                     All_Ok := False;
+                  elsif L - F + 1 > Omnid.Model.Max_Ipv4_Image then
+                     All_Ok := False;
+                  else
+                     N_Dns := N_Dns + 1;
+                     Dns (N_Dns) (1 .. L - F + 1) := Dns_S (F .. L);
+                     Dns_Lens (N_Dns) := L - F + 1;
+                  end if;
+                  F := L + 2;
+               end;
+               exit when not All_Ok or else F > Dns_S'Last + 1;
+            end loop;
+         end;
+      end if;
+
+      --  subnets: only the COUNT is consumed (a shell-supplied
+      --  fact in the decision-boundary shape)
+      if Subs_S /= "-" then
+         declare
+            F : Natural := Subs_S'First;
+         begin
+            loop
+               declare
+                  L : Natural := F - 1;
+               begin
+                  while L < Subs_S'Last
+                    and then Subs_S (L + 1) /= ','
+                  loop
+                     L := L + 1;
+                  end loop;
+                  N_Subnets := N_Subnets + 1;
+                  F := L + 2;
+               end;
+               exit when F > Subs_S'Last + 1;
+            end loop;
+         end;
+      end if;
+
+      if All_Ok
+        and then Omnid.Model.Dhcpd_Ok
+                   (Enabled     => Enabled_S = "1",
+                    Listen      => Listen,
+                    Listen_Lens  => Listen_Lens,
+                    N_Listen    => N_Listen,
+                    Domain_Has  => Domain_S /= "-",
+                    Domain      => Domain_S,
+                    Dns         => Dns,
+                    Dns_Lens    => Dns_Lens,
+                    N_Dns       => N_Dns,
+                    Def_Has     => Has_Lease (Def_S),
+                    Def_Lease   => Parse_Lease (Def_S),
+                    Max_Has     => Has_Lease (Max_S),
+                    Max_Lease   => Parse_Lease (Max_S),
+                    N_Subnets   => N_Subnets)
+      then
+         Ada.Text_IO.Put_Line ("OK");
+      else
+         Ada.Text_IO.Put_Line ("REJECT");
+      end if;
+   end Do_Vdhcpd;
+
 begin
    if Mode = "rbidx" then
       Do_Rbidx;
@@ -821,6 +985,8 @@ begin
       Do_Vendpoint;
    elsif Mode = "vsubnet" then
       Do_Vsubnet;
+   elsif Mode = "vdhcpd" then
+      Do_Vdhcpd;
    elsif Mode = "vhost" then
       Do_Boolean_Mode
         (Omnid.Valid.Valid_Hostname (Ada.Command_Line.Argument (2)));

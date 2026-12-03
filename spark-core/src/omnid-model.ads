@@ -1154,4 +1154,101 @@ package Omnid.Model with SPARK_Mode is
        and then Range_Hi'Last <= Omnid.Net.Max_Input
        and then Range_Hi'Last >= Range_Hi'First - 1;
 
+   ----------------------------------------------------------------
+   --  The DHCP header composite (TOML-semantics slice): the
+   --  [dhcpd] header of Config::check (model.rs @ 1562-1592) —
+   --  the enabled gate (listen and subnets present), the listen
+   --  interface grammar, the domain grammar, the global dns
+   --  servers, and the lease-time rule (checked only when BOTH
+   --  times are set — the Rust quirk, mirrored exactly).
+   ----------------------------------------------------------------
+
+   Max_Dhcpd_Listen : constant := 16;
+   --  Model bound on listen interfaces; the Rust Vec is unbounded
+   --  — more is REJECTED by the typed layer (recorded bound,
+   --  asserted in the differential corpus).
+
+   Max_Dhcpd_Dns : constant := 8;
+   --  Model bound on global dns entries (mirrors Max_Sub_Dns).
+
+   Max_Listen_Name : constant := 15;   --  exact Rust rule
+   Max_Domain_Name : constant := 128; --  exact Rust rule
+
+   subtype Listen_Count_T is Natural range 0 .. Max_Dhcpd_Listen;
+   subtype Dhcpd_Dns_Count_T is Natural range 0 .. Max_Dhcpd_Dns;
+
+   type Listen_Text_Array is
+     array (1 .. Max_Dhcpd_Listen) of String (1 .. Max_Listen_Name);
+   type Listen_Len_Array is
+     array (1 .. Max_Dhcpd_Listen) of Natural range 0 .. Max_Listen_Name;
+
+   type Dhcpd_Dns_Text_Array is
+     array (1 .. Max_Dhcpd_Dns) of String (1 .. Max_Ipv4_Image);
+   type Dhcpd_Dns_Len_Array is
+     array (1 .. Max_Dhcpd_Dns) of Natural range 0 .. Max_Ipv4_Image;
+
+   --  A listen interface (an argv element for dhcpd(8)): non-empty,
+   --  <= 15 bytes, [a-z0-9] only.
+   function Valid_Listen_Iface (S : String) return Boolean is
+     (S'Last in 1 .. Max_Listen_Name
+      and then
+      (for all K in S'Range =>
+         S (K) in 'a' .. 'z' or else S (K) in '0' .. '9'))
+   with
+     Pre => S'First = 1 and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1;
+
+   --  option domain-name: non-empty, <= 128 bytes, printable ASCII
+   --  (is_ascii_graphic: no space, no control), minus the three
+   --  quote characters " ' \ (the dhcpd.conf injection class).
+   function Valid_Domain (S : String) return Boolean is
+     (S'Last in 1 .. Max_Domain_Name
+      and then
+      (for all K in S'Range =>
+         S (K) in '!' .. '~'
+         and then S (K) /= '"'
+         and then S (K) /= '\'
+         and then S (K) /= '''))
+   with
+     Pre => S'First = 1 and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1;
+
+   type Lease_T is mod 2**64;
+   --  Lease seconds (the Rust u64).  The rule fires only when
+   --  BOTH times are set: each >= 10 and default <= max.
+
+   --  The [dhcpd] header decision.  N_Subnets is the shell-side
+   --  count of [dhcpd.subnets] entries (a shell-supplied fact in
+   --  the decision-boundary shape, like the WG Has_Iface input).
+   function Dhcpd_Ok
+     (Enabled     : Boolean;
+      Listen      : Listen_Text_Array;
+      Listen_Lens : Listen_Len_Array;
+      N_Listen    : Listen_Count_T;
+      Domain_Has  : Boolean;
+      Domain      : String;
+      Dns         : Dhcpd_Dns_Text_Array;
+      Dns_Lens    : Dhcpd_Dns_Len_Array;
+      N_Dns       : Dhcpd_Dns_Count_T;
+      Def_Has     : Boolean;
+      Def_Lease   : Lease_T;
+      Max_Has     : Boolean;
+      Max_Lease   : Lease_T;
+      N_Subnets   : Natural) return Boolean is
+     ((if Enabled then N_Listen >= 1 and then N_Subnets >= 1)
+      and then
+      (for all I in 1 .. N_Listen =>
+         Valid_Listen_Iface (Listen (I) (1 .. Listen_Lens (I))))
+      and then (if Domain_Has then Valid_Domain (Domain))
+      and then
+      (for all I in 1 .. N_Dns =>
+         Omnid.Net.Parse_Ipv4 (Dns (I) (1 .. Dns_Lens (I))).Ok)
+      and then
+      (if Def_Has and then Max_Has
+       then Def_Lease >= 10 and then Max_Lease >= 10
+            and then Def_Lease <= Max_Lease))
+   with
+     Pre => Domain'First = 1 and then Domain'Last <= Omnid.Net.Max_Input
+            and then Domain'Last >= Domain'First - 1;
+
 end Omnid.Model;

@@ -55,9 +55,38 @@
        asserted with boundary-adjacent goldens); 411/411; gate
        2749 checks, 0 unproved; host_ref oracle (verbatim
        valid_mac/parse_ipv4/parse_addr_prefix/ip_in_prefix).
-       NEXT: the [dhcpd] header slice (listen/domain/dns/
-       lease-times), the state-hash/SHA-256 port, or W4 shell
-       port (sys.rs).  DHCPD SUBNET RECORDS DONE
+       NEXT: the state-hash/SHA-256 port, or W4 shell
+       port (sys.rs) — the [dhcpd] header slice is DONE
+       (see below).
+       **LANE CLAIMED (2026-12-03, this session): the [dhcpd]
+       header slice** — Valid_Listen_Iface/Valid_Domain/
+       Dhcpd_Ok in Omnid.Model + dhcpd_ref oracle (model.rs
+       @ 1562-1592 verbatim) + vdhcpd CLI mode.  Parallel
+       sessions: the state-hash and sys.rs lanes remain
+       free (no file overlap with this one).
+       **DONE (this session, same day): the [dhcpd] header
+       composite landed — Valid_Listen_Iface ([a-z0-9]{1,15}),
+       Valid_Domain (1..128 graphic ASCII minus " ' \ — the
+       dhcpd.conf injection class), Dhcpd_Ok (enabled gate on
+       listen/subnets presence — N_Subnets is a shell-supplied
+       count fact; global dns via the strict Parse_Ipv4; the
+       lease-time rule firing ONLY when both times are set, the
+       Rust quirk mirrored exactly, over a mod 2**64 Lease_T);
+       Max_Dhcpd_Listen = 16 / Max_Dhcpd_Dns = 8 recorded
+       bounds, asserted with just-at/just-over goldens.  Proof
+       FIRST-TRY at level 3/120: gate 2836 checks, 2828 proved,
+       0 unproved (+18 for the slice).  dhcpd_ref oracle
+       (model.rs @ 1562-1592 extracted verbatim, 6 Err lines ->
+       return false, opener -> fn; parse_ipv4 cross-checked
+       against the subnet_ref copy) + vdhcpd CLI mode; NEW
+       dhcpd header differential 166/166 (tests/run_dhcpd.sh:
+       ~60 semantics edges + 100 seeded random sweeps + 4
+       asserted divergences: 17-listen and 9-dns bounds, '+'
+       octet dns x2).  All regressions green at the new HEAD:
+       net 73, redact 21, rbidx 87, auth 35, valid 158, model
+       457, cabi chain 158.  The [dhcpd.*] TOML semantics are
+       now CLOSED END TO END (header + hosts + subnets).**
+       DHCPD SUBNET RECORDS DONE
        ([dhcpd.subnets], model.rs @ 1593-1631):
        Valid_Shared_Network_Name ([a-z0-9-], 1..=24, no lead/
        trail '-'), Subnet_Ok — the STRICT key parse (alias keys
@@ -116,21 +145,24 @@
 
 ---
 
-**Status line (2026-12-03, post [dhcpd.subnets]):** GO — FULLY
+**Status line (2026-12-03, post [dhcpd] header):** GO — FULLY
 COMMITTED. Proved core is the DEFAULT build, DEPLOYED LIVE on r1
 (cold-boot verified ×2; the nine W1(b) validators dispatch into
 it since v1.2.0 — r1 suite 128/0 with the core active). W1:
-**eight modules — 2810/2810 checks, 0 unproved (gnatprove level
+**eight modules — 2828/2828 checks, 0 unproved (gnatprove level
 3, --timeout=120 gate)**; differential suites green: net 73,
 redact 21, rbidx 87, auth 35, valid 158, **model 457** (images,
 normalizations, fixed points, WG peer/section, [dhcpd.hosts],
-[dhcpd.subnets]), C-ABI chain (19 redact + 6 rbidx + 158 valid).
+[dhcpd.subnets]), **dhcpd header 166**, C-ABI chain (19 redact
++ 6 rbidx + 158 valid).
 Asserted liberty divergences: 8 Net + 7 Model-endpoint + 5 Valid
 + the model composites' recorded bounds (Max_Peer_Aps/Section_
-Peers/Hosts/Subnets/Sub_Dns) and subnet alias keys. Liberties
+Peers/Hosts/Subnets/Sub_Dns/Dhcpd_Listen/Dhcpd_Dns) and subnet
+alias keys. Liberties
 L1/L3/L4/L5 shipped; L2 leaves + Mac/Endpoint + WG TOML semantics
-(closed end to end) + [dhcpd.hosts] + [dhcpd.subnets] composites
-landed. NOTE (proof hygiene): the two Image_Prefix straggler
+(closed end to end) + [dhcpd.hosts] + [dhcpd.subnets] + [dhcpd]
+header composites landed — the [dhcpd.*] TOML semantics are
+CLOSED END TO END. NOTE (proof hygiene): the two Image_Prefix straggler
 checks were made robust — a SKOLEM-FREE Len-pinning conjunct in
 Net's Post (callers instantiate at their concrete asserted Q) +
 one-level prefix stepping stones for the middle concat segment;

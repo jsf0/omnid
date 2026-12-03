@@ -57,7 +57,56 @@
        valid_mac/parse_ipv4/parse_addr_prefix/ip_in_prefix).
        NEXT: the state-hash/SHA-256 port, or W4 shell
        port (sys.rs) — the [dhcpd] header slice is DONE
-       (see below).
+       (see below; the state-hash lane is now ALSO DONE —
+       see the SHA-256 block above).
+       **LANE CLAIMED (2026-12-03, session 2): the state-hash/
+       SHA-256 port** — Omnid.Sha256 (proved SHA-256: padding
+       + hex-render Gold, FIPS K/differential conformance;
+       Filter_Rules for the omnid_m_ marker lines of
+       pf.rs state_hash @ 93-105) + sha256_ref oracle
+       (verbatim filter chain + system sha256sum) + sha256/
+       statehash CLI modes + run_sha256.sh.  The sys.rs W4
+       lane remains free.
+       **DONE (same session): the state-hash/SHA-256 port
+       landed — Omnid.Sha256, the NINTH module.  SHA-256
+       (FIPS K/IV, padding, 64-round compression, hex
+       render) + Filter_Into (the pf.rs state_hash filter:
+       omnid_m_ lines dropped, Rust .lines() semantics
+       mirrored exactly — a final LF-less line GAINS one, so
+       Out_Len <= Raw'Length + 1 is the proved bound; one
+       trailing CR of a CRLF terminator is stripped; the
+       corpus caught BOTH the CRLF semantics AND an 8-vs-9
+       marker-length off-by-one whose crash-at-match
+       signature masqueraded as a GNAT miscompile for a
+       multi-hour detour).  GOLD: the FIPS padding shape
+       and the 64-char render are machine-checked Posts;
+       all hash arithmetic is modular (zero overflow VCs by
+       construction); the filter's length bound proved via
+       a Pending-accounting invariant.  SCOPE (documented
+       in spec + README): FIPS round conformance and
+       marker-freedom are carried by the DIFFERENTIAL —
+       a Merkle-Damgård-fold Gold is unusable (pitfall 21)
+       and the per-window no-marker existential resisted
+       three restructurings (future Gold).  Max_Hash_Input
+       = 1 MiB recorded bound.  Gate: 3189 checks, 3165
+       proved, 0 unproved at level 3/120 (the whole unit
+       at zero after 4 fix rounds; the copy-bridge was a
+       load-flake that a slice-assignment rewrite removed).
+       NEW sha256/statehash differential 222/222: NIST KAT
+       goldens checked THREE ways (SPARK = golden =
+       sha256sum), byte-length sweep 0..135, NUL/high-byte
+       transparency, the CRLF edge set, marker near-miss
+       and split-across-lines, transaction-independence
+       (marker ruleset ≡ stripped control), 1000-line
+       ruleset, 1 MiB just-at/just-over divergences.  All
+       regressions green.  Pitfalls 52-54 recorded in the
+       skill (invariant-less while-loops are black holes;
+       out-param init for flow; check YOUR constants before
+       blaming the compiler).**
+       NEXT: the W4 shell port (sys.rs) — the state-hash
+       lane is DONE.  (Also queued: the [unbound]/[bgpd]
+       composites, the Capi/live wiring of the composites +
+       sha256 when an operator consumer exists.)
        **LANE CLAIMED (2026-12-03, this session): the [dhcpd]
        header slice** — Valid_Listen_Iface/Valid_Domain/
        Dhcpd_Ok in Omnid.Model + dhcpd_ref oracle (model.rs
@@ -145,24 +194,27 @@
 
 ---
 
-**Status line (2026-12-03, post [dhcpd] header):** GO — FULLY
+**Status line (2026-12-03, post state-hash/SHA-256):** GO — FULLY
 COMMITTED. Proved core is the DEFAULT build, DEPLOYED LIVE on r1
 (cold-boot verified ×2; the nine W1(b) validators dispatch into
 it since v1.2.0 — r1 suite 128/0 with the core active). W1:
-**eight modules — 2828/2828 checks, 0 unproved (gnatprove level
+**nine modules — 3189 checks, 3165 proved, 0 unproved (gnatprove level
 3, --timeout=120 gate)**; differential suites green: net 73,
 redact 21, rbidx 87, auth 35, valid 158, **model 457** (images,
 normalizations, fixed points, WG peer/section, [dhcpd.hosts],
-[dhcpd.subnets]), **dhcpd header 166**, C-ABI chain (19 redact
-+ 6 rbidx + 158 valid).
+[dhcpd.subnets]), **dhcpd header 166**, **sha256/statehash 222**
+(NIST KATs three-way, padding sweep, CRLF edges, marker
+near-misses, transaction-independence, 1 MiB bound), C-ABI chain
+(19 redact + 6 rbidx + 158 valid).
 Asserted liberty divergences: 8 Net + 7 Model-endpoint + 5 Valid
 + the model composites' recorded bounds (Max_Peer_Aps/Section_
-Peers/Hosts/Subnets/Sub_Dns/Dhcpd_Listen/Dhcpd_Dns) and subnet
-alias keys. Liberties
+Peers/Hosts/Subnets/Sub_Dns/Dhcpd_Listen/Dhcpd_Dns/Max_Hash_
+Input) and subnet alias keys. Liberties
 L1/L3/L4/L5 shipped; L2 leaves + Mac/Endpoint + WG TOML semantics
 (closed end to end) + [dhcpd.hosts] + [dhcpd.subnets] + [dhcpd]
-header composites landed — the [dhcpd.*] TOML semantics are
-CLOSED END TO END. NOTE (proof hygiene): the two Image_Prefix straggler
+header composites landed (the [dhcpd.*] TOML semantics CLOSED
+END TO END) + the state-hash/SHA-256 module (Omnid.Sha256, the
+ninth) landed. NOTE (proof hygiene): the two Image_Prefix straggler
 checks were made robust — a SKOLEM-FREE Len-pinning conjunct in
 Net's Post (callers instantiate at their concrete asserted Q) +
 one-level prefix stepping stones for the middle concat segment;
@@ -306,8 +358,8 @@ in `src/omnid_core.adb` (gnatprove only analyzes the main's closure!)
 | Ladder | txn ladder model | **DONE** (proofs; no oracle by design) |
 | Auth | v0.14.0 gate + `ct_eq` | **DONE** (theorem, 35/35) |
 | Validation slice | `model.rs` pure validators — **DONE**: IPv4/CIDR via `Omnid.Net` (functional Gold), the remaining nine via `Omnid.Valid` (exact accept-language Gold, 158/158, live wiring remains) | **DONE (core)** |
-| Model types (L2) | typed normalized model — **leaves DONE (canonical images, round trip, collapse, idempotence) + Mac/Endpoint leaves + WG TOML semantics (peer + section, closed end to end) + [dhcpd.hosts] + [dhcpd.subnets] composites (Subnet_Ok: strict key, router-inside, dns, range — 457/457)**; remaining: the [dhcpd] header + the other sections' composites | IN PROGRESS |
-| State-hash | `crypto.rs`/`store` hash preimage (v0.13.1 class) | QUEUED — needs a proven SHA-256 (port or embed; prior art: embedded-crypto-unit, spark-nacl) |
+| Model types (L2) | typed normalized model — **leaves DONE (canonical images, round trip, collapse, idempotence) + Mac/Endpoint leaves + WG TOML semantics (peer + section, closed end to end) + [dhcpd.hosts] + [dhcpd.subnets] + [dhcpd] header composites (457/457 model + 166/166 dhcpd header — the [dhcpd.*] semantics closed end to end)**; remaining: the other sections' composites ([unbound]/[bgpd]) | IN PROGRESS |
+| State-hash | `crypto.rs`/`store` hash preimage (v0.13.1 class) | **DONE (core)** — `Omnid.Sha256`: proved SHA-256 (padding/render Gold, modular-arithmetic totality) + the `state_hash` marker filter; FIPS round conformance + marker-freedom via the 222-case differential (scope documented in the spec); the hash-universe PREIMAGE assembly remains shell-side |
 | TOML semantics | post-parse validation + normalization invariants | QUEUED — pairs with the W5 front-end decision |
 | Event schema | `event.rs` log/emit shape + `omnid log` query semantics | QUEUED |
 | Config render | adapters' text generation (`pf.rs` etc.) | QUEUED — the "renderer pinned to spec" proofs |

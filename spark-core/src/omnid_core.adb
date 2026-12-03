@@ -15,6 +15,7 @@ with Omnid.Ladder;
 with Omnid.Model;
 with Omnid.Net;
 with Omnid.Redact;
+with Omnid.Sha256;
 with Omnid.Valid;
 
 procedure Omnid_Core is
@@ -948,6 +949,75 @@ procedure Omnid_Core is
       end if;
    end Do_Vdhcpd;
 
+   --  The SHA-256 / state-hash slice harness.  File modes read
+   --  bytes exactly (Direct_IO over Character — Text_IO line
+   --  handling is not byte-exact).  TOOBIG marks the recorded
+   --  Max_Hash_Input bound (the Rust side is unbounded).
+   procedure Do_Sha256_Arg is
+   begin
+      Ada.Text_IO.Put_Line
+        (Omnid.Sha256.Sha256_Hex (Ada.Command_Line.Argument (2)));
+   end Do_Sha256_Arg;
+
+   procedure Do_Sha256_File is
+      package CIO is new Ada.Direct_IO (Character);
+      use Ada.Command_Line;
+      use type CIO.Count;
+      Path : constant String := Argument (2);
+      F    : CIO.File_Type;
+      Size : CIO.Count;
+   begin
+      CIO.Open (F, CIO.In_File, Path);
+      Size := CIO.Size (F);
+      if Size > Omnid.Sha256.Max_Hash_Input then
+         Ada.Text_IO.Put_Line ("TOOBIG");
+         CIO.Close (F);
+      else
+         declare
+            Buf : String (1 .. Natural (Size));
+            J   : Natural := 0;
+         begin
+            while J < Buf'Last loop
+               CIO.Read (F, Buf (J + 1));
+               J := J + 1;
+            end loop;
+            CIO.Close (F);
+            Ada.Text_IO.Put_Line (Omnid.Sha256.Sha256_Hex (Buf));
+         end;
+      end if;
+   end Do_Sha256_File;
+
+   --  statehash <path>: filter + hash over a pfctl -sr snapshot.
+   --  The raw input is bounded one byte below Max_Hash_Input
+   --  (a final LF-less line gains one in the filtered text).
+   procedure Do_State_Hash_File is
+      package CIO is new Ada.Direct_IO (Character);
+      use Ada.Command_Line;
+      use type CIO.Count;
+      Path : constant String := Argument (2);
+      F    : CIO.File_Type;
+      Size : CIO.Count;
+   begin
+      CIO.Open (F, CIO.In_File, Path);
+      Size := CIO.Size (F);
+      if Size > Omnid.Sha256.Max_Hash_Input - 1 then
+         Ada.Text_IO.Put_Line ("TOOBIG");
+         CIO.Close (F);
+      else
+         declare
+            Buf : String (1 .. Natural (Size));
+            J   : Natural := 0;
+         begin
+            while J < Buf'Last loop
+               CIO.Read (F, Buf (J + 1));
+               J := J + 1;
+            end loop;
+            CIO.Close (F);
+            Ada.Text_IO.Put_Line (Omnid.Sha256.State_Hash_Hex (Buf));
+         end;
+      end if;
+   end Do_State_Hash_File;
+
 begin
    if Mode = "rbidx" then
       Do_Rbidx;
@@ -987,6 +1057,12 @@ begin
       Do_Vsubnet;
    elsif Mode = "vdhcpd" then
       Do_Vdhcpd;
+   elsif Mode = "sha256hex" then
+      Do_Sha256_Arg;
+   elsif Mode = "sha256file" then
+      Do_Sha256_File;
+   elsif Mode = "statehash" then
+      Do_State_Hash_File;
    elsif Mode = "vhost" then
       Do_Boolean_Mode
         (Omnid.Valid.Valid_Hostname (Ada.Command_Line.Argument (2)));

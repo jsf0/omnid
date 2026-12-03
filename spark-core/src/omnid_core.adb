@@ -15,6 +15,7 @@ with Omnid.Ladder;
 with Omnid.Model;
 with Omnid.Net;
 with Omnid.Redact;
+with Omnid.Valid;
 
 procedure Omnid_Core is
 
@@ -45,8 +46,15 @@ procedure Omnid_Core is
                      or else Omnid.Model.Normalize_Ipv4 ("10.0.0.1").Ok
                      or else
                      Omnid.Model.Image_Prefix (16#0a000000#, 8)'Last = 10;
+   Valid_Anchor  : constant Boolean :=
+                     Omnid.Valid.Valid_Mac ("01:02:03:04:05:06").Ok
+                     or else Omnid.Valid.Valid_Hostname ("edge-1.lan")
+                     or else
+                     Omnid.Valid.Parse_Endpoint ("10.0.0.1:51820").Ok
+                     or else Omnid.Valid.Valid_Secret_Path
+                               ("/var/omnid/secrets/wg-peer");
    pragma Unreferenced (Auth_Anchor, Ladder_Anchor, Net_Anchor,
-                        Model_Anchor);
+                        Model_Anchor, Valid_Anchor);
 
    Mode : constant String := Ada.Command_Line.Argument (1);
 
@@ -234,6 +242,49 @@ procedure Omnid_Core is
       end if;
    end Do_Normpfx;
 
+   --  Valid modes (byte-compatible with tests/valid_ref.rs):
+   --    vmac <s>      -> "OK <normalized lowercase>" | "REJECT"
+   --    vhost <s>     -> "OK" | "REJECT"
+   --    vendpoint <s> -> "OK <port>" | "REJECT"
+   --    vmd5 <s>      -> "OK" | "REJECT"
+   --    vsecname <s>  -> "OK" | "REJECT"
+   --    vsecpath <s>  -> "OK" | "REJECT"
+   --    vwg <s>       -> "OK" | "REJECT"
+   --    vpftab <s>    -> "OK" | "REJECT"
+   --    vpnet <s>     -> "OK" | "REJECT"
+   procedure Do_Vmac is
+      R : constant Omnid.Valid.Mac_Result :=
+            Omnid.Valid.Valid_Mac (Ada.Command_Line.Argument (2));
+   begin
+      if R.Ok then
+         Ada.Text_IO.Put_Line ("OK " & R.Text);
+      else
+         Ada.Text_IO.Put_Line ("REJECT");
+      end if;
+   end Do_Vmac;
+
+   procedure Do_Boolean_Mode
+     (B : Boolean; Extra : String := "") is
+   begin
+      if B then
+         Ada.Text_IO.Put_Line ("OK" & Extra);
+      else
+         Ada.Text_IO.Put_Line ("REJECT");
+      end if;
+   end Do_Boolean_Mode;
+
+   procedure Do_Vendpoint is
+      R : constant Omnid.Valid.Endpoint_Result :=
+            Omnid.Valid.Parse_Endpoint (Ada.Command_Line.Argument (2));
+   begin
+      if R.Ok then
+         Ada.Text_IO.Put_Line
+           ("OK" & Omnid.Valid.Port_T'Image (R.Port));
+      else
+         Ada.Text_IO.Put_Line ("REJECT");
+      end if;
+   end Do_Vendpoint;
+
 begin
    if Mode = "rbidx" then
       Do_Rbidx;
@@ -253,6 +304,32 @@ begin
       Do_Imgpfx;
    elsif Mode = "normpfx" then
       Do_Normpfx;
+   elsif Mode = "vmac" then
+      Do_Vmac;
+   elsif Mode = "vendpoint" then
+      Do_Vendpoint;
+   elsif Mode = "vhost" then
+      Do_Boolean_Mode
+        (Omnid.Valid.Valid_Hostname (Ada.Command_Line.Argument (2)));
+   elsif Mode = "vmd5" then
+      Do_Boolean_Mode
+        (Omnid.Valid.Valid_Md5_Password (Ada.Command_Line.Argument (2)));
+   elsif Mode = "vsecname" then
+      Do_Boolean_Mode
+        (Omnid.Valid.Valid_Secret_Name (Ada.Command_Line.Argument (2)));
+   elsif Mode = "vsecpath" then
+      Do_Boolean_Mode
+        (Omnid.Valid.Valid_Secret_Path (Ada.Command_Line.Argument (2)));
+   elsif Mode = "vwg" then
+      Do_Boolean_Mode
+        (Omnid.Valid.Valid_Wg_Iface_Name (Ada.Command_Line.Argument (2)));
+   elsif Mode = "vpftab" then
+      Do_Boolean_Mode
+        (Omnid.Valid.Valid_Pf_Table_Entry
+           (Ada.Command_Line.Argument (2)));
+   elsif Mode = "vpnet" then
+      Do_Boolean_Mode
+        (Omnid.Valid.Valid_Pf_Net (Ada.Command_Line.Argument (2)));
    else
       Do_Redact;
    end if;

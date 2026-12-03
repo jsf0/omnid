@@ -17,11 +17,16 @@
        layout contracts).  REMAINING: composite records (keyed by
        the canonical forms — pairs with the TOML-semantics work),
        Endpoint/Mac leaf types (with (b)).**
-   (b) validation remainder (valid_hostname, parse_endpoint,
-       valid_mac, valid_md5_password, valid_secret_name/path,
-       valid_pf_net) under the L1 strict grammar — verbatim oracle in
-       tests/, per-module suite, extend Capi + spark_glue so new
-       proofs go live the same day;
+   (b) validation remainder — **CORE DONE (Omnid.Valid, 9 validators:
+       valid_mac/valid_hostname/parse_endpoint/valid_md5_password/
+       valid_secret_name/valid_secret_path/valid_wg_iface_name/
+       valid_pf_table_entry/valid_pf_net — exact accept-language
+       Gold Posts, Ok=Predicate both directions, 158/158
+       differential, 5 L1 divergences asserted).  REMAINING: the
+       live wiring — extend Capi + spark_glue + model.rs dispatch
+       (fallback discipline SS6b) so the proved decisions run in
+       the daemon the same day; the error-text rendering stays in
+       the shell by design (decision-boundary contract);
    (c) W4 shell port can start anytime (sys.rs first; kqueue + boot
        cycles fold in there).
 2. **Everything else durable lives in:** this file (status below),
@@ -52,20 +57,21 @@
 
 ---
 
-**Status line (2026-12-02, post model-types slice):** GO — FULLY
+**Status line (2026-12-03, post Valid):** GO — FULLY
 COMMITTED. Proved core is the DEFAULT build, DEPLOYED LIVE on r1
-(cold-boot verified ×2). W1: **seven modules proved — 894/894
-checks, 0 unproved (gnatprove level 3 for the whole gate; level 2
-covers everything except the Net/Model concat/witness checks)**;
-six differential suites green (21 + 87 + 35 + 73 + 26 + **192**,
-with **15** asserted L1 liberty divergences (8 Net + 7 Model)
-plus the 2 L3 redaction goldens inside the 21). Liberties
-L1/L3/L4/L5 shipped; **L2 (typed normalized model) partially
-landed — address leaf types + canonical keys proved; composite
-records land with the TOML-semantics workstream.** r1: OpenBSD 8.0,
-GNAT 16.1, 8 vCPU / 32 GB. GATE A passed; risk #1 (toolchain rot)
-retired. Next: W1 (a)-remainder + (b), then W4 shell port, W5
-interface, W6 assembly, W7 validation → omnid 2.0.
+(cold-boot verified ×2). W1: **eight modules proved — 1287/1287
+checks, 0 unproved (gnatprove level 3 gate; level 2 covers all
+except the Net/Model/Valid concat/witness/window checks)**;
+seven differential suites green (21 + 87 + 35 + 73 + 26 + 192 +
+**158**, with **20** asserted L1 liberty divergences (8 Net + 7
+Model + 5 Valid) plus the 2 L3 redaction goldens inside the 21).
+Liberties L1/L3/L4/L5 shipped; **L2 address-leaf slice landed
+(Omnid.Model); L1 endpoint ports/hosts extend to the new
+validators.** r1: OpenBSD 8.0, GNAT 16.1, 8 vCPU / 32 GB. GATE A
+passed; risk #1 (toolchain rot) retired. Next: W1(b) live wiring
+(Capi + spark_glue + model.rs dispatch), W1(a) composite records
+(with TOML semantics), then W4 shell port, W5 interface, W6
+assembly, W7 validation → omnid 2.0.
 
 ## 1. Objective and end-state definition
 
@@ -199,7 +205,7 @@ in `src/omnid_core.adb` (gnatprove only analyzes the main's closure!)
 | History | `txn.rs:457-460` bounds | **DONE** (Gold, 87/87) |
 | Ladder | txn ladder model | **DONE** (proofs; no oracle by design) |
 | Auth | v0.14.0 gate + `ct_eq` | **DONE** (theorem, 35/35) |
-| Validation slice | `model.rs` pure validators — **IPv4/CIDR part DONE (Omnid.Net, functional Gold)**; port/name/psk-hex remain | IN PROGRESS |
+| Validation slice | `model.rs` pure validators — **DONE**: IPv4/CIDR via `Omnid.Net` (functional Gold), the remaining nine via `Omnid.Valid` (exact accept-language Gold, 158/158, live wiring remains) | **DONE (core)** |
 | Model types (L2) | typed normalized model — **address leaf slice DONE (Omnid.Model): canonical images, round trip, collapse, idempotence, 192/192**; composite records land with TOML semantics | IN PROGRESS |
 | State-hash | `crypto.rs`/`store` hash preimage (v0.13.1 class) | QUEUED — needs a proven SHA-256 (port or embed; prior art: embedded-crypto-unit, spark-nacl) |
 | TOML semantics | post-parse validation + normalization invariants | QUEUED — pairs with the W5 front-end decision |

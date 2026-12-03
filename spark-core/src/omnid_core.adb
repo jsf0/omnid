@@ -537,6 +537,144 @@ procedure Omnid_Core is
       end if;
    end Do_Wgsect;
 
+   --  dhcphosts <subnets|-> <hosts|->
+   --  -> "OK" | "REJECT" — the [dhcpd.hosts] composite: every
+   --  reservation (name grammar, parseable MAC, parseable address
+   --  inside some subnet) + the section aggregation (no duplicate
+   --  MACs — compared as PARSED values, i.e. the normalized form —
+   --  and no duplicate addresses).  subnets: comma-separated
+   --  prefixes; hosts: comma-separated name|mac|addr triples
+   --  (names/macs/addresses never contain '|' or ',').  More than
+   --  Max_Hosts reservations is the typed model's recorded BOUND
+   --  and rejects.  Byte-compatible with the host_ref oracle.
+   procedure Do_Dhcphosts is
+      use Ada.Command_Line;
+
+      Subnets_Str : constant String := Argument (2);
+      Hosts_Str   : constant String := Argument (3);
+
+      Sub_Addrs : Omnid.Model.Subnet_Addr_Array := (others => 0);
+      Sub_Lens  : Omnid.Model.Subnet_Len_Array :=
+                    (others => 0);
+      N_Subnets : Natural := 0;
+
+      Macs  : Omnid.Model.Host_Mac_Array := (others => (others => 0));
+      Addrs : Omnid.Model.Host_Addr_Array := (others => 0);
+      N_Hosts : Natural := 0;
+      All_Ok   : Boolean := True;
+   begin
+      --  subnets: split on ',' (pieces COPIED to 1-based bounds)
+      if Subnets_Str /= "-" then
+         declare
+            F : Natural := Subnets_Str'First;
+         begin
+            loop
+               declare
+                  L : Natural := F - 1;
+               begin
+                  while L < Subnets_Str'Last
+                    and then Subnets_Str (L + 1) /= ','
+                  loop
+                     L := L + 1;
+                  end loop;
+                  if N_Subnets >= Omnid.Model.Max_Subnets then
+                     All_Ok := False;
+                  else
+                     declare
+                        Piece : constant String (1 .. L - F + 1) :=
+                          Subnets_Str (F .. L);
+                        R : constant Omnid.Net.Prefix_Result :=
+                              Omnid.Net.Parse_Addr_Prefix (Piece);
+                     begin
+                        if R.Ok then
+                           N_Subnets := N_Subnets + 1;
+                           Sub_Addrs (N_Subnets) := R.Addr;
+                           Sub_Lens (N_Subnets) := R.Len;
+                        else
+                           All_Ok := False;
+                        end if;
+                     end;
+                  end if;
+                  F := L + 2;
+               end;
+               exit when not All_Ok
+                 or else F > Subnets_Str'Last + 1;
+            end loop;
+         end;
+      end if;
+
+      --  hosts: split on ',' then '|'
+      if All_Ok and then Hosts_Str /= "-" then
+         declare
+            F : Natural := Hosts_Str'First;
+         begin
+            loop
+               declare
+                  L : Natural := F - 1;
+                  P1 : Natural := 0;
+                  P2 : Natural := 0;
+               begin
+                  while L < Hosts_Str'Last
+                    and then Hosts_Str (L + 1) /= ','
+                  loop
+                     L := L + 1;
+                     if P1 = 0 and then Hosts_Str (L) = '|' then
+                        P1 := L;
+                     elsif P1 > 0 and then P2 = 0
+                       and then Hosts_Str (L) = '|'
+                     then
+                        P2 := L;
+                     end if;
+                  end loop;
+                  if N_Hosts >= Omnid.Model.Max_Hosts
+                    or else P1 = 0 or else P2 = 0
+                  then
+                     All_Ok := False;
+                  else
+                     declare
+                        Nm : constant String (1 .. P1 - F) :=
+                               Hosts_Str (F .. P1 - 1);
+                        Mc : constant String (1 .. P2 - P1 - 1) :=
+                               Hosts_Str (P1 + 1 .. P2 - 1);
+                        Ad : constant String (1 .. L - P2) :=
+                               Hosts_Str (P2 + 1 .. L);
+                     begin
+                        if Omnid.Model.Host_Ok
+                             (Name      => Nm,
+                              Mac       => Mc,
+                              Addr      => Ad,
+                              Sub_Addrs => Sub_Addrs,
+                              Sub_Lens  => Sub_Lens,
+                              N_Subnets => N_Subnets)
+                        then
+                           N_Hosts := N_Hosts + 1;
+                           Macs (N_Hosts) :=
+                             Omnid.Model.Parse_Mac (Mc).Mac;
+                           Addrs (N_Hosts) :=
+                             Omnid.Net.Parse_Ipv4 (Ad).Value;
+                        else
+                           All_Ok := False;
+                        end if;
+                     end;
+                  end if;
+                  F := L + 2;
+               end;
+               exit when not All_Ok
+                 or else F > Hosts_Str'Last + 1;
+            end loop;
+         end;
+      end if;
+
+      if All_Ok
+        and then Omnid.Model.No_Dup_Host_Macs (Macs, N_Hosts)
+        and then Omnid.Model.No_Dup_Host_Addrs (Addrs, N_Hosts)
+      then
+         Ada.Text_IO.Put_Line ("OK");
+      else
+         Ada.Text_IO.Put_Line ("REJECT");
+      end if;
+   end Do_Dhcphosts;
+
    procedure Do_Boolean_Mode
      (B : Boolean; Extra : String := "") is
    begin
@@ -590,6 +728,8 @@ begin
       Do_Wgpeer;
    elsif Mode = "wgsect" then
       Do_Wgsect;
+   elsif Mode = "dhcphosts" then
+      Do_Dhcphosts;
    elsif Mode = "vendpoint" then
       Do_Vendpoint;
    elsif Mode = "vhost" then

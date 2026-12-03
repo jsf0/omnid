@@ -15,6 +15,7 @@ cd "$(dirname "$0")/.."
 mkdir -p tests/out
 rustc -O tests/model_ref.rs -o tests/out/model_ref 2>/dev/null
 rustc -O tests/peer_ref.rs -o tests/out/peer_ref 2>/dev/null
+rustc -O tests/host_ref.rs -o tests/out/host_ref 2>/dev/null
 alr -n build >/dev/null
 
 PASS=0; FAIL=0
@@ -381,6 +382,95 @@ if '$pub' != '-' and random.random()<0.3: ks.append('$pub')
 if $n>1 and random.random()<0.3: ks.append(ks[0])
 print(','.join(ks) if ks else '-')")
     check_sect "$name" "$ifaces" "$priv" "$pf" "$lp" "$pub" "$keys"
+    i=$((i+1))
+done
+
+
+# ---------------------------------------------------------------
+# The DHCP host-reservation composite (TOML-semantics slice):
+# Omnid.Model Host_Ok / No_Dup_Host_Macs / No_Dup_Host_Addrs vs
+# the verbatim host_ref oracle.  Protocol: dhcphosts <subnets|->
+# <hosts|->; hosts are name|mac|addr triples, comma-separated.
+check_hosts() {  # subnets hosts — MATCH
+    a=$(./bin/omnid_core dhcphosts "$@")
+    b=$(./tests/out/host_ref dhcphosts "$@")
+    if [ "$a" = "$b" ]; then
+        PASS=$((PASS+1))
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL(hosts): $* ada='$a' rust='$b'"
+    fi
+}
+check_hosts_diverge() {  # expected then the args — bound divergence
+    expected=$1; shift
+    a=$(./bin/omnid_core dhcphosts "$@")
+    b=$(./tests/out/host_ref dhcphosts "$@")
+    if [ "$a" = "$expected" ] && [ "$a" != "$b" ]; then
+        PASS=$((PASS+1))
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL(hosts diverge): $* ada='$a' rust='$b' expected='$expected'"
+    fi
+}
+
+SM1=aa:bb:cc:dd:ee:01
+SM2=AA:BB:CC:DD:EE:02
+SM3=aa:bb:cc:dd:ee:0F
+
+# accepts, then one reject per class
+check_hosts 10.10.0.0/24 "printer|$SM1|10.10.0.5,nas|$SM2|10.10.0.6"
+check_hosts 10.10.0.0/24,192.168.1.0/24 "printer|$SM1|192.168.1.50,laptop|$SM3|10.10.0.99"
+check_hosts 10.10.0.0/24 "-dash-name|$SM1|10.10.0.5"
+check_hosts 10.10.0.0/24 "a.b_c-1|$SM1|10.10.0.5"
+check_hosts 10.10.0.0/0 "any|$SM1|203.0.113.9"          # /0 catches everything
+check_hosts 10.10.0.0/24 "printer|$SM1|10.10.0.255"      # last address inside
+# name grammar
+check_hosts 10.10.0.0/24 " nas|$SM1|10.10.0.5"           # space
+check_hosts 10.10.0.0/24 "$(python3 -c "print('x'*65)")|$SM1|10.10.0.5"  # 65 bytes
+check_hosts 10.10.0.0/24 "na me|$SM1|10.10.0.5"
+check_hosts 10.10.0.0/24 "name!|$SM1|10.10.0.5"
+# mac
+check_hosts 10.10.0.0/24 "printer|zz:bb:cc:dd:ee:01|10.10.0.5"
+check_hosts 10.10.0.0/24 "printer|aa:bb:cc:dd:ee|10.10.0.5"
+check_hosts 10.10.0.0/24 "printer|aabbccddeeff|10.10.0.5"
+# duplicate MAC (mixed-case spelling of the SAME value)
+check_hosts 10.10.0.0/24 "printer|$SM1|10.10.0.5,p2|AA:BB:CC:DD:EE:01|10.10.0.9"
+# duplicate address
+check_hosts 10.10.0.0/24 "printer|$SM1|10.10.0.5,p2|$SM2|10.10.0.5"
+# outside every subnet / bad address / triple form
+check_hosts 192.168.1.0/24 "printer|$SM1|10.10.0.5"
+check_hosts 10.10.0.0/24 "printer|$SM1|10.10.0.999"
+check_hosts 10.10.0.0/24 "printer|$SM1"
+check_hosts 10.10.0.0/24 "printer|$SM1|10.10.0.5|extra"
+# subnet form
+check_hosts 10.10.0.0/33 "printer|$SM1|10.10.0.5"
+check_hosts - "printer|$SM1|10.10.0.5"
+check_hosts 10.10.0.0 "printer|$SM1|10.10.0.5"
+
+# the BOUND divergences: 129 reservations (Max_Hosts = 128) and
+# 17 subnets (Max_Subnets = 16) — the unbounded Rust accepts both,
+# the typed model rejects
+H129=$(python3 -c "print(','.join('h%d|aa:bb:cc:dd:ee:%02x|10.10.0.%d' % (i,i%256,i+1) for i in range(129)))")
+check_hosts_diverge REJECT 10.10.0.0/24 "$H129"
+S17=$(python3 -c "print(','.join('10.%d.0.0/24' % i for i in range(17)))")
+check_hosts_diverge REJECT "$S17" "printer|$SM1|10.10.0.5"
+# and the exact boundaries stay accepts
+H128=$(python3 -c "print(','.join('h%d|aa:bb:cc:dd:ee:%02x|10.10.0.%d' % (i,i%256,i+1) for i in range(128)))")
+check_hosts 10.10.0.0/24 "$H128"
+S16=$(python3 -c "print(','.join('10.%d.0.0/24' % i for i in range(16)))")
+check_hosts "$S16" "printer|$SM1|10.0.0.5"
+
+# randomized agreement
+i=0
+while [ $i -lt 20 ]; do
+    nsub=$(python3 -c 'import random; print(random.randint(1,3))')
+    nh=$(python3 -c 'import random; print(random.randint(0,4))')
+    subs=$(python3 -c "import random; print(','.join('10.%d.0.0/24' % random.randint(0,255) for _ in range($nsub)))")
+    hs=$(python3 -c "import random
+def mac():
+    return ':'.join('%02x' % random.randint(0,255) for _ in range(6))
+hs=['h%d|%s|10.%d.0.%d' % (i, mac(), random.randint(0,255), random.randint(1,254)) for i in range($nh)]
+if $nh>1 and random.random()<0.3: hs[1] = hs[1].split('|')[0] + '|' + hs[0].split('|')[1].upper() + '|10.99.0.1'
+print(','.join(hs) if hs else '-')")
+    check_hosts "$subs" "$hs"
     i=$((i+1))
 done
 

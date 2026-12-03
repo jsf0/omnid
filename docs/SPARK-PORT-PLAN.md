@@ -44,9 +44,20 @@
        carries the daemon's real X25519 (verified against the
        RFC 7748 vector); 365/365; gate 2726 checks, 0 unproved.
        The [wireguard.*] TOML semantics are now CLOSED END TO
-       END in the proved core.  NEXT: the remaining config
-       sections (DhcpdHost: hostname+mac+ip all proved leaves),
-       the state-hash/SHA-256 port, or W4 shell port (sys.rs).**
+       END in the proved core.  DHCPD HOST RESERVATIONS DONE
+       ([dhcpd.hosts]): Valid_Host_Name (non-empty, <= 64,
+       alnum + - _ .; a leading '-' is FINE here), Host_Ok (MAC
+       via the proved Parse_Mac, address via Parse_Ipv4, inside
+       some subnet via the proved Ip_In_Prefix), and the section
+       aggregation No_Dup_Host_Macs (values, i.e. mixed-case
+       spellings are duplicates) + No_Dup_Host_Addrs; Max_Hosts
+       = 128 / Max_Subnets = 16 bounds (recorded divergences,
+       asserted with boundary-adjacent goldens); 411/411; gate
+       2749 checks, 0 unproved; host_ref oracle (verbatim
+       valid_mac/parse_ipv4/parse_addr_prefix/ip_in_prefix).
+       NEXT: the DhcpdSubnet records (router-inside, range
+       endpoints), the state-hash/SHA-256 port, or W4 shell port
+       (sys.rs).**
    (b) validation remainder — **DONE, LIVE (Omnid.Valid + W1(b)
        wiring landed, v1.2.0): the nine validators (valid_mac/
        valid_hostname/parse_endpoint/valid_md5_password/

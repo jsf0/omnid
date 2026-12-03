@@ -882,7 +882,6 @@ package Omnid.Model with SPARK_Mode is
        and then Ep'Last >= Ep'First - 1
        and then Psk_File'Last >= Psk_File'First - 1;
 
-
    ----------------------------------------------------------------
    --  The WireGuard SECTION semantics (TOML-semantics slice, the
    --  section-level composite): the [wireguard.<name>] block of
@@ -946,5 +945,99 @@ package Omnid.Model with SPARK_Mode is
        and then Priv_File'Last >= Priv_File'First - 1
        and then Own_Pub'First = 1
        and then Own_Pub'Last <= Omnid.Net.Max_Input;
+
+   ----------------------------------------------------------------
+   --  The DHCP host-reservation composite (TOML-semantics slice):
+   --  the [dhcpd.hosts.<name>] records + the section aggregation
+   --  of Config::check (model.rs @ 1608-1660).  The subnet list
+   --  enters as parsed (Addr, Plen) arrays — the subnet records
+   --  themselves are the next slice.
+   ----------------------------------------------------------------
+
+   Max_Hosts   : constant := 128;
+   --  Model bound on host reservations; the Rust BTreeMap is
+   --  unbounded — more is REJECTED by the typed layer (recorded
+   --  bound, asserted in the differential corpus).
+
+   Max_Subnets : constant := 16;
+   --  Model bound on configured subnets for the inside check.
+
+   subtype Host_Count_T  is Natural range 0 .. Max_Hosts;
+   subtype Subnet_Count_T is Natural range 0 .. Max_Subnets;
+
+   --  A reservation name: non-empty, at most 64 bytes, alnum,
+   --  '-', '_' or '.' (NOTE: unlike the peer description, a
+   --  leading '-' is FINE here — exactly the model.rs rule).
+   function Valid_Host_Name (S : String) return Boolean is
+     (S'Last in 1 .. 64
+      and then
+      (for all K in S'Range =>
+         S (K) in '0' .. '9' or else S (K) in 'a' .. 'z'
+         or else S (K) in 'A' .. 'Z'
+         or else S (K) = '-' or else S (K) = '_'
+         or else S (K) = '.'))
+   with
+     Pre => S'First = 1 and then S'Last <= Omnid.Net.Max_Input;
+
+   type Subnet_Addr_Array is array (1 .. Max_Subnets) of U32;
+   type Subnet_Len_Array is
+     array (1 .. Max_Subnets) of Omnid.Net.Plen_T;
+
+   function In_Some_Subnet
+     (Ip         : U32;
+      Sub_Addrs  : Subnet_Addr_Array;
+      Sub_Lens   : Subnet_Len_Array;
+      N_Subnets  : Subnet_Count_T) return Boolean is
+     (for some I in 1 .. N_Subnets =>
+        Omnid.Net.Ip_In_Prefix (Ip, Sub_Addrs (I), Sub_Lens (I)));
+
+   --  One reservation: the name grammar, a parseable MAC, a
+   --  parseable address inside some configured subnet.  Call
+   --  terms are spelled identically so they memoize to one call
+   --  node (the Valid-package pattern).
+   function Host_Ok
+     (Name       : String;
+      Mac        : String;
+      Addr       : String;
+      Sub_Addrs  : Subnet_Addr_Array;
+      Sub_Lens   : Subnet_Len_Array;
+      N_Subnets  : Subnet_Count_T) return Boolean is
+     (Valid_Host_Name (Name)
+      and then Parse_Mac (Mac).Ok
+      and then Omnid.Net.Parse_Ipv4 (Addr).Ok
+      and then
+      (if Omnid.Net.Parse_Ipv4 (Addr).Ok
+       then In_Some_Subnet
+               (Omnid.Net.Parse_Ipv4 (Addr).Value,
+                Sub_Addrs, Sub_Lens, N_Subnets)))
+   with
+     Pre =>
+       Name'First = 1 and then Name'Last <= Omnid.Net.Max_Input
+       and then Name'Last >= Name'First - 1
+       and then Mac'First = 1
+       and then Mac'Last <= Omnid.Net.Max_Input
+       and then Mac'Last >= Mac'First - 1
+       and then Addr'First = 1
+       and then Addr'Last <= Omnid.Net.Max_Input
+       and then Addr'Last >= Addr'First - 1;
+
+   type Host_Mac_Array is array (1 .. Max_Hosts) of Mac_T;
+   type Host_Addr_Array is array (1 .. Max_Hosts) of U32;
+
+   --  The section aggregation: no two reservations share a MAC
+   --  (the Rust check compares NORMALIZED macs — mixed-case
+   --  spellings of one MAC are duplicates) or an address (the
+   --  strict grammar makes text equality and value equality
+   --  coincide on parseable addresses; unparseable ones reject
+   --  in Host_Ok either way).
+   function No_Dup_Host_Macs
+     (Macs : Host_Mac_Array; N : Host_Count_T) return Boolean is
+     (for all I in 1 .. N =>
+        (for all J in I + 1 .. N => Macs (I) /= Macs (J)));
+
+   function No_Dup_Host_Addrs
+     (Addrs : Host_Addr_Array; N : Host_Count_T) return Boolean is
+     (for all I in 1 .. N =>
+        (for all J in I + 1 .. N => Addrs (I) /= Addrs (J)));
 
 end Omnid.Model;

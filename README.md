@@ -88,6 +88,9 @@ listen_port = 51820
 public_key = "<peer 44-char base64>"
 allowed_ips = ["10.99.1.0/24", "10.99.2.7/32"]
 endpoint = "203.0.113.10:51820"
+# endpoint grammar is STRICT since v1.2.0 (proved core, liberty L1):
+# canonical decimal ports only — "+5", "05" and "+1.2.3.4" hosts are
+# rejected at check time (v1.x accepted them).
 preshared_key = "<optional 44-char base64>"
 persistent_keepalive = 25
 description = "dc1 uplink"

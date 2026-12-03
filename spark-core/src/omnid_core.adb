@@ -12,6 +12,7 @@ with Ada.Text_IO;
 with Omnid.Auth;
 with Omnid.History;
 with Omnid.Ladder;
+with Omnid.Model;
 with Omnid.Net;
 with Omnid.Redact;
 
@@ -39,7 +40,13 @@ procedure Omnid_Core is
                      Omnid.Net.Ip_In_Prefix
                        (Addr => 16#0a000001#, Net => 16#0a000000#, P => 8)
                      or else Omnid.Net.Parse_Ipv4 ("10.0.0.1").Ok;
-   pragma Unreferenced (Auth_Anchor, Ladder_Anchor, Net_Anchor);
+   Model_Anchor  : constant Boolean :=
+                     Omnid.Model.Normalize_Prefix ("10.0.0.0/8").Ok
+                     or else Omnid.Model.Normalize_Ipv4 ("10.0.0.1").Ok
+                     or else
+                     Omnid.Model.Image_Prefix (16#0a000000#, 8)'Last = 10;
+   pragma Unreferenced (Auth_Anchor, Ladder_Anchor, Net_Anchor,
+                        Model_Anchor);
 
    Mode : constant String := Ada.Command_Line.Argument (1);
 
@@ -180,6 +187,53 @@ procedure Omnid_Core is
       end if;
    end Do_Cteq;
 
+   --  Model modes (byte-compatible with tests/model_ref.rs):
+   --    imgip <u32>        -> "OK <canonical dotted quad>"
+   --    normip <s>         -> "OK <canonical>" | "REJECT"
+   --    imgpfx <u32> <plen>-> "OK <canonical key>"
+   --    normpfx <s>        -> "OK <canonical key>" | "REJECT"
+   procedure Do_Imgip is
+      V   : constant Omnid.Net.U32 :=
+              Omnid.Net.U32'Value (Ada.Command_Line.Argument (2));
+      Img : constant String := Omnid.Model.Image_Ipv4 (V);
+   begin
+      Ada.Text_IO.Put_Line ("OK " & Img);
+   end Do_Imgip;
+
+   procedure Do_Normip is
+      R : constant Omnid.Model.Key_Result :=
+            Omnid.Model.Normalize_Ipv4 (Ada.Command_Line.Argument (2));
+   begin
+      if R.Ok then
+         Ada.Text_IO.Put_Line ("OK " & R.Text);
+      else
+         Ada.Text_IO.Put_Line ("REJECT");
+      end if;
+   end Do_Normip;
+
+   procedure Do_Imgpfx is
+      A   : constant Omnid.Net.U32 :=
+              Omnid.Net.U32'Value (Ada.Command_Line.Argument (2));
+      L   : constant Natural :=
+              Natural'Value (Ada.Command_Line.Argument (3));
+      Img : constant String :=
+              Omnid.Model.Image_Prefix (A, Omnid.Net.Plen_T (L));
+   begin
+      Ada.Text_IO.Put_Line ("OK " & Img);
+   end Do_Imgpfx;
+
+   procedure Do_Normpfx is
+      R : constant Omnid.Model.Key_Result :=
+            Omnid.Model.Normalize_Prefix
+              (Ada.Command_Line.Argument (2));
+   begin
+      if R.Ok then
+         Ada.Text_IO.Put_Line ("OK " & R.Text);
+      else
+         Ada.Text_IO.Put_Line ("REJECT");
+      end if;
+   end Do_Normpfx;
+
 begin
    if Mode = "rbidx" then
       Do_Rbidx;
@@ -191,6 +245,14 @@ begin
       Do_Addrpfx;
    elsif Mode = "inpfx" then
       Do_Inpfx;
+   elsif Mode = "imgip" then
+      Do_Imgip;
+   elsif Mode = "normip" then
+      Do_Normip;
+   elsif Mode = "imgpfx" then
+      Do_Imgpfx;
+   elsif Mode = "normpfx" then
+      Do_Normpfx;
    else
       Do_Redact;
    end if;

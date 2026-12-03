@@ -17,16 +17,20 @@
        layout contracts).  REMAINING: composite records (keyed by
        the canonical forms — pairs with the TOML-semantics work),
        Endpoint/Mac leaf types (with (b)).**
-   (b) validation remainder — **CORE DONE (Omnid.Valid, 9 validators:
-       valid_mac/valid_hostname/parse_endpoint/valid_md5_password/
+   (b) validation remainder — **DONE, LIVE (Omnid.Valid + W1(b)
+       wiring landed, v1.2.0): the nine validators (valid_mac/
+       valid_hostname/parse_endpoint/valid_md5_password/
        valid_secret_name/valid_secret_path/valid_wg_iface_name/
        valid_pf_table_entry/valid_pf_net — exact accept-language
        Gold Posts, Ok=Predicate both directions, 158/158
-       differential, 5 L1 divergences asserted).  REMAINING: the
-       live wiring — extend Capi + spark_glue + model.rs dispatch
-       (fallback discipline SS6b) so the proved decisions run in
-       the daemon the same day; the error-text rendering stays in
-       the shell by design (decision-boundary contract);
+       differential, 5 L1 divergences asserted) dispatch through 9
+       new Capi exports (tri-state: 1 accept / 0 reject-final /
+       -1 fall back to the retained verbatim Rust reference) +
+       spark_glue wrappers + model.rs dispatch. Error text stays
+       in the shell (decision-boundary contract). C-ABI chain now
+       drives the full 158-case valid corpus through a Rust main,
+       byte-exact vs the oracle. The L1 endpoint grammar SHIPS LIVE
+       (daemon now rejects '+5'/'05'/'+1.2.3.4' endpoints).
    (c) W4 shell port can start anytime (sys.rs first; kqueue + boot
        cycles fold in there).
 2. **Everything else durable lives in:** this file (status below),
@@ -57,21 +61,25 @@
 
 ---
 
-**Status line (2026-12-03, post Valid):** GO — FULLY
+**Status line (2026-12-03, post W1(b) wiring / v1.2.0):** GO — FULLY
 COMMITTED. Proved core is the DEFAULT build, DEPLOYED LIVE on r1
 (cold-boot verified ×2). W1: **eight modules proved — 1287/1287
 checks, 0 unproved (gnatprove level 3 gate; level 2 covers all
 except the Net/Model/Valid concat/witness/window checks)**;
-seven differential suites green (21 + 87 + 35 + 73 + 26 + 192 +
-**158**, with **20** asserted L1 liberty divergences (8 Net + 7
-Model + 5 Valid) plus the 2 L3 redaction goldens inside the 21).
-Liberties L1/L3/L4/L5 shipped; **L2 address-leaf slice landed
-(Omnid.Model); L1 endpoint ports/hosts extend to the new
-validators.** r1: OpenBSD 8.0, GNAT 16.1, 8 vCPU / 32 GB. GATE A
-passed; risk #1 (toolchain rot) retired. Next: W1(b) live wiring
-(Capi + spark_glue + model.rs dispatch), W1(a) composite records
-(with TOML semantics), then W4 shell port, W5 interface, W6
-assembly, W7 validation → omnid 2.0.
+eight differential suites green (21 + 87 + 35 + 73 + 26 + 192 +
+**158** + the C-ABI chain's own 158 valid + 19 redact + 6 rbidx),
+with **20** asserted L1 liberty divergences (8 Net + 7 Model +
+5 Valid) plus the 2 L3 redaction goldens inside the 21. **W1(b)
+LIVE WIRING LANDED (v1.2.0): all nine model.rs validators dispatch
+into the proved core through the C ABI (tri-state: proved reject is
+final; -1 falls back to the retained verbatim Rust reference);
+r1 suite 128/0 with the core active.** Liberties L1/L3/L4/L5
+shipped; L2 address-leaf slice landed (Omnid.Model); the L1
+endpoint ports/hosts grammars are now LIVE in the daemon. r1:
+OpenBSD 8.0, GNAT 16.1, 8 vCPU / 32 GB. GATE A passed; risk #1
+(toolchain rot) retired. Next: W1(a) composite records (with TOML
+semantics), then W4 shell port, W5 interface, W6 assembly, W7
+validation → omnid 2.0.
 
 ## 1. Objective and end-state definition
 

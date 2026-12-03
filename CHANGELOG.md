@@ -3,6 +3,36 @@
 All notable changes to omnid. One section per release; the git
 history carries the full detail.
 
+## 1.2.0 — 2026-12-03
+
+**The nine model.rs validators now run inside the proved SPARK core
+(W1(b) live wiring complete).** `valid_mac`, `valid_hostname`,
+`parse_endpoint`, `valid_md5_password`, `valid_secret_name`,
+`valid_secret_path` (the v1.0.2 traversal fence), `valid_wg_iface_name`,
+`valid_pf_table_entry` and `valid_pf_net` dispatch to the
+GNATprove-proved `Omnid.Valid` (spark-core/, **1287/1287 checks,
+0 unproved**, level 3/120) through nine new C-ABI exports with a
+tri-state protocol: 1 = proved accept, 0 = proved reject (final —
+the shell only renders error text, by the decision-boundary
+contract), -1 = outside the proved domain (the retained verbatim
+Rust reference runs; the proven path only widens guarantees).
+
+The core is now 8 modules (Net/Model/Valid functional Gold), and the
+C-ABI chain test drives the FULL valid corpus (158 cases incl. the 5
+L1 divergences) through a Rust main — the exact interop direction of
+the daemon — byte-exact against the verbatim Rust oracle. Host
+differentials: 73 + 21 + 87 + 35 + 26 + 192 + 158, all green; r1
+suite 128/0 with the core active (8 new in-suite differentials:
+parity per validator, goldens asserting the L1 endpoint divergences
+are real, and an engagement smoke test).
+
+v2.0 semantics SHIPPED LIVE from this release (liberty L1): the
+daemon's endpoint grammar is now strict — `1.2.3.4:+5`,
+`1.2.3.4:05`, `edge.lan:+53`, `edge.lan:053` and `+1.2.3.4:51820`
+peer endpoints are REJECTED at check time (v1.x `u32::from_str`
+accepted the first four). Deliberate divergences remain asserted
+against goldens, never silent (docs/SPARK-PORT-PLAN.md §1.5).
+
 ## 1.1.0 — 2026-12-02
 
 **omnid fully commits to SPARK: the shipped daemon now runs its

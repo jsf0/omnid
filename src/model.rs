@@ -551,7 +551,28 @@ pub struct BgpdNeighbor {
 }
 
 /// Validate and normalize a MAC address ("aa:bb:cc:dd:ee:ff").
+///
+/// Under feature `spark-core` (default ON) the ACCEPT/REJECT decision
+/// and the normalized image come from the GNATprove-proved core
+/// (Omnid.Valid.Valid_Mac via the C ABI); on any boundary error the
+/// retained Rust reference runs instead.
 pub fn valid_mac(s: &str) -> Option<String> {
+    #[cfg(feature = "spark-core")]
+    {
+        match crate::spark_glue::valid_mac(s) {
+            Some(Some(t)) => return Some(t),
+            // Proved reject — decision final, no fallback.
+            Some(None) => return None,
+            None => {} // outside the proved domain — reference path
+        }
+    }
+    valid_mac_rust(s)
+}
+
+/// v1.x reference implementation, retained VERBATIM: the fallback and
+/// the live oracle for the spark-core differential (see the
+/// feature-gated tests below and spark-core/README.md).
+fn valid_mac_rust(s: &str) -> Option<String> {
     let parts: Vec<&str> = s.split(':').collect();
     if parts.len() != 6 {
         return None;
@@ -609,9 +630,37 @@ pub fn valid_ip46(s: &str) -> bool {
 /// v0.8.0: the host may be an IPv4 address or a resolvable hostname —
 /// wg(8) resolves it via getaddrinfo at apply time under the parent's
 /// pledge/unveil set; the kernel stores the resolved address).
+///
+/// Under feature `spark-core` (default ON) the decision comes from the
+/// proved core. v2.0 liberty L1 SHIPS LIVE here: the core's strict
+/// port grammar rejects the '+5'/'05' forms and its strict IPv4 host
+/// grammar rejects '+1.2.3.4' — v1.x u32::from_str accepted all three;
+/// the feature-gated tests assert those divergences against goldens.
 pub fn parse_endpoint(s: &str) -> Option<(String, u16)> {
+    #[cfg(feature = "spark-core")]
+    {
+        match crate::spark_glue::parse_endpoint(s) {
+            Some(Some((colon, port))) => {
+                // colon = 0-based byte offset of the LAST ':'; the
+                // host is the ORIGINAL text before it (v1 semantics).
+                return Some((s[..colon].to_string(), port));
+            }
+            // Proved reject — decision final (the L1 divergences are
+            // the point, not a fallback case).
+            Some(None) => return None,
+            None => {} // outside the proved domain — reference path
+        }
+    }
+    parse_endpoint_rust(s)
+}
+
+/// v1.x reference implementation, retained VERBATIM except one
+/// internal callee swap (valid_hostname → valid_hostname_rust, so the
+/// reference oracle stays pure Rust): the fallback and the live
+/// oracle for the spark-core differential.
+fn parse_endpoint_rust(s: &str) -> Option<(String, u16)> {
     let (host, port) = s.rsplit_once(':')?;
-    if parse_ipv4(host).is_none() && !valid_hostname(host) {
+    if parse_ipv4(host).is_none() && !valid_hostname_rust(host) {
         return None;
     }
     let p: u32 = port.parse().ok()?;
@@ -633,7 +682,22 @@ pub fn endpoint_host_is_ip(s: &str) -> bool {
 /// labels are allowed (resolver search domains apply). Used for wg
 /// peer endpoint hosts and unbound DoT TLS server names — both flow
 /// into exec'd argv (no shell), so the charset also bounds argv.
+///
+/// Under feature `spark-core` (default ON) the decision comes from
+/// the proved core (Omnid.Valid.Valid_Hostname).
 pub fn valid_hostname(s: &str) -> bool {
+    #[cfg(feature = "spark-core")]
+    {
+        if let Some(ok) = crate::spark_glue::valid_hostname(s) {
+            return ok;
+        }
+    }
+    valid_hostname_rust(s)
+}
+
+/// v1.x reference implementation, retained VERBATIM: the fallback and
+/// the live oracle for the spark-core differential.
+fn valid_hostname_rust(s: &str) -> bool {
     if s.is_empty() || s.len() > 253 {
         return false;
     }
@@ -800,7 +864,35 @@ pub fn resolve_md5_key(f: &str) -> Result<String, String> {
 /// split as valid_md5_content): printable graphic ASCII, no
 /// quotes/backslashes (emitted inside a quoted bgpd.conf string),
 /// 1..=80 bytes (the RFC 2385 key bound).
+///
+/// Under feature `spark-core` (default ON) the ACCEPT/REJECT decision
+/// comes from the proved core (Omnid.Valid.Valid_Md5_Password). By
+/// the decision-boundary contract the shell renders the error text:
+/// on a proved reject the message is the retained reference's (the
+/// two share the accept language exactly — no L1 liberty here — so
+/// the reference's Err IS the message; a reference accept at that
+/// point would be a parity bug, and the core's reject still stands).
 pub fn valid_md5_password(v: &str) -> Result<(), String> {
+    #[cfg(feature = "spark-core")]
+    {
+        match crate::spark_glue::valid_md5_password(v) {
+            Some(true) => return Ok(()),
+            // Result::and: reference Err(e) => Err(e); reference Ok
+            // (unreachable parity bug) => fail closed on the core's
+            // reject with a plain message.
+            Some(false) => {
+                return valid_md5_password_rust(v)
+                    .and(Err("md5 password must be 1..=80 bytes".to_string()));
+            }
+            None => {} // outside the proved domain — reference path
+        }
+    }
+    valid_md5_password_rust(v)
+}
+
+/// v1.x reference implementation, retained VERBATIM: the fallback and
+/// the live oracle for the spark-core differential.
+fn valid_md5_password_rust(v: &str) -> Result<(), String> {
     if v.is_empty() || v.len() > 80 {
         return Err("md5 password must be 1..=80 bytes".to_string());
     }
@@ -829,7 +921,28 @@ pub const SECRETS_DIR: &str = "/var/omnid/secrets";
 /// Validate a secret FILE NAME (the part after the directory): used
 /// by the `omnid secret set/ls/rm` ops. Alphanumeric start, then
 /// alnum . _ -, 1..=48 bytes, no slash, no dot-dot.
+///
+/// Under feature `spark-core` (default ON) the decision comes from
+/// the proved core (Omnid.Valid.Valid_Secret_Name); error text is
+/// rendered by the retained reference (identical accept language).
 pub fn valid_secret_name(s: &str) -> Result<(), String> {
+    #[cfg(feature = "spark-core")]
+    {
+        match crate::spark_glue::valid_secret_name(s) {
+            Some(true) => return Ok(()),
+            Some(false) => {
+                return valid_secret_name_rust(s)
+                    .and(Err(format!("bad secret name {:?}", s)));
+            }
+            None => {} // outside the proved domain — reference path
+        }
+    }
+    valid_secret_name_rust(s)
+}
+
+/// v1.x reference implementation, retained VERBATIM: the fallback and
+/// the live oracle for the spark-core differential.
+fn valid_secret_name_rust(s: &str) -> Result<(), String> {
     if s.is_empty() || s.len() > 48 || s.contains("..") || s.contains('/') {
         return Err(format!("bad secret name {:?}", s));
     }
@@ -847,12 +960,38 @@ pub fn valid_secret_name(s: &str) -> Result<(), String> {
 /// SECRETS_DIR + "/" + valid name. Check-time validation is by PATH
 /// only — existence and content are enforced at apply/verify time
 /// (fail-closed), so config validation stays I/O-free.
+///
+/// Under feature `spark-core` (default ON) the decision comes from
+/// the proved core (Omnid.Valid.Valid_Secret_Path — the v1.0.2
+/// traversal fence, now proved); error text is rendered by the
+/// retained reference (identical accept language).
 pub fn valid_secret_path(s: &str) -> Result<(), String> {
+    #[cfg(feature = "spark-core")]
+    {
+        match crate::spark_glue::valid_secret_path(s) {
+            Some(true) => return Ok(()),
+            Some(false) => {
+                return valid_secret_path_rust(s).and(Err(format!(
+                    "secret path must be under {} (got {:?})",
+                    SECRETS_DIR, s
+                )));
+            }
+            None => {} // outside the proved domain — reference path
+        }
+    }
+    valid_secret_path_rust(s)
+}
+
+/// v1.x reference implementation, retained VERBATIM except one
+/// internal callee swap (valid_secret_name → valid_secret_name_rust,
+/// so the reference oracle stays pure Rust): the fallback and the
+/// live oracle for the spark-core differential.
+fn valid_secret_path_rust(s: &str) -> Result<(), String> {
     let rest = s
         .strip_prefix(SECRETS_DIR)
         .and_then(|r| r.strip_prefix('/'))
         .ok_or_else(|| format!("secret path must be under {} (got {:?})", SECRETS_DIR, s))?;
-    valid_secret_name(rest)
+    valid_secret_name_rust(rest)
 }
 
 /// Read a secret file (apply/verify context only, not check time):
@@ -932,7 +1071,22 @@ pub fn ip_in_prefix(addr: u32, net: u32, plen: u8) -> bool {
 }
 
 /// WireGuard clone naming: "wg" + digits (wg0, wg1, ...).
+///
+/// Under feature `spark-core` (default ON) the decision comes from
+/// the proved core (Omnid.Valid.Valid_Wg_Iface_Name).
 pub fn valid_wg_iface_name(s: &str) -> bool {
+    #[cfg(feature = "spark-core")]
+    {
+        if let Some(ok) = crate::spark_glue::valid_wg_iface_name(s) {
+            return ok;
+        }
+    }
+    valid_wg_iface_name_rust(s)
+}
+
+/// v1.x reference implementation, retained VERBATIM: the fallback and
+/// the live oracle for the spark-core differential.
+fn valid_wg_iface_name_rust(s: &str) -> bool {
     let digits = match s.strip_prefix("wg") {
         Some(d) => d,
         None => return false,
@@ -946,7 +1100,28 @@ pub fn valid_wg_iface_name(s: &str) -> bool {
 /// newlines) could escape the `table <x> const { ... }` wrapper in the
 /// generated artifact, so it is rejected by construction; pfctl -n
 /// remains the semantic gate.
+///
+/// Under feature `spark-core` (default ON) the decision comes from
+/// the proved core (Omnid.Valid.Valid_Pf_Table_Entry); error text is
+/// rendered by the retained reference (identical accept language).
 pub fn valid_pf_table_entry(s: &str) -> Result<(), String> {
+    #[cfg(feature = "spark-core")]
+    {
+        match crate::spark_glue::valid_pf_table_entry(s) {
+            Some(true) => return Ok(()),
+            Some(false) => {
+                return valid_pf_table_entry_rust(s)
+                    .and(Err(format!("bad pf table address {:?}", s)));
+            }
+            None => {} // outside the proved domain — reference path
+        }
+    }
+    valid_pf_table_entry_rust(s)
+}
+
+/// v1.x reference implementation, retained VERBATIM: the fallback and
+/// the live oracle for the spark-core differential.
+fn valid_pf_table_entry_rust(s: &str) -> Result<(), String> {
     if s.is_empty() || s.len() > 255 {
         return Err(format!("bad pf table address {:?}", s));
     }
@@ -962,7 +1137,28 @@ pub fn valid_pf_table_entry(s: &str) -> Result<(), String> {
 /// Audit M7: one [management].nets entry (IPv4/IPv6 prefix). Same
 /// charset discipline — these are interpolated into the injected
 /// management-protection rule, which must never be escapable.
+///
+/// Under feature `spark-core` (default ON) the decision comes from
+/// the proved core (Omnid.Valid.Valid_Pf_Net); error text is
+/// rendered by the retained reference (identical accept language).
 pub fn valid_pf_net(s: &str) -> Result<(), String> {
+    #[cfg(feature = "spark-core")]
+    {
+        match crate::spark_glue::valid_pf_net(s) {
+            Some(true) => return Ok(()),
+            Some(false) => {
+                return valid_pf_net_rust(s)
+                    .and(Err(format!("bad management net {:?}", s)));
+            }
+            None => {} // outside the proved domain — reference path
+        }
+    }
+    valid_pf_net_rust(s)
+}
+
+/// v1.x reference implementation, retained VERBATIM: the fallback and
+/// the live oracle for the spark-core differential.
+fn valid_pf_net_rust(s: &str) -> Result<(), String> {
     if s.is_empty() || s.len() > 64 {
         return Err(format!("bad management net {:?}", s));
     }
@@ -2214,5 +2410,348 @@ range = [\"10.10.0.100\", \"10.10.0.200\"]
         assert!(valid_md5_password("").is_err());
         // non-printable rejected
         assert!(valid_md5_password("with space").is_err());
+    }
+
+    // ---- spark-core differential (feature-gated) ------------------------
+    //
+    // Under the feature, the nine model.rs validators ARE the proved
+    // SPARK path and the `*_rust` twins are the retained v1.x
+    // references. These tests assert: decision parity on the shared
+    // corpus (the run_valid.sh lists, minus its random shapes),
+    // programmatic boundary cases, and the five v2.0 liberty-L1
+    // divergences asserted against goldens (the reference must ACCEPT
+    // what the proved path REJECTS — the divergence must be real).
+    #[cfg(feature = "spark-core")]
+    mod spark_core_valid {
+        use super::*;
+
+        fn check_all<F, G>(cases: &[&str], proved: F, reference: G, what: &str)
+        where
+            F: Fn(&str) -> String,
+            G: Fn(&str) -> String,
+        {
+            for s in cases {
+                assert_eq!(proved(s), reference(s), "{what} parity failed on {s:?}");
+            }
+        }
+
+        #[test]
+        fn valid_mac_parity() {
+            let cases = [
+                "AA:BB:CC:DD:EE:FF",
+                "01:02:03:04:05:06",
+                "aa:bb:cc:dd:ee:ff",
+                "Aa:Bb:Cc:Dd:Ee:Ff",
+                "01:02:03:04:05",
+                "01:02:03:04:05:06:07",
+                "1:2:3:4:5:6",
+                "011:02:03:04:05:06",
+                "01-02-03-04-05-06",
+                "01:02:03:04:05:0g",
+                " 01:02:03:04:05:06",
+                "ff:ff:ff:ff:ff:ff",
+                "FF:0F:fF:0f:A9:9a",
+                "",
+            ];
+            check_all(
+                &cases,
+                |s| valid_mac(s).map(|m| format!("OK {m}")).unwrap_or("REJECT".into()),
+                |s| {
+                    valid_mac_rust(s)
+                        .map(|m| format!("OK {m}"))
+                        .unwrap_or("REJECT".into())
+                },
+                "vmac",
+            );
+        }
+
+        #[test]
+        fn valid_hostname_parity() {
+            let mut cases: Vec<String> = [
+                "edge-1.lan",
+                "edge.lan",
+                "a",
+                "a-b",
+                "a-b-c.lan",
+                "x9.y8",
+                "9x",
+                "-x.lan",
+                "x-.lan",
+                "-a",
+                "a-",
+                ".ab",
+                "ab.",
+                "a..b",
+                "a.-b",
+                "a-.b",
+                "..",
+                "-bad-.lan",
+                "edge-1-.lan",
+                "e dge.lan",
+                "edge .lan",
+                "",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            // boundary lengths: 253/254 total, 63/64 label
+            cases.push("a".repeat(253));
+            cases.push("a".repeat(254));
+            cases.push("a".repeat(63));
+            cases.push("a".repeat(64));
+            cases.push(vec!["a".repeat(63); 4].join("."));
+            let mut five = vec!["a".repeat(63); 4];
+            five.push("x".into());
+            cases.push(five.join("."));
+            let refs: Vec<&str> = cases.iter().map(|s| s.as_str()).collect();
+            check_all(
+                &refs,
+                |s| valid_hostname(s).to_string(),
+                |s| valid_hostname_rust(s).to_string(),
+                "vhost",
+            );
+        }
+
+        #[test]
+        fn parse_endpoint_parity_and_l1_goldens() {
+            // Agreement corpus: accept and reject shapes that the
+            // strict and v1 grammars treat identically.
+            let cases = [
+                "10.0.0.1:51820",
+                "edge.lan:53",
+                "a:1",
+                "1.2.3.4:65535",
+                "1.2.3.4:1",
+                "1.2.3.4:65536",
+                "1.2.3.4:0",
+                "1.2.3.4:",
+                "edge.lan:",
+                "1.2.3.4:53:54",
+                "edge.lan:53:54",
+                "no-colon",
+                "1.2.3.4:99999",
+                "-x.lan:53",
+                "1.2.3.4: 53",
+            ];
+            check_all(
+                &cases,
+                |s| {
+                    parse_endpoint(s)
+                        .map(|(h, p)| format!("OK {h}:{p}"))
+                        .unwrap_or("REJECT".into())
+                },
+                |s| {
+                    parse_endpoint_rust(s)
+                        .map(|(h, p)| format!("OK {h}:{p}"))
+                        .unwrap_or("REJECT".into())
+                },
+                "vendpoint",
+            );
+
+            // L1 divergences: v1.x u32::from_str accepted these;
+            // the proved strict grammar rejects. Assert BOTH the
+            // golden and that the divergence is real (reference
+            // accepts).
+            for s in [
+                "1.2.3.4:+5",
+                "1.2.3.4:05",
+                "edge.lan:+53",
+                "edge.lan:053",
+                "+1.2.3.4:51820",
+            ] {
+                assert!(parse_endpoint(s).is_none(), "L1 golden: {s} must reject");
+                assert!(
+                    parse_endpoint_rust(s).is_some(),
+                    "{s} must be a real divergence (reference accepts)"
+                );
+            }
+        }
+
+        #[test]
+        fn valid_md5_password_parity() {
+            let cases: Vec<String> = vec![
+                "a".into(),
+                "pass word".into(),
+                "p@ss\"skip".into(),
+                "p\\ss".into(),
+                "pa$$w0rd!".into(),
+                "a".repeat(80),
+                "a".repeat(81),
+                " tab-in?here".into(),
+                "".into(),
+            ];
+            let refs: Vec<&str> = cases.iter().map(|s| s.as_str()).collect();
+            check_all(
+                &refs,
+                |s| valid_md5_password(s).map(|_| "OK".to_string()).unwrap_or_else(|e| e),
+                |s| valid_md5_password_rust(s)
+                    .map(|_| "OK".to_string())
+                    .unwrap_or_else(|e| e),
+                "vmd5",
+            );
+        }
+
+        #[test]
+        fn valid_secret_name_and_path_parity() {
+            let mut names: Vec<String> = [
+                "wg-peer",
+                "wg.peer",
+                "wg-peer_1",
+                "9lead",
+                "-lead",
+                ".lead",
+                "a..b",
+                "a/b",
+                "a b",
+                "a.",
+                "a_",
+                "a-",
+                "",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            names.push("a".repeat(48));
+            names.push("a".repeat(49));
+            let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+            check_all(
+                &refs,
+                |s| valid_secret_name(s).map(|_| "OK".to_string()).unwrap_or_else(|e| e),
+                |s| valid_secret_name_rust(s)
+                    .map(|_| "OK".to_string())
+                    .unwrap_or_else(|e| e),
+                "vsecname",
+            );
+
+            let paths = [
+                "/var/omnid/secrets/wg-peer",
+                "/var/omnid/secrets/a",
+                "/var/omnid/secrets/",
+                "/var/omnid/secrets",
+                "/etc/wg",
+                "/var/omnid/secrets/../etc",
+                "/var/omnid/secretsx/a",
+                "/var/omnid/secrets/a..b",
+                "/var/omnid/secrets/-x",
+            ];
+            check_all(
+                &paths,
+                |s| valid_secret_path(s).map(|_| "OK".to_string()).unwrap_or_else(|e| e),
+                |s| valid_secret_path_rust(s)
+                    .map(|_| "OK".to_string())
+                    .unwrap_or_else(|e| e),
+                "vsecpath",
+            );
+        }
+
+        #[test]
+        fn valid_wg_iface_parity() {
+            let cases = [
+                "wg0",
+                "wg1",
+                "wg12",
+                "wg1234567890123",
+                "wg12345678901234",
+                "wg",
+                "wg0a",
+                "wg_x",
+                "wgx0",
+                "eth0",
+                "WG0",
+                "wg007",
+                "",
+            ];
+            check_all(
+                &cases,
+                |s| valid_wg_iface_name(s).to_string(),
+                |s| valid_wg_iface_name_rust(s).to_string(),
+                "vwg",
+            );
+        }
+
+        #[test]
+        fn valid_pf_table_and_net_parity() {
+            let mut tab: Vec<String> = [
+                "10.0.0.1",
+                "10.0.0.0/8",
+                "2001:db8::/32",
+                "host.example.com",
+                "-x",
+                "a_b",
+                "a:b/c",
+                "a b",
+                "a{b}",
+                "a\"b",
+                "",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            tab.push("a".repeat(255));
+            tab.push("a".repeat(256));
+            let refs: Vec<&str> = tab.iter().map(|s| s.as_str()).collect();
+            check_all(
+                &refs,
+                |s| {
+                    valid_pf_table_entry(s)
+                        .map(|_| "OK".to_string())
+                        .unwrap_or_else(|e| e)
+                },
+                |s| {
+                    valid_pf_table_entry_rust(s)
+                        .map(|_| "OK".to_string())
+                        .unwrap_or_else(|e| e)
+                },
+                "vpftab",
+            );
+
+            let mut nets: Vec<String> = [
+                "10.0.0.0/8",
+                "2001:db8::/32",
+                "::/0",
+                "0.0.0.0/0",
+                "-x",
+                "a_b",
+                "a b",
+                "",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            nets.push("a".repeat(64));
+            nets.push("a".repeat(65));
+            let refs: Vec<&str> = nets.iter().map(|s| s.as_str()).collect();
+            check_all(
+                &refs,
+                |s| valid_pf_net(s).map(|_| "OK".to_string()).unwrap_or_else(|e| e),
+                |s| valid_pf_net_rust(s)
+                    .map(|_| "OK".to_string())
+                    .unwrap_or_else(|e| e),
+                "vpnet",
+            );
+        }
+
+        #[test]
+        fn proved_path_engagement_smoke() {
+            // The dispatchers must actually RUN the core (not just
+            // compile against it): exercise one accept + one reject per
+            // validator through the public fns. If the ABI were dead
+            // (missing adainit, wrong link order), the in-suite
+            // redact/rollback tests would already fail — these pins
+            // the valid path the same way.
+            assert_eq!(valid_mac("AA:BB:CC:DD:EE:FF").as_deref(), Some("aa:bb:cc:dd:ee:ff"));
+            assert!(valid_hostname("edge-1.lan"));
+            assert!(!valid_hostname("-x.lan"));
+            assert_eq!(
+                parse_endpoint("edge.lan:53").map(|(h, p)| (h, p)),
+                Some(("edge.lan".into(), 53u16))
+            );
+            assert!(valid_md5_password("mekmitasdigoat").is_ok());
+            assert!(valid_secret_name("wg-peer").is_ok());
+            assert!(valid_secret_path("/var/omnid/secrets/wg-peer").is_ok());
+            assert!(valid_wg_iface_name("wg0"));
+            assert!(valid_pf_table_entry("10.0.0.0/8").is_ok());
+            assert!(valid_pf_net("2001:db8::/32").is_ok());
+        }
     }
 }

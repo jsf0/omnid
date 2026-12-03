@@ -8,6 +8,11 @@
 set -e
 cd "$(dirname "$0")/.."
 
+# BIN: the binary under test — the omnid_core CLI by default; the C-ABI
+# chain test (run_cabi.sh) points this at the Rust-through-C-ABI demo
+# (tests/rust_cabi_demo) so the SAME corpus drives both front doors.
+BIN=${BIN:-./bin/omnid_core}
+
 mkdir -p tests/out
 rustc -O tests/valid_ref.rs -o tests/out/valid_ref 2>/dev/null
 alr -n build >/dev/null
@@ -15,7 +20,7 @@ alr -n build >/dev/null
 PASS=0; FAIL=0
 check_mode() {  # mode then the arg — must MATCH the oracle
     mode=$1; shift
-    a=$(./bin/omnid_core "$mode" "$@")
+    a=$("$BIN" "$mode" "$@")
     b=$(./tests/out/valid_ref "$mode" "$@")
     if [ "$a" = "$b" ]; then
         PASS=$((PASS+1))
@@ -25,7 +30,7 @@ check_mode() {  # mode then the arg — must MATCH the oracle
 }
 check_diverge() {  # mode expected arg — L1 divergence
     mode=$1; expected=$2; shift 2
-    a=$(./bin/omnid_core "$mode" "$@")
+    a=$("$BIN" "$mode" "$@")
     b=$(./tests/out/valid_ref "$mode" "$@")
     if [ "$a" = "$expected" ] && [ "$a" != "$b" ]; then
         PASS=$((PASS+1))

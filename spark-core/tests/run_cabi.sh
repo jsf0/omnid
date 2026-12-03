@@ -69,4 +69,12 @@ for spec in "5 0" "5 4" "5 5" "0 0" "3 18446744073709551615" "1000 9223372036854
     fi
 done
 echo "cabi rbidx probes: $PASS2 pass, $FAIL2 fail"
+
+#  6. The VALID corpus through the C ABI: the same differential as
+#     run_valid.sh, but the binary under test is the Rust main calling
+#     omnid_valid_* through the C ABI (byte-compatible with the CLI
+#     and the verbatim Rust oracle). Drives agreement cases AND the
+#     L1 divergences through the exact interop direction the daemon
+#     uses at runtime.
+BIN=./tests/out/rust_cabi_demo sh tests/run_valid.sh
 [ "$FAIL" -eq 0 ] && [ "$FAIL2" -eq 0 ]

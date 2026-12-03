@@ -248,7 +248,7 @@ package body Omnid.Valid with SPARK_Mode is
 
       --  the host (before the LAST colon)
       declare
-         Host : constant String := S (S'First .. Q - 1);
+         Host : constant String := S (1 .. Q - 1);
       begin
          if not (Omnid.Net.Parse_Ipv4 (Host).Ok
                  or else Valid_Hostname (Host))

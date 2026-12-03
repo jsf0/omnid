@@ -24,6 +24,7 @@
 --  validation-remainder port (PICKUP (b)).
 
 with Omnid.Net;
+with Omnid.Valid;
 
 package Omnid.Model with SPARK_Mode is
 
@@ -90,14 +91,146 @@ package Omnid.Model with SPARK_Mode is
        and then Omnid.Net.Parse_Octet (Image_Decimal'Result)
          = (Ok => True, Value => N);
 
+   --  The decimal image length of an octet value (the same case
+   --  split as Image_Decimal).
+   function Image_Decimal_Len (N : U32) return Natural is
+     (if N <= 9 then 1 elsif N <= 99 then 2 else 3);
+
+   --  The dot positions of the canonical quad image, as UNFOLDABLE
+   --  expression functions: callers exhibit them as concrete
+   --  existential witnesses (the only reliable route — GNATprove
+   --  13.2 discharges position existentials by search, which only
+   --  succeeds in tiny VCs).
+   function Image_Ipv4_Dot1 (V : U32) return Natural is
+     (Image_Decimal_Len (V / 2 ** 24) + 1);
+   function Image_Ipv4_Dot2 (V : U32) return Natural is
+     (Image_Ipv4_Dot1 (V) + 1
+      + Image_Decimal_Len ((V / 2 ** 16) mod 256));
+   function Image_Ipv4_Dot3 (V : U32) return Natural is
+     (Image_Ipv4_Dot2 (V) + 1
+      + Image_Decimal_Len ((V / 2 ** 8) mod 256));
+
+   --  The character at position J of the canonical quad image
+   --  (1-based; J within the image).  The per-position formula lets
+   --  callers derive text equality of equal-VALUE images without
+   --  call-congruence (which does not exist in GNATprove 13.2).
+   function Image_Ipv4_Char (V : U32; J : Natural) return Character is
+     (if J = Image_Ipv4_Dot1 (V) or else J = Image_Ipv4_Dot2 (V)
+            or else J = Image_Ipv4_Dot3 (V)
+      then '.'
+      elsif J < Image_Ipv4_Dot1 (V)
+      then
+        (if V / 2 ** 24 <= 9
+         then Digit_Char (Natural (V / 2 ** 24))
+         elsif V / 2 ** 24 <= 99
+         then (if J = 1
+               then Digit_Char (Natural (V / 2 ** 24 / 10))
+               else Digit_Char (Natural (V / 2 ** 24 mod 10)))
+         else (if J = 1
+               then Digit_Char (Natural (V / 2 ** 24 / 100))
+               elsif J = 2
+               then Digit_Char (Natural (V / 2 ** 24 / 10 mod 10))
+               else Digit_Char (Natural (V / 2 ** 24 mod 10))))
+      elsif J < Image_Ipv4_Dot2 (V)
+      then
+        (if (V / 2 ** 16) mod 256 <= 9
+         then Digit_Char (Natural ((V / 2 ** 16) mod 256))
+         elsif (V / 2 ** 16) mod 256 <= 99
+         then (if J - Image_Ipv4_Dot1 (V) = 1
+               then Digit_Char (Natural ((V / 2 ** 16) mod 256 / 10))
+               else Digit_Char (Natural ((V / 2 ** 16) mod 256 mod 10)))
+         else (if J - Image_Ipv4_Dot1 (V) = 1
+               then Digit_Char (Natural ((V / 2 ** 16) mod 256 / 100))
+               elsif J - Image_Ipv4_Dot1 (V) = 2
+               then Digit_Char
+                      (Natural ((V / 2 ** 16) mod 256 / 10 mod 10))
+               else Digit_Char (Natural ((V / 2 ** 16) mod 256 mod 10))))
+      elsif J < Image_Ipv4_Dot3 (V)
+      then
+        (if (V / 2 ** 8) mod 256 <= 9
+         then Digit_Char (Natural ((V / 2 ** 8) mod 256))
+         elsif (V / 2 ** 8) mod 256 <= 99
+         then (if J - Image_Ipv4_Dot2 (V) = 1
+               then Digit_Char (Natural ((V / 2 ** 8) mod 256 / 10))
+               else Digit_Char (Natural ((V / 2 ** 8) mod 256 mod 10)))
+         else (if J - Image_Ipv4_Dot2 (V) = 1
+               then Digit_Char (Natural ((V / 2 ** 8) mod 256 / 100))
+               elsif J - Image_Ipv4_Dot2 (V) = 2
+               then Digit_Char
+                      (Natural ((V / 2 ** 8) mod 256 / 10 mod 10))
+               else Digit_Char (Natural ((V / 2 ** 8) mod 256 mod 10))))
+      else
+        (if V mod 256 <= 9
+         then Digit_Char (Natural (V mod 256))
+         elsif V mod 256 <= 99
+         then (if J - Image_Ipv4_Dot3 (V) = 1
+               then Digit_Char (Natural (V mod 256 / 10))
+               else Digit_Char (Natural (V mod 256 mod 10)))
+         else (if J - Image_Ipv4_Dot3 (V) = 1
+               then Digit_Char (Natural (V mod 256 / 100))
+               elsif J - Image_Ipv4_Dot3 (V) = 2
+               then Digit_Char (Natural (V mod 256 / 10 mod 10))
+               else Digit_Char (Natural (V mod 256 mod 10)))))
+   with
+     Pre => J >= 1;
+
+   --  The character at port-image digit J (1-based, J <= L).
+   function Image_Port_Char
+     (P : Omnid.Valid.Port_T; L, J : Natural) return Character is
+     (if L = 1
+      then Digit_Char (Natural (P mod 10))
+      elsif L = 2
+      then (if J = 1 then Digit_Char (Natural (P / 10 mod 10))
+            else Digit_Char (Natural (P mod 10)))
+      elsif L = 3
+      then (if J = 1 then Digit_Char (Natural (P / 100 mod 10))
+            elsif J = 2 then Digit_Char (Natural (P / 10 mod 10))
+            else Digit_Char (Natural (P mod 10)))
+      elsif L = 4
+      then (if J = 1 then Digit_Char (Natural (P / 1000 mod 10))
+            elsif J = 2 then Digit_Char (Natural (P / 100 mod 10))
+            elsif J = 3 then Digit_Char (Natural (P / 10 mod 10))
+            else Digit_Char (Natural (P mod 10)))
+      else (if J = 1 then Digit_Char (Natural (P / 10000 mod 10))
+            elsif J = 2 then Digit_Char (Natural (P / 1000 mod 10))
+            elsif J = 3 then Digit_Char (Natural (P / 100 mod 10))
+            elsif J = 4 then Digit_Char (Natural (P / 10 mod 10))
+            else Digit_Char (Natural (P mod 10))))
+   with
+     Pre => J >= 1 and then J <= L and then L <= 5;
+
    --  Canonical dotted-quad image of an IPv4 value: four fields,
    --  no leading zeros, exactly one '.' between fields.  THE L2
-   --  round trip: parsing the image yields the value back.
+   --  round trip: parsing the image yields the value back.  The
+   --  layout is EXPOSED at the dot positions (so callers can
+   --  re-discharge the accept language at their own slice terms
+   --  without call-congruence, which does not exist here).
    function Image_Ipv4 (V : U32) return String
    with
      Post =>
        Image_Ipv4'Result'First = 1
        and then Image_Ipv4'Result'Last in 7 .. Max_Ipv4_Image
+       and then
+       (for all J in Image_Ipv4'Result'Range =>
+          Image_Ipv4'Result (J) in '0' .. '9' | '.')
+       and then Image_Ipv4'Result'Last
+         = Image_Ipv4_Dot3 (V) + Image_Decimal_Len (V mod 256)
+       and then
+       (for all J in Image_Ipv4'Result'Range =>
+          Image_Ipv4'Result (J) = Image_Ipv4_Char (V, J))
+       and then Omnid.Net.Quad_Layout
+                  (Image_Ipv4'Result,
+                   Image_Ipv4_Dot1 (V), Image_Ipv4_Dot2 (V),
+                   Image_Ipv4_Dot3 (V))
+       and then Omnid.Net.Quad_Fields_Ok
+                  (Image_Ipv4'Result,
+                   Image_Ipv4_Dot1 (V), Image_Ipv4_Dot2 (V),
+                   Image_Ipv4_Dot3 (V), Image_Ipv4'Result'Last)
+       and then Omnid.Net.Quad_At
+                  (Image_Ipv4'Result,
+                   Image_Ipv4_Dot1 (V), Image_Ipv4_Dot2 (V),
+                   Image_Ipv4_Dot3 (V), Image_Ipv4'Result'Last)
+         = V
        and then Omnid.Net.Parse_Ipv4 (Image_Ipv4'Result)
          = (Ok => True, Value => V);
 
@@ -194,5 +327,473 @@ package Omnid.Model with SPARK_Mode is
              and then
              Normalize_Prefix (Normalize_Prefix (S).Text)
                = Normalize_Prefix (S));
+
+   ------------------------------------------------------------------
+   --  MAC leaf type (lands with the validation-remainder port,
+   --  W1(b)): the parsed VALUE is 6 octets; the canonical image is
+   --  the 17-byte lowercase colon form; the same three theorems as
+   --  the address leaves (round trip, collapse, idempotence).
+   ------------------------------------------------------------------
+
+   Max_Mac_Image : constant := 17;   --  "xx:xx:xx:xx:xx:xx"
+
+   --  Hex digit value, case-insensitive (the MAC grammar's charset;
+   --  non-hex characters map to 0 — the callers only apply this
+   --  where the layout predicate has already forced a hex digit).
+   function Hex_Val (C : Character) return U32
+   with
+     Post =>
+       (if C in '0' .. '9'
+        then Hex_Val'Result
+             = U32 (Character'Pos (C) - Character'Pos ('0')))
+       and then
+       (if C in 'a' .. 'f'
+        then Hex_Val'Result
+             = U32 (Character'Pos (C) - Character'Pos ('a')) + 10)
+       and then
+       (if C in 'A' .. 'F'
+        then Hex_Val'Result
+             = U32 (Character'Pos (C) - Character'Pos ('A')) + 10)
+       and then
+       (if C not in '0' .. '9' | 'a' .. 'f' | 'A' .. 'F'
+        then Hex_Val'Result = 0)
+       and then Hex_Val'Result <= 15;
+
+   --  The canonical (lowercase) hex digit of a nibble.
+   function Hex_Char (V : U32) return Character
+   with
+     Pre => V <= 15,
+     Post =>
+       (if V <= 9
+        then Hex_Char'Result
+             = Character'Val (Character'Pos ('0') + Natural (V)))
+       and then
+       (if V >= 10
+        then Hex_Char'Result
+             = Character'Val
+                 (Character'Pos ('a') + Natural (V) - 10))
+       and then Hex_Char'Result in '0' .. '9' | 'a' .. 'f'
+       and then Hex_Val (Hex_Char'Result) = V;
+
+   type Mac_T is array (1 .. 6) of U32;   --  each octet 0 .. 255
+
+   type Mac_Value_Result (Ok : Boolean := False) is record
+      case Ok is
+         when True =>
+            Mac : Mac_T;
+         when False =>
+            null;
+      end case;
+   end record;
+
+   --  model.rs valid_mac, TYPED: Ok is exactly the MAC accept
+   --  language (both directions), and the value is pinned positionally
+   --  to the six hex pairs.
+   function Parse_Mac (S : String) return Mac_Value_Result
+   with
+     Pre => S'First >= 1
+            and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1,
+     Post =>
+       Parse_Mac'Result.Ok = Omnid.Valid.Mac_Layout (S)
+       and then
+       (if Parse_Mac'Result.Ok
+        then
+          (for all K in 1 .. 6 =>
+             Parse_Mac'Result.Mac (K)
+               = 16 * Hex_Val (S (S'First + 3 * (K - 1)))
+                 + Hex_Val (S (S'First + 3 * (K - 1) + 1)))
+          and then
+          (for all K in 1 .. 6 => Parse_Mac'Result.Mac (K) <= 255));
+
+   function Image_Mac (M : Mac_T) return String
+   with
+     Pre => (for all K in 1 .. 6 => M (K) <= 255),
+     Post =>
+       Image_Mac'Result'First = 1
+       and then Image_Mac'Result'Last = Max_Mac_Image
+       and then
+       (for all J in 1 .. Max_Mac_Image =>
+          (if J in 3 | 6 | 9 | 12 | 15
+           then Image_Mac'Result (J) = ':'))
+       and then
+       (for all J in 1 .. Max_Mac_Image =>
+          (if J in 1 | 4 | 7 | 10 | 13 | 16
+           then Image_Mac'Result (J)
+                = Hex_Char (M ((J + 2) / 3) / 16)))
+       and then
+       (for all J in 1 .. Max_Mac_Image =>
+          (if J in 2 | 5 | 8 | 11 | 14 | 17
+           then Image_Mac'Result (J)
+                = Hex_Char (M ((J + 2) / 3) mod 16)))
+       and then Omnid.Valid.Mac_Layout (Image_Mac'Result)
+       and then Omnid.Valid.Valid_Mac (Image_Mac'Result).Ok
+       and then Parse_Mac (Image_Mac'Result).Ok
+       and then Parse_Mac (Image_Mac'Result).Mac = M
+       and then
+       (for all K in Image_Mac'Result'Range =>
+          Image_Mac'Result (K) not in 'A' .. 'F');
+
+   --  The MAC key normalizer (the store's map-key form): the key is
+   --  the image of the parsed VALUE, never of the input text —
+   --  "AA:BB:.." and "aa:bb:.." collapse to one key.
+   function Normalize_Mac (S : String) return Key_Result
+   with
+     Pre => S'First >= 1
+            and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1,
+     Post =>
+       (if Normalize_Mac'Result.Ok
+        then Normalize_Mac'Result.Len = Max_Mac_Image
+             and then Omnid.Valid.Valid_Mac (S).Ok
+             and then Normalize_Mac'Result.Text
+               = Image_Mac (Parse_Mac (S).Mac)
+             and then
+             (for all J in 1 .. Max_Mac_Image =>
+                (if J in 3 | 6 | 9 | 12 | 15
+                 then Normalize_Mac'Result.Text (J) = ':'))
+             and then
+             (for all J in 1 .. Max_Mac_Image =>
+                (if J in 1 | 4 | 7 | 10 | 13 | 16
+                 then Normalize_Mac'Result.Text (J)
+                      = Hex_Char
+                          (Parse_Mac (S).Mac ((J + 2) / 3) / 16)))
+             and then
+             (for all J in 1 .. Max_Mac_Image =>
+                (if J in 2 | 5 | 8 | 11 | 14 | 17
+                 then Normalize_Mac'Result.Text (J)
+                      = Hex_Char
+                          (Parse_Mac (S).Mac ((J + 2) / 3)
+                           mod 16)))
+             and then Parse_Mac (Normalize_Mac'Result.Text).Ok
+             and then Parse_Mac (Normalize_Mac'Result.Text).Mac
+               = Parse_Mac (S).Mac)
+       and then
+       (if not Normalize_Mac'Result.Ok
+        then not Omnid.Valid.Valid_Mac (S).Ok);
+
+   procedure Lemma_Normalize_Idempotent_Mac (S : String)
+   with
+     Ghost,
+     Pre => S'First >= 1
+            and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1,
+     Post =>
+       (if Normalize_Mac (S).Ok
+        then Normalize_Mac (Normalize_Mac (S).Text).Ok
+             and then
+             Normalize_Mac (Normalize_Mac (S).Text)
+               = Normalize_Mac (S));
+
+   ------------------------------------------------------------------
+   --  Endpoint leaf type: the typed "host:port".  The host is an
+   --  IPv4 VALUE or a hostname text (kept verbatim — v1 semantics:
+   --  the daemon renders the configured text); the port is a value.
+   --  The Kind is DERIVED (ip-parseability), exactly as v1 derives
+   --  it, so a name-kind value whose text parses as IPv4 is not in
+   --  the imageable domain (Image_Endpoint's Pre excludes it).
+   ------------------------------------------------------------------
+
+   Max_Hostname     : constant := 253;
+   Max_Port_Image   : constant := 5;
+   Max_Endpoint_Key : constant := Max_Hostname + 1 + Max_Port_Image;
+
+   type Host_Kind_T is (Host_Ip4, Host_Name);
+
+   --  The typed endpoint VALUE is this flat record (the proven
+   --  Key_Result pattern; do NOT wrap it in a record with a
+   --  discriminant-constrained COMPONENT — GNAT 13.2 miscompiles
+   --  returns of that shape: runtime SIGSEGV in the caller; the
+   --  miscompile was bisected live via temporary debug modes).
+   type Endpoint_Result (Ok       : Boolean := False;
+                         Kind     : Host_Kind_T := Host_Ip4;
+                         Name_Len : Natural := 0) is
+   record
+      case Ok is
+         when True =>
+            Port : Omnid.Valid.Port_T;           --  always meaningful
+            Addr : U32;                          --  Kind = Host_Ip4
+            Name : String (1 .. Name_Len);       --  Kind = Host_Name
+         when False =>
+            null;
+      end case;
+   end record;
+
+   --  Canonical decimal image of a port value (1 .. 65535): no
+   --  leading zeros, first digit nonzero — the strict port grammar.
+   function Image_Port (P : Omnid.Valid.Port_T) return String
+   with
+     Post =>
+       Image_Port'Result'First = 1
+       and then Image_Port'Result'Last in 1 .. 5
+       and then
+       (for all J in Image_Port'Result'Range =>
+          Image_Port'Result (J) in '0' .. '9')
+       and then Image_Port'Result (1) in '1' .. '9'
+       and then
+       (for all J in Image_Port'Result'Range =>
+          Image_Port'Result (J)
+            = Image_Port_Char (P, Image_Port'Result'Last, J))
+       and then Omnid.Valid.Port_Layout (Image_Port'Result)
+       and then Omnid.Valid.Parse_Port (Image_Port'Result).Ok
+       and then Omnid.Valid.Parse_Port (Image_Port'Result).Value
+         = U32 (P);
+
+   --  Small-context transfer lemmas (component-based Pres; callers
+   --  pass CALL TERMS as actuals so the Pres discharge directly
+   --  from the callee Posts — no call-congruence anywhere).
+   procedure Lemma_Port_Tail_Facts
+     (S : String; Q : Natural; Img : String;
+      P : Omnid.Valid.Port_T)
+   with
+     Ghost,
+     Pre =>
+       S'First = 1
+       and then S'Last <= Omnid.Net.Max_Input
+       and then S'Last >= 1
+       and then Q in 1 .. S'Last - 1
+       and then Img'First = 1
+       and then Img'Last = S'Last - Q
+       and then Img'Last <= Max_Port_Image
+       and then
+       (for all K in Img'Range => S (Q + K) = Img (K))
+       and then Omnid.Valid.Port_Layout (Img)
+       and then Omnid.Valid.Parse_Port (Img).Value = U32 (P),
+     Post =>
+       Omnid.Valid.Port_Layout (S (Q + 1 .. S'Last))
+       and then
+       Omnid.Valid.Parse_Port (S (Q + 1 .. S'Last)).Value = U32 (P);
+
+   procedure Lemma_Hostname_At_Slice
+     (S : String; Q : Natural; B : String)
+   with
+     Ghost,
+     Pre =>
+       S'First = 1
+       and then S'Last <= Omnid.Net.Max_Input
+       and then Q in 1 .. S'Last
+       and then B'First = 1
+       and then B'Last = Q - 1
+       and then B'Last <= Max_Hostname
+       and then
+       (for all K in B'Range => S (K) = B (K))
+       and then Omnid.Valid.Valid_Hostname (B),
+     Post => Omnid.Valid.Valid_Hostname (S (1 .. Q - 1));
+
+   procedure Lemma_Not_Ip4_At_Slice
+     (S : String; Q : Natural; B : String)
+   with
+     Ghost,
+     Pre =>
+       S'First = 1
+       and then S'Last <= Omnid.Net.Max_Input
+       and then Q in 1 .. S'Last
+       and then B'First = 1
+       and then B'Last = Q - 1
+       and then B'Last <= Omnid.Net.Max_Input
+       and then
+       (for all K in B'Range => S (K) = B (K))
+       and then not Omnid.Net.Parse_Ipv4 (B).Ok,
+     Post => not Omnid.Net.Parse_Ipv4 (S (1 .. Q - 1)).Ok;
+
+   --  Post-instantiation helpers for the idempotence lemmas: the
+   --  second-round Normalize_* facts, in a minimal context.
+   --  Component accesses are explicitly Ok-guarded (discriminant
+   --  checks are not discharged by conjunct order alone).
+   procedure Lemma_Normalize_Mac_Image (S : String)
+   with
+     Ghost,
+     Pre => S'First >= 1
+            and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1
+            and then Omnid.Valid.Valid_Mac (S).Ok,
+     Post =>
+       Normalize_Mac (S).Ok
+       and then
+       (if Normalize_Mac (S).Ok
+        then Normalize_Mac (S).Text
+             = Image_Mac (Parse_Mac (S).Mac));
+
+   procedure Lemma_Normalize_Endpoint_Image (S : String)
+   with
+     Ghost,
+     Pre => S'First = 1
+            and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1
+            and then Omnid.Valid.Parse_Endpoint (S).Ok,
+     Post =>
+       Normalize_Endpoint (S).Ok
+       and then
+       (if Normalize_Endpoint (S).Ok
+        then Normalize_Endpoint (S).Len
+             = Image_Endpoint (Parse_Endpoint (S)).Len
+             and then Normalize_Endpoint (S).Text
+             = Image_Endpoint (Parse_Endpoint (S)).Text);
+
+   --  model.rs parse_endpoint, TYPED: Ok is exactly the v2.0 strict
+   --  accept language (both directions); on accept the port value,
+   --  the host kind, the IPv4 value (ip hosts) and the host text
+   --  (name hosts) are all pinned.
+   function Parse_Endpoint (S : String) return Endpoint_Result
+   with
+     Pre => S'First = 1
+            and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1,
+     Post =>
+       Parse_Endpoint'Result.Ok = Omnid.Valid.Parse_Endpoint (S).Ok
+       and then
+       (if Parse_Endpoint'Result.Ok
+        then
+          Parse_Endpoint'Result.Port
+            = Omnid.Valid.Parse_Endpoint (S).Port
+          and then
+          (Parse_Endpoint'Result.Kind = Host_Ip4)
+            = Omnid.Net.Parse_Ipv4
+                (S (1
+                    .. Omnid.Valid.Parse_Endpoint (S).Colon - 1)).Ok
+          and then
+          (if Parse_Endpoint'Result.Kind = Host_Name
+           then Parse_Endpoint'Result.Name_Len
+                  = Natural (Omnid.Valid.Parse_Endpoint (S).Colon
+                             - S'First))
+          and then
+          (if Parse_Endpoint'Result.Kind = Host_Ip4
+           then Parse_Endpoint'Result.Name_Len = 0)
+          and then
+          (if Parse_Endpoint'Result.Kind = Host_Name
+           then Parse_Endpoint'Result.Name_Len <= Max_Hostname
+                and then Parse_Endpoint'Result.Addr = 0
+                and then Omnid.Valid.Valid_Hostname
+                             (Parse_Endpoint'Result.Name)
+                and then not Omnid.Net.Parse_Ipv4
+                               (Parse_Endpoint'Result.Name).Ok)
+          and then
+          (case Parse_Endpoint'Result.Kind is
+              when Host_Ip4 =>
+                Omnid.Net.Parse_Ipv4
+                  (S (1
+                      .. Omnid.Valid.Parse_Endpoint (S).Colon - 1)).Ok
+                and then Parse_Endpoint'Result.Addr
+                  = Omnid.Net.Parse_Ipv4
+                      (S (1
+                          .. Omnid.Valid.Parse_Endpoint (S).Colon
+                          - 1)).Value,
+              when Host_Name =>
+                Omnid.Valid.Valid_Hostname
+                  (S (1
+                      .. Omnid.Valid.Parse_Endpoint (S).Colon - 1))
+                and then Parse_Endpoint'Result.Name
+                  = S (1
+                       .. Omnid.Valid.Parse_Endpoint (S).Colon - 1)));
+
+   --  The host-part length of an endpoint value (the image's
+   --  host field end).
+   function Endpoint_Host_Last (E : Endpoint_Result) return Natural is
+     ((case E.Kind is
+         when Host_Ip4 => Image_Ipv4 (E.Addr)'Last,
+         when Host_Name => E.Name_Len))
+   with
+     Pre => E.Ok;
+
+   --  The canonical endpoint image (the store's key form).  Domain:
+   --  name-kind hosts must be hostname-valid AND not IPv4-parseable
+   --  (the Kind is derived at parse time, so it is derived here
+   --  too — the image re-parses to the SAME kind).
+   function Image_Endpoint (E : Endpoint_Result) return Key_Result
+   with
+     Pre =>
+       E.Ok
+       and then
+       (if E.Kind = Host_Ip4 then E.Name_Len = 0)
+       and then
+       (if E.Kind = Host_Name
+        then E.Name_Len in 1 .. Max_Hostname
+             and then E.Addr = 0
+             and then Omnid.Valid.Valid_Hostname (E.Name)
+             and then not Omnid.Net.Parse_Ipv4 (E.Name).Ok),
+     Post =>
+       Image_Endpoint'Result.Ok
+       and then Image_Endpoint'Result.Len
+         = Endpoint_Host_Last (E) + 1
+           + Image_Port (E.Port)'Last
+       and then Image_Endpoint'Result.Len <= Max_Endpoint_Key
+       and then Image_Endpoint'Result.Text'Last
+         = Image_Endpoint'Result.Len
+       and then
+       (for all J in 1 .. Image_Endpoint'Result.Len =>
+          Image_Endpoint'Result.Text (J)
+            = (if J = Endpoint_Host_Last (E) + 1
+               then ':'
+               elsif J <= Endpoint_Host_Last (E)
+               then (case E.Kind is
+                        when Host_Ip4 =>
+                          Image_Ipv4_Char (E.Addr, J),
+                        when Host_Name => E.Name (J))
+               else Image_Port_Char
+                      (E.Port, Image_Port (E.Port)'Last,
+                       J - (Endpoint_Host_Last (E) + 1))))
+       and then Omnid.Valid.Parse_Endpoint
+         (Image_Endpoint'Result.Text).Ok
+       and then Parse_Endpoint (Image_Endpoint'Result.Text).Ok
+       and then Parse_Endpoint (Image_Endpoint'Result.Text) = E;
+
+   --  The endpoint key normalizer: the key is the image of the
+   --  parsed VALUE (for the strict v2.0 language the accept text is
+   --  already canonical, so the key equals the input text — the
+   --  differential asserts that on the corpus; the theorem is
+   --  value-keyed regardless).
+   function Normalize_Endpoint (S : String) return Key_Result
+   with
+     Pre => S'First = 1
+            and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1,
+     Post =>
+       (if Normalize_Endpoint'Result.Ok
+        then Normalize_Endpoint'Result.Len <= Max_Endpoint_Key
+             and then Normalize_Endpoint'Result.Len
+               = Image_Endpoint (Parse_Endpoint (S)).Len
+             and then Omnid.Valid.Parse_Endpoint (S).Ok
+             and then Normalize_Endpoint'Result.Text
+               = Image_Endpoint (Parse_Endpoint (S)).Text
+             and then
+             (for all J in 1 .. Normalize_Endpoint'Result.Len =>
+                Normalize_Endpoint'Result.Text (J)
+                  = (if J
+                     = Endpoint_Host_Last (Parse_Endpoint (S)) + 1
+                     then ':'
+                     elsif J
+                     <= Endpoint_Host_Last (Parse_Endpoint (S))
+                     then (case Parse_Endpoint (S).Kind is
+                              when Host_Ip4 =>
+                                Image_Ipv4_Char
+                                  (Parse_Endpoint (S).Addr, J),
+                              when Host_Name =>
+                                Parse_Endpoint (S).Name (J))
+                     else Image_Port_Char
+                            (Parse_Endpoint (S).Port,
+                             Image_Port (Parse_Endpoint (S).Port)'Last,
+                             J
+                             - (Endpoint_Host_Last
+                                  (Parse_Endpoint (S))
+                                + 1))))
+             and then Parse_Endpoint (Normalize_Endpoint'Result.Text).Ok
+             and then Parse_Endpoint (Normalize_Endpoint'Result.Text)
+               = Parse_Endpoint (S))
+       and then
+       (if not Normalize_Endpoint'Result.Ok
+        then not Omnid.Valid.Parse_Endpoint (S).Ok);
+
+   procedure Lemma_Normalize_Idempotent_Endpoint (S : String)
+   with
+     Ghost,
+     Pre => S'First = 1
+            and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1,
+     Post =>
+       (if Normalize_Endpoint (S).Ok
+        then Normalize_Endpoint (Normalize_Endpoint (S).Text).Ok
+             and then
+             Normalize_Endpoint (Normalize_Endpoint (S).Text)
+               = Normalize_Endpoint (S));
 
 end Omnid.Model;

@@ -263,6 +263,45 @@ procedure Omnid_Core is
       end if;
    end Do_Vmac;
 
+   --  Model leaf-type modes (byte-compatible with the valid_ref
+   --  oracle's vmac where they overlap):
+   --    imgmac <s>   -> "OK <image of the PARSED BYTES>" | "REJECT"
+   --    normmac <s>  -> "OK <canonical key>" | "REJECT"
+   --    normendp <s> -> "OK <canonical key>" | "REJECT"
+   procedure Do_Imgmac is
+      R : constant Omnid.Model.Mac_Value_Result :=
+            Omnid.Model.Parse_Mac (Ada.Command_Line.Argument (2));
+   begin
+      if R.Ok then
+         Ada.Text_IO.Put_Line ("OK " & Omnid.Model.Image_Mac (R.Mac));
+      else
+         Ada.Text_IO.Put_Line ("REJECT");
+      end if;
+   end Do_Imgmac;
+
+   procedure Do_Normmac is
+      R : constant Omnid.Model.Key_Result :=
+            Omnid.Model.Normalize_Mac (Ada.Command_Line.Argument (2));
+   begin
+      if R.Ok then
+         Ada.Text_IO.Put_Line ("OK " & R.Text);
+      else
+         Ada.Text_IO.Put_Line ("REJECT");
+      end if;
+   end Do_Normmac;
+
+   procedure Do_Normendp is
+      R : constant Omnid.Model.Key_Result :=
+            Omnid.Model.Normalize_Endpoint
+              (Ada.Command_Line.Argument (2));
+   begin
+      if R.Ok then
+         Ada.Text_IO.Put_Line ("OK " & R.Text);
+      else
+         Ada.Text_IO.Put_Line ("REJECT");
+      end if;
+   end Do_Normendp;
+
    procedure Do_Boolean_Mode
      (B : Boolean; Extra : String := "") is
    begin
@@ -306,6 +345,12 @@ begin
       Do_Normpfx;
    elsif Mode = "vmac" then
       Do_Vmac;
+   elsif Mode = "imgmac" then
+      Do_Imgmac;
+   elsif Mode = "normmac" then
+      Do_Normmac;
+   elsif Mode = "normendp" then
+      Do_Normendp;
    elsif Mode = "vendpoint" then
       Do_Vendpoint;
    elsif Mode = "vhost" then

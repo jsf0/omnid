@@ -112,5 +112,103 @@ while [ $i -lt 25 ]; do
     i=$((i + 1))
 done
 
+# --- MAC leaf type: the typed value's image (imgmac, bytes->text),
+#     the normalized key (normmac) and the verbatim Rust valid_mac
+#     must agree byte-for-byte; normalization is a fixed point.
+rustc -O tests/valid_ref.rs -o tests/out/valid_ref 2>/dev/null
+check_mac() {
+    s=$1
+    a=$(./bin/omnid_core imgmac "$s")
+    b=$(./tests/out/valid_ref vmac "$s")
+    c=$(./bin/omnid_core normmac "$s")
+    fp=OK
+    case "$a" in
+        "OK "*)
+            r=$(./bin/omnid_core normmac "${a#OK }")
+            [ "$r" = "$a" ] || fp=BAD;;
+    esac
+    if [ "$a" = "$b" ] && [ "$c" = "$b" ] && [ "$fp" = "OK" ]; then
+        PASS=$((PASS+1))
+    else
+        FAIL=$((FAIL+1))
+        echo "  FAIL(mac): $s img='$a' norm='$c' rust='$b' fp=$fp"
+    fi
+}
+for s in AA:BB:CC:DD:EE:FF 01:02:03:04:05:06 aa:bb:cc:dd:ee:ff \
+         Aa:Bb:Cc:Dd:Ee:Ff 01:02:03:04:05 01:02:03:04:05:06:07 \
+         1:2:3:4:5:6 011:02:03:04:05:06 01-02-03-04-05-06 \
+         01:02:03:04:05:0g " 01:02:03:04:05:06" 01:02:03:04:05:06 \
+         ff:ff:ff:ff:ff:ff FF:0F:fF:0f:A9:9a "0:0:0:0:0:0" ""; do
+    check_mac "$s"
+done
+i=0
+while [ $i -lt 15 ]; do
+    m=$(python3 -c 'import random; print(":".join("{:02x}".format(random.randint(0,255)) for _ in range(6)))')
+    check_mac "$m"
+    i=$((i + 1))
+done
+
+# --- endpoint leaf type: the canonical key (normendp) against the
+#     verbatim parse_endpoint.  On the strict accept language the
+#     key IS the input text (v1 keeps hostnames verbatim; the
+#     strict IPv4/port grammar is already canonical); on reject
+#     both reject.  Normalization is a fixed point on accepts.
+check_endp() {
+    s=$1
+    a=$(./bin/omnid_core normendp "$s")
+    b=$(./tests/out/valid_ref vendpoint "$s")
+    fp=OK
+    case "$a" in
+        "OK "*)
+            r=$(./bin/omnid_core normendp "${a#OK }")
+            [ "$r" = "$a" ] || fp=BAD;;
+    esac
+    if [ "$b" = "REJECT" ]; then
+        if [ "$a" = "REJECT" ] && [ "$fp" = "OK" ]; then
+            PASS=$((PASS+1))
+        else
+            FAIL=$((FAIL+1))
+            echo "  FAIL(endp): $s ada='$a' rust='$b' fp=$fp"
+        fi
+    else
+        if [ "$a" = "OK $s" ] && [ "$fp" = "OK" ]; then
+            PASS=$((PASS+1))
+        else
+            FAIL=$((FAIL+1))
+            echo "  FAIL(endp): $s ada='$a' rust='$b' want='OK $s' fp=$fp"
+        fi
+    fi
+}
+for s in 10.0.0.1:51820 edge.lan:53 a:1 1.2.3.4:65535 1.2.3.4:1 \
+         1.2.3.4:65536 1.2.3.4:0 1.2.3.4: edge.lan: \
+         1.2.3.4:53:54 edge.lan:53:54 no-colon 1.2.3.4:99999 \
+         "-x.lan:53" "1.2.3.4: 53" EDGE.LAN:53 edge-1.LAN:443 \
+         9.99.109.254:8080 "edge-1.lan:53" "a-b.c-d.e:1"; do
+    check_endp "$s"
+done
+#  L1 divergences (the strict grammar, now through the TYPED path):
+#  the oracle ACCEPTS, the proved core REJECTS.
+for s in 1.2.3.4:+5 1.2.3.4:05 edge.lan:+53 edge.lan:053 \
+         +1.2.3.4:51820; do
+    a=$(./bin/omnid_core normendp "$s")
+    b=$(./tests/out/valid_ref vendpoint "$s")
+    if [ "$a" = "REJECT" ] && [ "$b" != "REJECT" ]; then
+        PASS=$((PASS+1))
+    else
+        FAIL=$((FAIL+1))
+        echo "  FAIL(endp diverge): $s ada='$a' rust='$b'"
+    fi
+done
+#  random valid endpoints (agreement + fixed point)
+i=0
+while [ $i -lt 20 ]; do
+    h=$(python3 -c 'import random,string
+labels=["".join(random.choices(string.ascii_lowercase+string.digits+"-",k=random.randint(1,8))) for _ in range(random.randint(1,3))]
+print(".".join(l.strip("-") or "x" for l in labels))')
+    p=$(python3 -c 'import random; print(random.randint(1,65535))')
+    check_endp "$h:$p"
+    i=$((i + 1))
+done
+
 echo "model differential (+L1 divergences + fixed points): $PASS pass, $FAIL fail"
 [ "$FAIL" -eq 0 ]

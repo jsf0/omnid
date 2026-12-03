@@ -309,7 +309,11 @@ package Omnid.Valid with SPARK_Mode is
 
    function Parse_Endpoint (S : String) return Endpoint_Result
    with
-     Pre => S'First >= 1
+     --  1-based only: every caller (C-ABI buffers, argv, the
+     --  Model layer) is 1-based, and the literal-1 slice terms in
+     --  the Post are what callers can actually instantiate (the
+     --  S'First spelling of the same slice does not transfer).
+     Pre => S'First = 1
             and then S'Last <= Max_Input
             and then S'Last >= S'First - 1,
      Post =>
@@ -322,10 +326,10 @@ package Omnid.Valid with SPARK_Mode is
              S (K) /= ':')
           and then
           (Omnid.Net.Parse_Ipv4
-               (S (S'First .. Parse_Endpoint'Result.Colon - 1)).Ok
+               (S (1 .. Parse_Endpoint'Result.Colon - 1)).Ok
            or else
            Hostname_Ok
-             (S (S'First .. Parse_Endpoint'Result.Colon - 1)))
+             (S (1 .. Parse_Endpoint'Result.Colon - 1)))
           and then
           Port_Layout
             (S (Parse_Endpoint'Result.Colon + 1 .. S'Last))
@@ -342,9 +346,9 @@ package Omnid.Valid with SPARK_Mode is
         then (for all Q in S'Range =>
                 (if S (Q) = ':'
                  then not
-                      (Omnid.Net.Parse_Ipv4 (S (S'First .. Q - 1)).Ok
+                      (Omnid.Net.Parse_Ipv4 (S (1 .. Q - 1)).Ok
                        or else
-                       Hostname_Ok (S (S'First .. Q - 1)))
+                       Hostname_Ok (S (1 .. Q - 1)))
                       or else
                       not Port_Layout (S (Q + 1 .. S'Last)))));
 

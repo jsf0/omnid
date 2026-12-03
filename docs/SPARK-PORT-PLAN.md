@@ -14,9 +14,20 @@
    (a) W1 model-types port — **address-leaf slice DONE (Omnid.Model,
        liberty L2 landed: round trip Parse(Image(V))=V, collapse,
        idempotence, all proved; Net upgraded to functional Gold
-       layout contracts).  REMAINING: composite records (keyed by
-       the canonical forms — pairs with the TOML-semantics work),
-       Endpoint/Mac leaf types (with (b)).**
+       layout contracts).  ENDPOINT/MAC LEAF TYPES DONE: typed
+       Mac (Parse_Mac/Image_Mac/Normalize_Mac) + Endpoint
+       (Parse_Endpoint/Image_Port/Image_Endpoint/Normalize_Endpoint)
+       with round trip, collapse and idempotence all proved at
+       level 3/120 (2704 checks, 0 unproved) — the endpoint text
+       equality is derived per-position via expression-function
+       char formulas (Image_Ipv4_Char/Image_Port_Char mirroring
+       the image aggregates) + small-context component-based
+       transfer lemmas (Lemma_Port_Tail_Facts/Hostname/Not_Ip4);
+       Endpoint_Result is the FLAT Key_Result shape (GNAT 13.2
+       miscompiles returns of records with discriminant-constrained
+       components).  268/268 model differential incl. fixed points
+       + L1 divergences.  REMAINING: composite records (keyed by
+       the canonical forms — pairs with the TOML-semantics work).**
    (b) validation remainder — **DONE, LIVE (Omnid.Valid + W1(b)
        wiring landed, v1.2.0): the nine validators (valid_mac/
        valid_hostname/parse_endpoint/valid_md5_password/

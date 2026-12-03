@@ -1312,7 +1312,8 @@ package Omnid.Model with SPARK_Mode is
          S'Last <= Max_Fqdn_Len
          and then S (S'First) /= '.'
          and then S (S'Last) /= '.'
-         and then (for some K in S'Range => S (K) = '.'))
+         and then (for some K in S'Range => S (K) = '.')
+       else False)
       and then
       (for all K in S'Range =>
          S (K) in 'a' .. 'z' or else S (K) in 'A' .. 'Z'
@@ -1393,5 +1394,145 @@ package Omnid.Model with SPARK_Mode is
        (for all I in 1 .. Max_Ub_Records =>
           Rec_Name_Lens (I) <= Max_Fqdn_Len
           and then Rec_Addr_Lens (I) <= Max_Ipv4_Image);
+
+   ----------------------------------------------------------------
+   --  The bgpd header + networks + raw-policy slice (TOML-
+   --  semantics): the [bgpd] section of Config::check (model.rs
+   --  @ 1410-1498) minus the NEIGHBORS loop — router_id (strict
+   --  IPv4), local_as (nonzero), the originated networks (strict
+   --  prefixes), and the v0.11 raw policy surface
+   --  (bgpd_raw_line_check): the shared lexeme discipline
+   --  (raw_line_lexeme: 1..512 bytes, printable ASCII + space
+   --  only — which also excludes embedded newlines and tabs —
+   --  no '#'/-'-leading lines, the md5sig keyword banned because
+   --  TCP-MD5 secrets travel via the secret store only), rules
+   --  headed allow|deny|match (bgpd.conf(5) FILTER), defines not
+   --  headed by the typed-owned tokens.  `bgpd -n` remains the
+   --  semantic gate; this is the load-time front line (audit M9).
+   --  The NEIGHBORS composite (valid_ip46 — the std Ipv6Addr
+   --  parser leaf) is the next slice; this oracle block carries
+   --  the verbatim neighbors loop, driven empty here.
+   ----------------------------------------------------------------
+
+   Max_Bgpd_Line : constant := 512;
+   --  the exact raw_line_lexeme rule (1..=512 bytes)
+
+   Max_Bgpd_Networks : constant := 64;
+   Max_Bgpd_Defines  : constant := 32;
+   Max_Bgpd_Rules    : constant := 64;
+   --  Model bounds; the Rust Vecs are unbounded — more is
+   --  REJECTED by the typed layer (recorded bounds, asserted in
+   --  the differential corpus).
+
+   subtype Bgpd_Net_Count_T is Natural range 0 .. Max_Bgpd_Networks;
+   subtype Bgpd_Def_Count_T is Natural range 0 .. Max_Bgpd_Defines;
+   subtype Bgpd_Rule_Count_T is Natural range 0 .. Max_Bgpd_Rules;
+
+   type Bgpd_Net_Text_Array is
+     array (1 .. Max_Bgpd_Networks) of String (1 .. Max_Prefix_Key);
+   type Bgpd_Net_Len_Array is
+     array (1 .. Max_Bgpd_Networks) of Natural range 0 .. Max_Prefix_Key;
+
+   type Bgpd_Line_Array is
+     array (1 .. Max_Bgpd_Rules) of String (1 .. Max_Bgpd_Line);
+   type Bgpd_Line_Len_Array is
+     array (1 .. Max_Bgpd_Rules) of Natural range 0 .. Max_Bgpd_Line;
+
+   Md5sig : constant String := "md5sig";
+
+   --  The raw-line lexeme, mirrored exactly: length 1..512,
+   --  printable ASCII or space (this rejects embedded newlines
+   --  and tabs by construction — which is also why the
+   --  space-based token scan below is exact: tabs never survive
+   --  the lexeme), no '#'/- leading byte, no "md5sig"
+   --  occurrence.
+   function Valid_Raw_Line (S : String) return Boolean is
+     ((if S'Last >= 1 then
+         S'Last <= Max_Bgpd_Line
+         and then S (S'First) /= '#'
+         and then S (S'First) /= '-'
+       else False)
+      and then
+      (for all K in S'Range =>
+         S (K) in '!' .. '~' or else S (K) = ' ')
+      and then
+      not (for some I in 1 .. S'Last - 5 =>
+              (for all K in 0 .. 5 => S (I + K) = Md5sig (1 + K))))
+   with
+     Pre => S'First = 1 and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1;
+
+   --  The first whitespace-delimited token equals W (W is always
+   --  a 1-based literal at the call sites).  Skolem-free: the
+   --  leading-spaces conjunct pins I to the FIRST non-space.
+   function First_Token_Is (S : String; W : String) return Boolean is
+     ((for some I in S'Range =>
+         S (I) /= ' '
+         and then (for all J in S'First .. I - 1 => S (J) = ' ')
+         and then I + W'Length - 1 <= S'Last
+         and then (for all K in W'Range => S (I + K - W'First) = W (K))
+         and then
+           (if I + W'Length <= S'Last then S (I + W'Length) = ' ')))
+   with
+     Pre => S'First = 1 and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1
+            and then W'First = 1
+            and then W'Last <= Omnid.Net.Max_Input;
+
+   --  One raw define line: the lexeme, and the first token NOT
+   --  owned by the typed [bgpd] sections (single ownership keeps
+   --  managed-subset and rollback reasoning sound).
+   function Valid_Bgpd_Define (S : String) return Boolean is
+     (Valid_Raw_Line (S)
+      and then not First_Token_Is (S, "neighbor")
+      and then not First_Token_Is (S, "AS")
+      and then not First_Token_Is (S, "router-id")
+      and then not First_Token_Is (S, "network")
+      and then not First_Token_Is (S, "fib-update"))
+   with
+     Pre => S'First = 1 and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1;
+
+   --  One raw filter rule: the lexeme, headed by one of the
+   --  bgpd.conf(5) FILTER actions.
+   function Valid_Bgpd_Rule (S : String) return Boolean is
+     (Valid_Raw_Line (S)
+      and then (First_Token_Is (S, "allow")
+                or else First_Token_Is (S, "deny")
+                or else First_Token_Is (S, "match")))
+   with
+     Pre => S'First = 1 and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1;
+
+   --  The [bgpd] header + networks + policy decision (the
+   --  neighbors composite lands with the valid_ip46 leaf).
+   function Bgpd_Ok
+     (Router_Id   : String;
+      Local_As    : U32;
+      Networks    : Bgpd_Net_Text_Array;
+      Nets_Lens   : Bgpd_Net_Len_Array;
+      N_Networks  : Bgpd_Net_Count_T;
+      Defines     : Bgpd_Line_Array;
+      Def_Lens    : Bgpd_Line_Len_Array;
+      N_Defines   : Bgpd_Def_Count_T;
+      Rules       : Bgpd_Line_Array;
+      Rules_Lens  : Bgpd_Line_Len_Array;
+      N_Rules     : Bgpd_Rule_Count_T) return Boolean is
+     (Omnid.Net.Parse_Ipv4 (Router_Id).Ok
+      and then Local_As /= 0
+      and then
+      (for all I in 1 .. N_Networks =>
+         Omnid.Net.Parse_Addr_Prefix
+           (Networks (I) (1 .. Nets_Lens (I))).Ok)
+      and then
+      (for all I in 1 .. N_Defines =>
+         Valid_Bgpd_Define (Defines (I) (1 .. Def_Lens (I))))
+      and then
+      (for all I in 1 .. N_Rules =>
+         Valid_Bgpd_Rule (Rules (I) (1 .. Rules_Lens (I)))))
+   with
+     Pre => Router_Id'First = 1
+            and then Router_Id'Last <= Omnid.Net.Max_Input
+            and then Router_Id'Last >= Router_Id'First - 1;
 
 end Omnid.Model;

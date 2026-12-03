@@ -92,6 +92,8 @@ check 1 0 - - 1 1.1.1.1#$H254 0                 # over the hostname limit
 # --- records: the FQDN grammar + strict addresses ------------------
 check 1 0 - - 1 1.1.1.1 1 printer.edge.lan 10.10.0.50
 check 1 0 - - 1 1.1.1.1 2 a.b 1.2.3.4 c.d 5.6.7.8
+check 1 0 - - 1 1.1.1.1 1 '' 1.2.3.4           # EMPTY record name: reject
+check 1 0 - - 1 1.1.1.1 1 a.b ''               # EMPTY address: reject
 check 1 0 - - 1 1.1.1.1 1 A.B 1.2.3.4           # UPPERCASE legal here
 check 1 0 - - 1 1.1.1.1 1 a-b.c-d 1.2.3.4      # hyphens legal
 check 1 0 - - 1 1.1.1.1 1 abc 1.2.3.4           # single label

@@ -1211,6 +1211,174 @@ procedure Omnid_Core is
       end if;
    end Do_Vunbound;
 
+   --  vbgpd: the [bgpd] header + networks + raw-policy composite
+   --  (model.rs @ 1410-1498 minus neighbors).  Protocol mirrors the
+   --  bgpd_ref oracle byte-for-byte:
+   --    vbgpd <router_id> <local_as> <networks|->
+   --          <defcount> [def...] <rulecount> [rule...]
+   --  Networks are a comma list into prefix cells; defines/rules
+   --  are raw argv slots into 512-byte cells.  Oversize lines
+   --  (> 512) and prefixes (> 18) are unparseable in BOTH
+   --  grammars and pre-reject; counts past the Max_Bgpd_* bounds
+   --  are the typed model's recorded BOUNDS and reject.
+   --  local_as protocol: plain decimal u32 — junk or overflow
+   --  parses as 0 on both sides (and 0 rejects).
+   procedure Do_Vbgpd is
+      use Ada.Command_Line;
+
+      Router_Id_S : constant String := Argument (2);
+      Local_As_S  : constant String := Argument (3);
+      Nets_S      : constant String := Argument (4);
+
+      function Parse_Count (A : String) return Natural is
+         X : Natural := 0;
+      begin
+         if A'Length = 0 or else A = "-" then
+            return 0;
+         end if;
+         for K in A'Range loop
+            if A (K) not in '0' .. '9' then
+               return 0;
+            end if;
+            X := X * 10 + (Character'Pos (A (K)) - Character'Pos ('0'));
+            exit when X > 999_999;
+         end loop;
+         return X;
+      end Parse_Count;
+
+      --  decimal u32; junk or overflow -> 0 (Rust unwrap_or(0))
+      use type Omnid.Model.U32;
+      function Parse_U32 (A : String) return Omnid.Model.U32 is
+         X : Omnid.Model.U32 := 0;
+      begin
+         if A'Length = 0 or else A = "-" then
+            return 0;
+         end if;
+         for K in A'Range loop
+            if A (K) not in '0' .. '9' then
+               return 0;
+            end if;
+            declare
+               D : constant Omnid.Model.U32 :=
+                     Omnid.Model.U32 (Character'Pos (A (K)) - Character'Pos ('0'));
+            begin
+               if X > (Omnid.Model.U32'Last - D) / 10 then
+                  return 0;  --  overflow -> 0, matching Rust's parse
+               end if;
+               X := X * 10 + D;
+            end;
+         end loop;
+         return X;
+      end Parse_U32;
+
+      Def_Count  : constant Natural := Parse_Count (Argument (5));
+      Rule_Base  : constant Natural := 6 + Def_Count;
+      Rule_Count : constant Natural :=
+                     (if Rule_Base <= Argument_Count
+                      then Parse_Count (Argument (Rule_Base))
+                      else 0);
+
+      Networks  : Omnid.Model.Bgpd_Net_Text_Array :=
+                   (others => (others => ' '));
+      Nets_Lens : Omnid.Model.Bgpd_Net_Len_Array := (others => 0);
+      N_Nets    : Natural := 0;
+
+      Defines  : Omnid.Model.Bgpd_Line_Array := (others => (others => ' '));
+      Def_Lens : Omnid.Model.Bgpd_Line_Len_Array := (others => 0);
+
+      Rules     : Omnid.Model.Bgpd_Line_Array := (others => (others => ' '));
+      Rules_Lens : Omnid.Model.Bgpd_Line_Len_Array := (others => 0);
+
+      All_Ok : Boolean := True;
+
+   begin
+      --  networks: split on ',' into prefix cells
+      if Nets_S /= "-" then
+         declare
+            F : Natural := Nets_S'First;
+         begin
+            loop
+               declare
+                  L : Natural := F - 1;
+               begin
+                  while L < Nets_S'Last
+                    and then Nets_S (L + 1) /= ','
+                  loop
+                     L := L + 1;
+                  end loop;
+                  if N_Nets >= Omnid.Model.Max_Bgpd_Networks then
+                     All_Ok := False;
+                  elsif L - F + 1 > Omnid.Model.Max_Prefix_Key then
+                     All_Ok := False;
+                  else
+                     N_Nets := N_Nets + 1;
+                     Networks (N_Nets) (1 .. L - F + 1) :=
+                       Nets_S (F .. L);
+                     Nets_Lens (N_Nets) := L - F + 1;
+                  end if;
+                  F := L + 2;
+               end;
+               exit when not All_Ok or else F > Nets_S'Last + 1;
+            end loop;
+         end;
+      end if;
+
+      --  defines: raw argv slots into 512-byte cells
+      if All_Ok and then Def_Count > Omnid.Model.Max_Bgpd_Defines then
+         All_Ok := False;
+      end if;
+      for I in 0 .. Def_Count - 1 loop
+         exit when not All_Ok or else I >= Omnid.Model.Max_Bgpd_Defines;
+         declare
+            E : constant String := Argument (6 + I);
+         begin
+            if E'Length > Omnid.Model.Max_Bgpd_Line then
+               All_Ok := False;
+            else
+               Defines (I + 1) (1 .. E'Length) := E;
+               Def_Lens (I + 1) := E'Length;
+            end if;
+         end;
+      end loop;
+
+      --  rules: raw argv slots into 512-byte cells
+      if All_Ok and then Rule_Count > Omnid.Model.Max_Bgpd_Rules then
+         All_Ok := False;
+      end if;
+      for I in 0 .. Rule_Count - 1 loop
+         exit when not All_Ok or else I >= Omnid.Model.Max_Bgpd_Rules;
+         declare
+            E : constant String := Argument (Rule_Base + 1 + I);
+         begin
+            if E'Length > Omnid.Model.Max_Bgpd_Line then
+               All_Ok := False;
+            else
+               Rules (I + 1) (1 .. E'Length) := E;
+               Rules_Lens (I + 1) := E'Length;
+            end if;
+         end;
+      end loop;
+
+      if All_Ok
+        and then Omnid.Model.Bgpd_Ok
+                   (Router_Id  => Router_Id_S,
+                    Local_As   => Parse_U32 (Local_As_S),
+                    Networks   => Networks,
+                    Nets_Lens  => Nets_Lens,
+                    N_Networks => N_Nets,
+                    Defines    => Defines,
+                    Def_Lens   => Def_Lens,
+                    N_Defines  => Def_Count,
+                    Rules      => Rules,
+                    Rules_Lens => Rules_Lens,
+                    N_Rules    => Rule_Count)
+      then
+         Ada.Text_IO.Put_Line ("OK");
+      else
+         Ada.Text_IO.Put_Line ("REJECT");
+      end if;
+   end Do_Vbgpd;
+
 begin
    if Mode = "rbidx" then
       Do_Rbidx;
@@ -1258,6 +1426,8 @@ begin
       Do_State_Hash_File;
    elsif Mode = "vunbound" then
       Do_Vunbound;
+   elsif Mode = "vbgpd" then
+      Do_Vbgpd;
    elsif Mode = "vhost" then
       Do_Boolean_Mode
         (Omnid.Valid.Valid_Hostname (Ada.Command_Line.Argument (2)));

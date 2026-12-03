@@ -1018,6 +1018,199 @@ procedure Omnid_Core is
       end if;
    end Do_State_Hash_File;
 
+   --  vunbound: the [unbound] composite (model.rs @ 1680-1743).
+   --  Protocol mirrors the unbound_ref oracle byte-for-byte:
+   --    vunbound <enabled 1|0> <tlsup 1|0> <listen|-> <access|->
+   --            <fwcount> [fw...] <reccount> [name addr ...]
+   --  Listen/access are comma lists into fixed cells; forwarders
+   --  and record pairs are raw argv slots into fixed cells (the
+   --  ip#tls split stays inside the core).  Oversize entries are
+   --  unparseable in BOTH grammars and pre-reject; counts past
+   --  Max_Ub_* are the typed model's recorded BOUNDS and reject.
+   --  Count protocol limit (mirrored in the oracle doc): plain
+   --  decimal digits only — junk parses as 0 on both sides.
+   procedure Do_Vunbound is
+      use Ada.Command_Line;
+
+      Enabled_S : constant String := Argument (2);
+      Tls_S     : constant String := Argument (3);
+      Listen_S  : constant String := Argument (4);
+      Access_S  : constant String := Argument (5);
+
+      function Parse_Count (A : String) return Natural is
+         X : Natural := 0;
+      begin
+         if A'Length = 0 or else A = "-" then
+            return 0;
+         end if;
+         for K in A'Range loop
+            if A (K) not in '0' .. '9' then
+               return 0;
+            end if;
+            X := X * 10 + (Character'Pos (A (K)) - Character'Pos ('0'));
+            exit when X > 999_999;
+         end loop;
+         return X;
+      end Parse_Count;
+
+      Fw_Count   : constant Natural := Parse_Count (Argument (6));
+      Rec_Base   : constant Natural := 7 + Fw_Count;
+      Rec_Count  : constant Natural :=
+                     (if Rec_Base <= Argument_Count
+                      then Parse_Count (Argument (Rec_Base))
+                      else 0);
+
+      Listen      : Omnid.Model.Listen_Text_Array :=
+                      (others => (others => ' '));
+      Listen_Lens : Omnid.Model.Listen_Len_Array := (others => 0);
+      N_Listen    : Natural := 0;
+
+      Access_Nets : Omnid.Model.Ub_Access_Text_Array :=
+                      (others => (others => ' '));
+      Access_Lens : Omnid.Model.Ub_Access_Len_Array := (others => 0);
+      N_Access    : Natural := 0;
+
+      Fw      : Omnid.Model.Ub_Fw_Text_Array := (others => (others => ' '));
+      Fw_Lens : Omnid.Model.Ub_Fw_Len_Array := (others => 0);
+
+      Rec_Names     : Omnid.Model.Ub_Rec_Name_Array :=
+                        (others => (others => ' '));
+      Rec_Name_Lens : Omnid.Model.Ub_Rec_Name_Len_Array := (others => 0);
+      Rec_Addrs     : Omnid.Model.Ub_Rec_Addr_Array :=
+                        (others => (others => ' '));
+      Rec_Addr_Lens : Omnid.Model.Ub_Rec_Addr_Len_Array := (others => 0);
+
+      All_Ok : Boolean := True;
+
+   begin
+      --  listen: split on ',' into fixed cells
+      if Listen_S /= "-" then
+         declare
+            F : Natural := Listen_S'First;
+         begin
+            loop
+               declare
+                  L : Natural := F - 1;
+               begin
+                  while L < Listen_S'Last
+                    and then Listen_S (L + 1) /= ','
+                  loop
+                     L := L + 1;
+                  end loop;
+                  if N_Listen >= Omnid.Model.Max_Dhcpd_Listen then
+                     All_Ok := False;
+                  elsif L - F + 1 > Omnid.Model.Max_Listen_Name then
+                     All_Ok := False;
+                  else
+                     N_Listen := N_Listen + 1;
+                     Listen (N_Listen) (1 .. L - F + 1) :=
+                       Listen_S (F .. L);
+                     Listen_Lens (N_Listen) := L - F + 1;
+                  end if;
+                  F := L + 2;
+               end;
+               exit when not All_Ok or else F > Listen_S'Last + 1;
+            end loop;
+         end;
+      end if;
+
+      --  access: split on ',' into fixed prefix cells
+      if All_Ok and then Access_S /= "-" then
+         declare
+            F : Natural := Access_S'First;
+         begin
+            loop
+               declare
+                  L : Natural := F - 1;
+               begin
+                  while L < Access_S'Last
+                    and then Access_S (L + 1) /= ','
+                  loop
+                     L := L + 1;
+                  end loop;
+                  if N_Access >= Omnid.Model.Max_Ub_Access then
+                     All_Ok := False;
+                  elsif L - F + 1 > Omnid.Model.Max_Prefix_Key then
+                     All_Ok := False;
+                  else
+                     N_Access := N_Access + 1;
+                     Access_Nets (N_Access) (1 .. L - F + 1) :=
+                       Access_S (F .. L);
+                     Access_Lens (N_Access) := L - F + 1;
+                  end if;
+                  F := L + 2;
+               end;
+               exit when not All_Ok or else F > Access_S'Last + 1;
+            end loop;
+         end;
+      end if;
+
+      --  forwarders: raw argv slots into fixed cells
+      if All_Ok and then Fw_Count > Omnid.Model.Max_Ub_Fw then
+         All_Ok := False;
+      end if;
+      for I in 0 .. Fw_Count - 1 loop
+         exit when not All_Ok or else I >= Omnid.Model.Max_Ub_Fw;
+         declare
+            E : constant String := Argument (7 + I);
+         begin
+            if E'Length > Omnid.Model.Max_Ub_Fw_Text then
+               All_Ok := False;
+            else
+               Fw (I + 1) (1 .. E'Length) := E;
+               Fw_Lens (I + 1) := E'Length;
+            end if;
+         end;
+      end loop;
+
+      --  records: name/addr argv pairs into fixed cells
+      if All_Ok and then Rec_Count > Omnid.Model.Max_Ub_Records then
+         All_Ok := False;
+      end if;
+      for J in 0 .. Rec_Count - 1 loop
+         exit when not All_Ok or else J >= Omnid.Model.Max_Ub_Records;
+         declare
+            NM : constant String := Argument (Rec_Base + 1 + 2 * J);
+            AD : constant String := Argument (Rec_Base + 2 + 2 * J);
+         begin
+            if NM'Length > Omnid.Model.Max_Fqdn_Len
+              or else AD'Length > Omnid.Model.Max_Ipv4_Image
+            then
+               All_Ok := False;
+            else
+               Rec_Names (J + 1) (1 .. NM'Length) := NM;
+               Rec_Name_Lens (J + 1) := NM'Length;
+               Rec_Addrs (J + 1) (1 .. AD'Length) := AD;
+               Rec_Addr_Lens (J + 1) := AD'Length;
+            end if;
+         end;
+      end loop;
+
+      if All_Ok
+        and then Omnid.Model.Unbound_Ok
+                   (Enabled       => Enabled_S = "1",
+                    Tls_Upstream  => Tls_S = "1",
+                    Listen        => Listen,
+                    Listen_Lens   => Listen_Lens,
+                    N_Listen      => N_Listen,
+                    Access_Nets   => Access_Nets,
+                    Access_Lens   => Access_Lens,
+                    N_Access      => N_Access,
+                    Fw            => Fw,
+                    Fw_Lens       => Fw_Lens,
+                    N_Fw          => Fw_Count,
+                    Rec_Names     => Rec_Names,
+                    Rec_Name_Lens => Rec_Name_Lens,
+                    Rec_Addrs     => Rec_Addrs,
+                    Rec_Addr_Lens => Rec_Addr_Lens,
+                    N_Records     => Rec_Count)
+      then
+         Ada.Text_IO.Put_Line ("OK");
+      else
+         Ada.Text_IO.Put_Line ("REJECT");
+      end if;
+   end Do_Vunbound;
+
 begin
    if Mode = "rbidx" then
       Do_Rbidx;
@@ -1063,6 +1256,8 @@ begin
       Do_Sha256_File;
    elsif Mode = "statehash" then
       Do_State_Hash_File;
+   elsif Mode = "vunbound" then
+      Do_Vunbound;
    elsif Mode = "vhost" then
       Do_Boolean_Mode
         (Omnid.Valid.Valid_Hostname (Ada.Command_Line.Argument (2)));

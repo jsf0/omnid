@@ -1251,4 +1251,147 @@ package Omnid.Model with SPARK_Mode is
      Pre => Domain'First = 1 and then Domain'Last <= Omnid.Net.Max_Input
             and then Domain'Last >= Domain'First - 1;
 
+   ----------------------------------------------------------------
+   --  The unbound composite (TOML-semantics slice): the [unbound]
+   --  section of Config::check (model.rs @ 1680-1743) — the
+   --  enabled gate on forwarders, the listen grammar plus the
+   --  'lo' special case (not addressable — the loopback listener
+   --  is always present), access nets under the STRICT prefix
+   --  grammar, forwarders as "ip" or "ip#tls-name" (DoT) with
+   --  the v0.8.0 tls_upstream fence (every forwarder needs a
+   --  #tls-name or there is NO certificate validation — the
+   --  silent-MITM-downgrade class), and static A records with
+   --  the FQDN grammar + strict IPv4 addresses.  The local-zone
+   --  (last-two-labels) derivation is rendering bookkeeping and
+   --  stays shell-side.
+   ----------------------------------------------------------------
+
+   Max_Ub_Access  : constant := 16;
+   Max_Ub_Fw      : constant := 8;
+   Max_Ub_Records : constant := 128;
+   --  Model bounds; the Rust Vecs/BTreeMap are unbounded — more
+   --  is REJECTED by the typed layer (recorded bounds, asserted
+   --  in the differential corpus).
+
+   Max_Ub_Fw_Text : constant := 269;
+   --  15 (ipv4) + 1 ('#') + 253 (hostname): anything longer is
+   --  unparseable in BOTH grammars (pre-rejected by the harness).
+
+   Max_Fqdn_Len : constant := 255;   --  exact Rust rule
+
+   subtype Ub_Access_Count_T is Natural range 0 .. Max_Ub_Access;
+   subtype Ub_Fw_Count_T is Natural range 0 .. Max_Ub_Fw;
+   subtype Ub_Rec_Count_T is Natural range 0 .. Max_Ub_Records;
+
+   type Ub_Access_Text_Array is
+     array (1 .. Max_Ub_Access) of String (1 .. Max_Prefix_Key);
+   type Ub_Access_Len_Array is
+     array (1 .. Max_Ub_Access) of Natural range 0 .. Max_Prefix_Key;
+
+   type Ub_Fw_Text_Array is
+     array (1 .. Max_Ub_Fw) of String (1 .. Max_Ub_Fw_Text);
+   type Ub_Fw_Len_Array is
+     array (1 .. Max_Ub_Fw) of Natural range 0 .. Max_Ub_Fw_Text;
+
+   type Ub_Rec_Name_Array is
+     array (1 .. Max_Ub_Records) of String (1 .. Max_Fqdn_Len);
+   type Ub_Rec_Name_Len_Array is
+     array (1 .. Max_Ub_Records) of Natural range 0 .. Max_Fqdn_Len;
+   type Ub_Rec_Addr_Array is
+     array (1 .. Max_Ub_Records) of String (1 .. Max_Ipv4_Image);
+   type Ub_Rec_Addr_Len_Array is
+     array (1 .. Max_Ub_Records) of Natural range 0 .. Max_Ipv4_Image;
+
+   --  Static-A FQDN (model.rs @ 1721-1729): non-empty, <= 255,
+   --  no leading/trailing dot, [A-Za-z0-9.-] only (UPPERCASE is
+   --  legal here, unlike the hostname grammar), no "..", and at
+   --  least two labels — with no empty labels the 2-label rule
+   --  is exactly "contains a dot".
+   function Valid_Fqdn (S : String) return Boolean is
+     ((if S'Last >= 1 then
+         S'Last <= Max_Fqdn_Len
+         and then S (S'First) /= '.'
+         and then S (S'Last) /= '.'
+         and then (for some K in S'Range => S (K) = '.'))
+      and then
+      (for all K in S'Range =>
+         S (K) in 'a' .. 'z' or else S (K) in 'A' .. 'Z'
+         or else S (K) in '0' .. '9'
+         or else S (K) = '-' or else S (K) = '.')
+      and then
+      (for all K in 1 .. S'Last - 1 =>
+         not (S (K) = '.' and then S (K + 1) = '.')))
+   with
+     Pre => S'First = 1 and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1;
+
+   --  One forwarder, "ip" or "ip#tls-name" (split_once('#') —
+   --  the FIRST '#'; a later one lands in the tls-name and the
+   --  hostname grammar rejects it, so requiring EVERY '#' to be
+   --  a valid split point gives the identical accept language —
+   --  the skolem-free spelling, pitfall 23).
+   function Valid_Forwarder
+     (S           : String;
+      Tls_Upstream : Boolean) return Boolean is
+     ((if (for all K in S'Range => S (K) /= '#')
+       then
+         Omnid.Net.Parse_Ipv4 (S).Ok
+         and then (if Tls_Upstream then False)
+       else
+         (for all P in S'Range =>
+            (if S (P) = '#'
+             then
+               Omnid.Net.Parse_Ipv4 (S (1 .. P - 1)).Ok
+               and then
+                 Omnid.Valid.Valid_Hostname
+                   (S (P + 1 .. S'Last))))))
+   with
+     Pre => S'First = 1 and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1;
+
+   --  The [unbound] section decision.  Record-name duplicates
+   --  are UNREPRESENTABLE upstream (TOML map keys) — the
+   --  harness pre-rejects them, like oversize cells.
+   function Unbound_Ok
+     (Enabled      : Boolean;
+      Tls_Upstream : Boolean;
+      Listen       : Listen_Text_Array;
+      Listen_Lens  : Listen_Len_Array;
+      N_Listen     : Listen_Count_T;
+      Access_Nets  : Ub_Access_Text_Array;
+      Access_Lens  : Ub_Access_Len_Array;
+      N_Access     : Ub_Access_Count_T;
+      Fw           : Ub_Fw_Text_Array;
+      Fw_Lens      : Ub_Fw_Len_Array;
+      N_Fw         : Ub_Fw_Count_T;
+      Rec_Names    : Ub_Rec_Name_Array;
+      Rec_Name_Lens : Ub_Rec_Name_Len_Array;
+      Rec_Addrs    : Ub_Rec_Addr_Array;
+      Rec_Addr_Lens : Ub_Rec_Addr_Len_Array;
+      N_Records    : Ub_Rec_Count_T) return Boolean is
+     ((if Enabled then N_Fw >= 1)
+      and then
+      (for all I in 1 .. N_Listen =>
+         Valid_Listen_Iface (Listen (I) (1 .. Listen_Lens (I)))
+         and then Listen (I) (1 .. Listen_Lens (I)) /= "lo")
+      and then
+      (for all I in 1 .. N_Access =>
+         Omnid.Net.Parse_Addr_Prefix
+           (Access_Nets (I) (1 .. Access_Lens (I))).Ok)
+      and then
+      (for all I in 1 .. N_Fw =>
+         Valid_Forwarder
+           (Fw (I) (1 .. Fw_Lens (I)), Tls_Upstream))
+      and then
+      (for all I in 1 .. N_Records =>
+         Valid_Fqdn (Rec_Names (I) (1 .. Rec_Name_Lens (I)))
+         and then
+           Omnid.Net.Parse_Ipv4
+             (Rec_Addrs (I) (1 .. Rec_Addr_Lens (I))).Ok))
+   with
+     Pre =>
+       (for all I in 1 .. Max_Ub_Records =>
+          Rec_Name_Lens (I) <= Max_Fqdn_Len
+          and then Rec_Addr_Lens (I) <= Max_Ipv4_Image);
+
 end Omnid.Model;

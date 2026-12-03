@@ -107,6 +107,14 @@
        lane is DONE.  (Also queued: the [unbound]/[bgpd]
        composites, the Capi/live wiring of the composites +
        sha256 when an operator consumer exists.)
+       **LANE CLAIMED (2026-12-03, session 3): the
+       [unbound] composite** — Valid_Fqdn/Valid_Forwarder/
+       Unbound_Ok in Omnid.Model (model.rs @ 1680-1742
+       verbatim) + unbound_ref oracle + vunbound CLI mode +
+       run_unbound.sh.  Reuses the proved Valid_Listen_Iface
+       (the 'lo' special case added) and Omnid.Valid's
+       Valid_Hostname (DoT tls names).  [bgpd] and sys.rs
+       lanes remain free.
        **LANE CLAIMED (2026-12-03, this session): the [dhcpd]
        header slice** — Valid_Listen_Iface/Valid_Domain/
        Dhcpd_Ok in Omnid.Model + dhcpd_ref oracle (model.rs

@@ -25,7 +25,7 @@ std-Ipv6Addr leaf and the [bgpd] neighbors composite, W1(a) complete;
 level 2 covers
 everything EXCEPT the
 Net/Model/Valid layout-witness, concat-axiom and window-quantifier
-checks; run `alr -n gnatprove --level=3 -j8 --timeout=120` for the
+checks; run `alr -n gnatprove --level=3 -j16 --timeout=120` for the
 full gate).
 
 Where a module deliberately diverges from v1.x Rust (pre-deployment

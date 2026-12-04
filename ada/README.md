@@ -1,11 +1,12 @@
 # omnid ada/ — the W4 shell port (all-Ada end state)
 
 `src/sys.rs` (853 LOC, v1.0.4 bd1694b), `src/privsep.rs` (814
-production LOC), `src/store.rs` (340 production LOC) and
-`src/watcher.rs` (124 production LOC) ported to plain Ada:
-**W4.1 + W4.2 + W4.3 + W4.4**, the first four W4 modules in the
-plan-of-record's riskiest-first order ("`pragma Import` bindings +
-assumed contracts; the oracle-pattern from the study").
+production LOC), `src/store.rs` (340 production LOC),
+`src/watcher.rs` (124 production LOC) and
+`src/adapters/sysctl.rs` (214 production LOC) ported to plain
+Ada: **W4.1 + W4.2 + W4.3 + W4.4 + W4.5.1** — the W4 shell lane is
+into the adapters (W4.5, sliced per module; sysctl first,
+establishing the Config and Ops seams).
 
 ## W4.1 — the syscall layer (`omnid-csys.ads` + `omnid-sys.ad[sb]`)
 
@@ -213,6 +214,63 @@ watched paths are the fixture's `var/omnid/artifacts/pf-boot.conf`
 and `etc/omnid/omnid.conf`, never the daemon's; watchers are
 SIGKILLed; kqueue fds belong to the test processes only; the
 daemon is untouched (verified after every run).
+
+## W4.5.1 — the sysctl adapter (`omnid-cfg.ad[sb]` + `omnid-sysctl.ad[sb]`)
+
+The first of the nine adapters (`src/adapters/*`, ~4300 LOC — W4.5
+is sliced per module).  sysctl.rs is function-for-function:
+generate (sorted artifact text, header only when managed), the
+validate live-existence gate, apply (set every differing knob,
+then the atomic artifact install — with the never-ours and
+emptied-section contracts), verify, the installer-seed-tolerant
+state_line, and drift (the JSON report).
+
+Two new SEAMS, both recorded liberty:
+* **Omnid.Cfg** — the semantic config (the TOML front end is the
+  W4.7 open decision).  `Config_T.Sysctl` is an ordered map
+  (model.rs's BTreeMap — sorted iteration drives the artifact
+  text).  Grows one section per W4.5.x increment.  The
+  differential builds identical Configs from identical data
+  (Rust: the VERBATIM model.rs `Config::parse` + `check`; Ada:
+  the Cfg constructors).
+* **Ops** — the RPC surface to the privileged parent.  show is
+  the REAL read-only `sysctl(8)` exec on both sides (the oracle's
+  ops stub calls the verbatim sys.rs `sysctl_get` — exactly what
+  the live ops.rs does; the Ada side calls the W4.1-verified
+  `Sys.Sysctl_Get`), with a scripted `stub.err.*` refusal arm;
+  set is RECORDING ONLY (never executes a write) with a scripted
+  `stub.fail.*` failure arm.  The adapter takes both as
+  ANONYMOUS access-to-subprogram parameters (the With_Lock idiom
+  — named access types in the spec reject the harness's local
+  callbacks); W4.6 wires the real channel.
+
+### Differential (`tests/run_sysctl.sh`, on r1 as root)
+
+22 case lines: generate (empty/managed/deterministic), validate
+(real live knobs + a nonexistent knob + the RPC refusal), apply
+(one recorded set + one skipped in-sync + the artifact bytes;
+never-ours leaves a seeded sentinel untouched; the emptied
+section regenerates the artifact empty), verify (in-sync / live
+drift — including the `Some("...")`/`None` Debug formatting of
+the Rust error message / artifact tamper), the seeded state_line
+(comments, malformed line, `<missing>`, `<unmanaged>`), drift
+(in-sync no-entry + desired/actual + error + artifact-mismatch,
+with the Ada side reproducing serde_json's sorted-key
+serialization byte-for-byte), and the scripted set failure.
+Live values (kern.somaxconn, net.inet.ip.forwarding) are read
+fresh by both binaries from the same kernel, so parity is
+deterministic without hardcoding.
+
+**Result: PASS (22 lines)**, stable across reruns; the W4.1-W4.4
+suites stay green.
+
+### Safety of the W4.5.1 harness on the production router
+
+Fixtures under `/tmp/omnid-sysctl-*`; artifacts are written by the
+harness's own atomic writes to FIXTURE paths, never
+`/etc/sysctl.conf` or the daemon's `/var/omnid/artifacts`;
+sysctl reads are read-only `sysctl -n` execs; the mutating
+sysctl(8) path is NEVER executed; the daemon is untouched.
 
 ## Safety of the W4.2 harness on the production router
 

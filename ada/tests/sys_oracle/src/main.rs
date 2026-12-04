@@ -24,6 +24,10 @@ pub mod event;       // recording stub; real event.rs is W4.5/W4.6
 pub mod txn;         // recording stub; real txn.rs is W4.5/W4.6
 #[path = "../../../../src/watcher.rs"]
 pub mod watcher;
+#[path = "adapter_ops_stub.rs"]
+pub mod ops;         // recording stub; real ops.rs is the W4.6 channel
+#[path = "../../../../src/adapters/sysctl.rs"]
+pub mod sysctl_adapter;   // VERBATIM adapters/sysctl.rs
 
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -428,6 +432,8 @@ fn main() {
         store_mode::run();
     } else if mode == "watcher" {
         watcher_mode::run();
+    } else if mode == "sysctl" {
+        sysctl_mode::run();
     } else {
         println!("unknown mode");
     }
@@ -445,6 +451,195 @@ mod watcher_mode {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
+    }
+}
+
+mod sysctl_mode {
+    use crate::model::Config;
+    use crate::sysctl_adapter as sc;
+    use crate::sys;
+    use serde_json::Value;
+    use std::path::Path;
+
+    fn config(knobs: &[(&str, &str)]) -> Config {
+        let mut toml = String::from("[sysctl]\n");
+        for (k, v) in knobs {
+            toml.push_str(&format!("\"{}\" = \"{}\"\n", k, v));
+        }
+        let c = Config::parse(&toml).expect("parse");
+        c.check().expect("check");
+        c
+    }
+
+    fn escape(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('\n', "\\n")
+    }
+
+    fn report(tag: &str, r: Result<(), String>) {
+        match r {
+            Ok(()) => println!("{}=ok", tag),
+            Err(e) => println!("{}=err:{}", tag, e),
+        }
+    }
+
+    pub fn run() {
+        let root = std::env::args().nth(2).expect("fixture root");
+        let artifact = format!("{}/sysctl-artifact.conf", root);
+        let ap = Path::new(&artifact);
+        let read_artifact =
+            || sys::read_file_or_default(ap);
+        let seed = |p: &str, c: &str| {
+            sys::atomic_write(Path::new(p), c, 0o600).unwrap()
+        };
+
+        //  live values (deterministic during the run; both sides
+        //  read the same kernel)
+        let somax_live = sc::get("kern.somaxconn")
+            .unwrap().unwrap_or_else(|| "512".to_string());
+        let fwd_live = sc::get("net.inet.ip.forwarding")
+            .unwrap().unwrap_or_else(|| "1".to_string());
+        let somax_next =
+            (somax_live.parse::<u64>().unwrap() + 1).to_string();
+
+        //  g.empty: unmanaged -> empty
+        println!("g.empty={}", escape(&sc::generate(&Config::empty())));
+
+        //  g.two: header + sorted lines (insert out of order)
+        {
+            let mut c = config(&[
+                ("net.inet.ip.redirect", "0"),
+                ("kern.somaxconn", "2048"),
+                ("net.inet.ip.forwarding", "1"),
+            ]);
+            let _ = &mut c;   // BTreeMap sorts at iteration
+            println!("g.two={}", escape(&sc::generate(&c)));
+        }
+
+        //  g.det: deterministic
+        {
+            let a = sc::generate(&config(&[("net.inet.ip.forwarding", "1")]));
+            let b = sc::generate(&config(&[("net.inet.ip.forwarding", "1")]));
+            println!("g.det={}", if a == b { "eq" } else { "ne" });
+        }
+
+        //  v.ok: real knobs, values matching live
+        report("v.ok", sc::validate(&config(&[
+            ("kern.somaxconn", &somax_live),
+            ("net.inet.ip.forwarding", &fwd_live),
+        ])));
+
+        //  v.missing: a knob that does not exist
+        report("v.missing", sc::validate(&config(&[
+            ("kern.definitelynotaknob999", "1"),
+        ])));
+
+        //  v.refused: the scripted RPC refusal
+        report("v.refused",
+            sc::validate(&config(&[("stub.err.x", "1")])));
+
+        //  a.apply1: one knob differs (set recorded), one in sync
+        //  (skipped), artifact installed
+        {
+            let r = sc::apply(
+                &config(&[
+                    ("kern.somaxconn", &somax_next),
+                    ("net.inet.ip.forwarding", &fwd_live),
+                ]),
+                &Config::empty(),
+                ap,
+            );
+            report("a.apply1", r);
+            println!("a.artifact1={}", escape(&read_artifact()));
+        }
+
+        //  a.never: both sections absent -> seeded artifact alone
+        {
+            let seedp = format!("{}/seed-artifact.conf", root);
+            seed(&seedp, "SENTINEL\n");
+            let r = sc::apply(
+                &Config::empty(),
+                &Config::empty(),
+                Path::new(&seedp),
+            );
+            report("a.never", r);
+            println!("a.artifact2={}",
+                escape(&sys::read_file_or_default(Path::new(&seedp))));
+        }
+
+        //  a.emptied: section emptied after managing -> artifact
+        //  regenerated empty
+        {
+            let mut old = Config::empty();
+            old.sysctl
+                .insert("kern.somaxconn".to_string(), "1".to_string());
+            seed(&artifact, "OLD\n");
+            let r = sc::apply(&Config::empty(), &old, ap);
+            report("a.emptied", r);
+            println!("a.artifact3={}", escape(&read_artifact()));
+        }
+
+        //  ver.ok: all in sync + artifact matches (apply first;
+        //  no a.set lines: all skipped)
+        {
+            let insync = config(&[
+                ("kern.somaxconn", &somax_live),
+                ("net.inet.ip.forwarding", &fwd_live),
+            ]);
+            report("a.insync", sc::apply(&insync, &Config::empty(), ap));
+            report("ver.ok", sc::verify(&insync, ap));
+        }
+
+        //  ver.drift: live differs from want
+        report("ver.drift", sc::verify(
+            &config(&[("kern.somaxconn", &somax_next)]), ap));
+
+        //  ver.artifact: artifact tampered
+        {
+            seed(&artifact, "TAMPER");
+            report("ver.artifact", sc::verify(
+                &config(&[("kern.somaxconn", &somax_live)]), ap));
+        }
+
+        //  sl.seeded: installer-seed tolerant state line
+        {
+            let seld = format!(
+                "# installer seed\n\nkern.somaxconn={}\n\
+                 kern.definitelynotaknob999=1\nmalformedline\n\
+                 stub.err.x=1\n",
+                somax_live
+            );
+            seed(&artifact, &seld);
+            println!("sl.seeded={}",
+                sc::state_line(ap).expect("state_line"));
+        }
+
+        //  d.drift: in-sync + drifted + error entries
+        {
+            let c = config(&[
+                ("net.inet.ip.forwarding", &fwd_live),
+                ("kern.somaxconn", &somax_next),
+                ("stub.err.x", "1"),
+            ]);
+            seed(&artifact, &sc::generate(&c));
+            let v: Value = sc::drift(&c, ap);
+            println!("d.drift={}", serde_json::to_string(&v).unwrap());
+        }
+
+        //  d.artifact: artifact mismatch entry only
+        {
+            let c = config(&[("kern.somaxconn", &somax_live)]);
+            seed(&artifact, "TAMPER");
+            let v: Value = sc::drift(&c, ap);
+            println!("d.artifact={}",
+                serde_json::to_string(&v).unwrap());
+        }
+
+        //  a.setfail: scripted sysctl-set failure
+        report("a.setfail", sc::apply(
+            &config(&[("stub.fail.knob", "1")]),
+            &Config::empty(),
+            ap,
+        ));
     }
 }
 

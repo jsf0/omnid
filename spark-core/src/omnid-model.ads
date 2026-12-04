@@ -1504,11 +1504,133 @@ package Omnid.Model with SPARK_Mode is
      Pre => S'First = 1 and then S'Last <= Omnid.Net.Max_Input
             and then S'Last >= S'First - 1;
 
-   --  The [bgpd] header + networks + policy decision (the
-   --  neighbors composite lands with the valid_ip46 leaf).
+   --  The [bgpd] neighbors composite (model.rs @ 1418-1482, the
+   --  neighbors loop of Config::check): remote via the
+   --  std-Ipv6Addr leaf (Omnid.Net.Valid_Ip46), remote_as nonzero,
+   --  duplicate-free remotes (the BTreeSet insert), the
+   --  description lexeme, the exactly-one-of TCP-MD5 rule with
+   --  Valid_Secret_Path, multihop 1..255, local_address via
+   --  Valid_Ip46, the route-reflector cluster_id gate, and the
+   --  raw neighbor extras with their ownership tokens.
+   Max_Bgpd_Neighbors : constant := 32;
+   Max_Bgpd_Nbr_Extra : constant := 32;
+   Max_Ip46_Text      : constant := 45;
+   --  ^ longest v6 literal ("x:x:x:x:x:x:255.255.255.255"); a
+   --  legal remote longer than 45 does not exist, so the bound
+   --  pre-rejects only inputs the reference rejects too.
+   Max_Nbr_Desc       : constant := 64;
+   Max_Secret_Path    : constant := 67;
+   --  ^ "/var/omnid/secrets/" + name <= 48
+   Max_V4_Text        : constant := 15;
+
+   subtype Bgpd_Nbr_Count_T is Natural range 0 .. Max_Bgpd_Neighbors;
+   subtype Bgpd_Extra_Count_T is Natural range 0 .. Max_Bgpd_Nbr_Extra;
+
+   type Bgpd_Extra_Array is
+     array (1 .. Max_Bgpd_Nbr_Extra) of String (1 .. Max_Bgpd_Line);
+   type Bgpd_Extra_Len_Array is
+     array (1 .. Max_Bgpd_Nbr_Extra) of Natural range 0 .. Max_Bgpd_Line;
+
+   type Bgpd_Neighbor_T is record
+      Remote       : String (1 .. Max_Ip46_Text);
+      Remote_Len   : Natural range 0 .. Max_Ip46_Text;
+      Remote_As    : U32;
+      Desc         : String (1 .. Max_Nbr_Desc);
+      Desc_Len     : Natural range 0 .. Max_Nbr_Desc;
+      Md5_Key      : String (1 .. Max_Secret_Path);
+      Md5_Key_Len  : Natural range 0 .. Max_Secret_Path;
+      Md5_Pass     : String (1 .. Max_Secret_Path);
+      Md5_Pass_Len : Natural range 0 .. Max_Secret_Path;
+      Multihop_Set : Boolean;
+      Multihop     : U32;
+      Local_Addr   : String (1 .. Max_Ip46_Text);
+      Local_Len    : Natural range 0 .. Max_Ip46_Text;
+      Route_Refl   : Boolean;
+      Cluster      : String (1 .. Max_V4_Text);
+      Cluster_Len  : Natural range 0 .. Max_V4_Text;
+      Extra        : Bgpd_Extra_Array;
+      Extra_Lens   : Bgpd_Extra_Len_Array;
+      N_Extra      : Bgpd_Extra_Count_T;
+   end record;
+
+   type Bgpd_Neighbor_Array is
+     array (1 .. Max_Bgpd_Neighbors) of Bgpd_Neighbor_T;
+
+   --  model.rs:1429-1435 — graphic-or-space, no quotes, no
+   --  backslashes (emitted into a bgpd.conf quoted string); the
+   --  1..=64 length is the record bound (recorded divergence:
+   --  the Rust Vec/String is unbounded, the check caps at 64).
+   function Valid_Nbr_Desc (S : String) return Boolean is
+     (S'Length >= 1
+      and then
+      (for all K in S'Range =>
+         ((Omnid.Valid.Is_Graphic (S (K)) or else S (K) = ' ')
+          and then S (K) /= '"'
+          and then S (K) /= '\')))
+   with
+     Pre => S'First >= 1 and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1;
+
+   --  model.rs bgpd_neighbor_extra_check: the raw-line lexeme
+   --  (md5sig ban included) and the typed-neighbor-field first
+   --  tokens kept single-owned.
+   function Valid_Nbr_Extra (S : String) return Boolean is
+     (Valid_Raw_Line (S)
+      and then not First_Token_Is (S, "remote-as")
+      and then not First_Token_Is (S, "descr")
+      and then not First_Token_Is (S, "local-address")
+      and then not First_Token_Is (S, "multihop")
+      and then not First_Token_Is (S, "route-reflector"))
+   with
+     Pre => S'First = 1 and then S'Last <= Omnid.Net.Max_Input
+            and then S'Last >= S'First - 1;
+
+   --  One neighbor (the loop body, order-free as a decision):
+   function Neighbor_Ok (N : Bgpd_Neighbor_T) return Boolean is
+     (Omnid.Net.Valid_Ip46 (N.Remote (1 .. N.Remote_Len))
+      and then N.Remote_As /= 0
+      and then
+      (if N.Desc_Len >= 1
+       then Valid_Nbr_Desc (N.Desc (1 .. N.Desc_Len)))
+      and then
+      ((if N.Md5_Key_Len >= 1
+        then Omnid.Valid.Valid_Secret_Path
+                (N.Md5_Key (1 .. N.Md5_Key_Len)))
+       and then
+       (if N.Md5_Pass_Len >= 1
+        then Omnid.Valid.Valid_Secret_Path
+                (N.Md5_Pass (1 .. N.Md5_Pass_Len)))
+       and then (N.Md5_Key_Len = 0 or else N.Md5_Pass_Len = 0))
+      and then (if N.Multihop_Set then N.Multihop in 1 .. 255)
+      and then
+      (if N.Local_Len >= 1
+       then Omnid.Net.Valid_Ip46 (N.Local_Addr (1 .. N.Local_Len)))
+      and then
+      (if N.Cluster_Len >= 1
+       then Omnid.Net.Parse_Ipv4 (N.Cluster (1 .. N.Cluster_Len)).Ok
+            and then N.Route_Refl)
+      and then
+      (for all I in 1 .. N.N_Extra =>
+         Valid_Nbr_Extra (N.Extra (I) (1 .. N.Extra_Lens (I)))));
+
+   --  The BTreeSet insert: pairwise-distinct remote texts.
+   function No_Dup_Remotes (N : Bgpd_Neighbor_Array;
+                            Cnt : Bgpd_Nbr_Count_T) return Boolean is
+     ((for all I in 1 .. Cnt =>
+         (for all J in I + 1 .. Cnt =>
+            N (I).Remote_Len /= N (J).Remote_Len
+            or else N (I).Remote (1 .. N (I).Remote_Len)
+                     /= N (J).Remote (1 .. N (J).Remote_Len))))
+   with
+     Pre => True;
+
+   --  The [bgpd] header + neighbors + networks + policy decision
+   --  (model.rs @ 1410-1498, now complete).
    function Bgpd_Ok
      (Router_Id   : String;
       Local_As    : U32;
+      Neighbors   : Bgpd_Neighbor_Array;
+      N_Neighbors : Bgpd_Nbr_Count_T;
       Networks    : Bgpd_Net_Text_Array;
       Nets_Lens   : Bgpd_Net_Len_Array;
       N_Networks  : Bgpd_Net_Count_T;
@@ -1520,6 +1642,10 @@ package Omnid.Model with SPARK_Mode is
       N_Rules     : Bgpd_Rule_Count_T) return Boolean is
      (Omnid.Net.Parse_Ipv4 (Router_Id).Ok
       and then Local_As /= 0
+      and then
+      (for all I in 1 .. N_Neighbors =>
+         Neighbor_Ok (Neighbors (I)))
+      and then No_Dup_Remotes (Neighbors, N_Neighbors)
       and then
       (for all I in 1 .. N_Networks =>
          Omnid.Net.Parse_Addr_Prefix

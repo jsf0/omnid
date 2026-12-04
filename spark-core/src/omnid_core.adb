@@ -1211,18 +1211,25 @@ procedure Omnid_Core is
       end if;
    end Do_Vunbound;
 
-   --  vbgpd: the [bgpd] header + networks + raw-policy composite
-   --  (model.rs @ 1410-1498 minus neighbors).  Protocol mirrors the
+   --  vbgpd: the [bgpd] composite (model.rs @ 1410-1498): header
+   --  + neighbors + networks + raw-policy.  Protocol mirrors the
    --  bgpd_ref oracle byte-for-byte:
    --    vbgpd <router_id> <local_as> <networks|->
-   --          <defcount> [def...] <rulecount> [rule...]
-   --  Networks are a comma list into prefix cells; defines/rules
-   --  are raw argv slots into 512-byte cells.  Oversize lines
-   --  (> 512) and prefixes (> 18) are unparseable in BOTH
-   --  grammars and pre-reject; counts past the Max_Bgpd_* bounds
-   --  are the typed model's recorded BOUNDS and reject.
-   --  local_as protocol: plain decimal u32 — junk or overflow
-   --  parses as 0 on both sides (and 0 rejects).
+   --          <ncount> [nblock...] <defcount> [def...] <rulecount> [rule...]
+   --  A neighbor block is ten '|'-separated fields:
+   --    remote|remote_as|rr|desc|md5key|md5pass|multihop|localaddr|
+   --    cluster|extras
+   --  (empty field = unset; extras is a comma list).  PROTOCOL
+   --  LIMITS, documented as with the unbound split: a field
+   --  containing '|' or a valid extra containing ',' cannot be
+   --  expressed — both classes are covered by other suites (the
+   --  extra/desc lexeme suites cover the char classes; the empty
+   --  extra "" is untestable here, covered by the defines suite).
+   --  Oversize cells (> 45 remote / > 512 extra / > 64 desc)
+   --  pre-reject; counts past the Max_Bgpd_* bounds are the typed
+   --  model's recorded BOUNDS and reject.  local_as / remote_as
+   --  protocol: plain decimal u32 — junk or overflow parses as 0
+   --  on both sides (and 0 rejects).
    procedure Do_Vbgpd is
       use Ada.Command_Line;
 
@@ -1271,8 +1278,16 @@ procedure Omnid_Core is
          return X;
       end Parse_U32;
 
-      Def_Count  : constant Natural := Parse_Count (Argument (5));
-      Rule_Base  : constant Natural := 6 + Def_Count;
+      Nbr_Count  : constant Natural :=
+                     (if Argument_Count >= 5
+                      then Parse_Count (Argument (5))
+                      else 0);
+      Def_Base   : constant Natural := 6 + Nbr_Count;
+      Def_Count  : constant Natural :=
+                     (if Def_Base <= Argument_Count
+                      then Parse_Count (Argument (Def_Base))
+                      else 0);
+      Rule_Base  : constant Natural := Def_Base + 1 + Def_Count;
       Rule_Count : constant Natural :=
                      (if Rule_Base <= Argument_Count
                       then Parse_Count (Argument (Rule_Base))
@@ -1288,6 +1303,53 @@ procedure Omnid_Core is
 
       Rules     : Omnid.Model.Bgpd_Line_Array := (others => (others => ' '));
       Rules_Lens : Omnid.Model.Bgpd_Line_Len_Array := (others => 0);
+
+      Neighbors : Omnid.Model.Bgpd_Neighbor_Array :=
+                    (others =>
+                       (Remote       => (others => ' '),
+                        Remote_Len   => 0,
+                        Remote_As    => 0,
+                        Desc         => (others => ' '),
+                        Desc_Len     => 0,
+                        Md5_Key      => (others => ' '),
+                        Md5_Key_Len  => 0,
+                        Md5_Pass     => (others => ' '),
+                        Md5_Pass_Len => 0,
+                        Multihop_Set => False,
+                        Multihop     => 0,
+                        Local_Addr   => (others => ' '),
+                        Local_Len    => 0,
+                        Route_Refl   => False,
+                        Cluster      => (others => ' '),
+                        Cluster_Len  => 0,
+                        Extra        => (others => (others => ' ')),
+                        Extra_Lens   => (others => 0),
+                        N_Extra      => 0));
+
+      --  field F (1-based) of a '|'-separated block ("" when the
+      --  block has fewer fields)
+      function Block_Field (B : String; F : Positive) return String is
+         Pos   : Natural  := 0;
+         Start : Positive := 1;
+         Stop  : Natural  := 0;
+      begin
+         for K in 1 .. F loop
+            Start := Pos + 1;
+            Stop  := Start - 1;
+            if Start <= B'Last then
+               while Stop < B'Last
+                 and then B (Stop + 1) /= '|'
+               loop
+                  Stop := Stop + 1;
+               end loop;
+            end if;
+            Pos := Stop + 1;
+         end loop;
+         if Start > Stop + 1 then
+            return "";
+         end if;
+         return B (Start .. Stop);
+      end Block_Field;
 
       All_Ok : Boolean := True;
 
@@ -1323,6 +1385,92 @@ procedure Omnid_Core is
          end;
       end if;
 
+      --  neighbors: '|'-separated blocks into typed cells
+      if All_Ok and then Nbr_Count > Omnid.Model.Max_Bgpd_Neighbors then
+         All_Ok := False;
+      end if;
+      for I in 0 .. Nbr_Count - 1 loop
+         exit when not All_Ok or else I >= Omnid.Model.Max_Bgpd_Neighbors;
+         declare
+            Blk : constant String := Argument (6 + I);
+            Nbr : Omnid.Model.Bgpd_Neighbor_T renames Neighbors (I + 1);
+
+            procedure Copy_Into
+              (Dst : out String; Dst_Len : out Natural;
+               Src : String; Max : Positive)
+            is
+            begin
+               Dst_Len := 0;
+               if Src'Length > Max then
+                  All_Ok := False;
+               elsif Src'Length > 0 then
+                  Dst (1 .. Src'Length) := Src;
+                  Dst_Len := Src'Length;
+               end if;
+            end Copy_Into;
+
+            F1  : constant String := Block_Field (Blk, 1);
+            F2  : constant String := Block_Field (Blk, 2);
+            F3  : constant String := Block_Field (Blk, 3);
+            F4  : constant String := Block_Field (Blk, 4);
+            F5  : constant String := Block_Field (Blk, 5);
+            F6  : constant String := Block_Field (Blk, 6);
+            F7  : constant String := Block_Field (Blk, 7);
+            F8  : constant String := Block_Field (Blk, 8);
+            F9  : constant String := Block_Field (Blk, 9);
+            F10 : constant String := Block_Field (Blk, 10);
+         begin
+            Copy_Into (Nbr.Remote, Nbr.Remote_Len, F1,
+                       Omnid.Model.Max_Ip46_Text);
+            Nbr.Remote_As := Parse_U32 (F2);
+            Nbr.Route_Refl := (F3 = "1");
+            Copy_Into (Nbr.Desc, Nbr.Desc_Len, F4,
+                       Omnid.Model.Max_Nbr_Desc);
+            Copy_Into (Nbr.Md5_Key, Nbr.Md5_Key_Len, F5,
+                       Omnid.Model.Max_Secret_Path);
+            Copy_Into (Nbr.Md5_Pass, Nbr.Md5_Pass_Len, F6,
+                       Omnid.Model.Max_Secret_Path);
+            Nbr.Multihop_Set := (F7'Length > 0);
+            Nbr.Multihop := Parse_U32 (F7);
+            Copy_Into (Nbr.Local_Addr, Nbr.Local_Len, F8,
+                       Omnid.Model.Max_Ip46_Text);
+            Copy_Into (Nbr.Cluster, Nbr.Cluster_Len, F9,
+                       Omnid.Model.Max_V4_Text);
+
+            --  extras: comma list into 512-byte cells
+            Nbr.N_Extra := 0;
+            if F10'Length > 0 then
+               declare
+                  F : Natural := F10'First;
+               begin
+                  loop
+                     declare
+                        L : Natural := F - 1;
+                     begin
+                        while L < F10'Last
+                          and then F10 (L + 1) /= ','
+                        loop
+                           L := L + 1;
+                        end loop;
+                        if Nbr.N_Extra >= Omnid.Model.Max_Bgpd_Nbr_Extra then
+                           All_Ok := False;
+                        elsif L - F + 1 > Omnid.Model.Max_Bgpd_Line then
+                           All_Ok := False;
+                        else
+                           Nbr.N_Extra := Nbr.N_Extra + 1;
+                           Nbr.Extra (Nbr.N_Extra) (1 .. L - F + 1) :=
+                             F10 (F .. L);
+                           Nbr.Extra_Lens (Nbr.N_Extra) := L - F + 1;
+                        end if;
+                        F := L + 2;
+                     end;
+                     exit when not All_Ok or else F > F10'Last + 1;
+                  end loop;
+               end;
+            end if;
+         end;
+      end loop;
+
       --  defines: raw argv slots into 512-byte cells
       if All_Ok and then Def_Count > Omnid.Model.Max_Bgpd_Defines then
          All_Ok := False;
@@ -1330,7 +1478,7 @@ procedure Omnid_Core is
       for I in 0 .. Def_Count - 1 loop
          exit when not All_Ok or else I >= Omnid.Model.Max_Bgpd_Defines;
          declare
-            E : constant String := Argument (6 + I);
+            E : constant String := Argument (Def_Base + 1 + I);
          begin
             if E'Length > Omnid.Model.Max_Bgpd_Line then
                All_Ok := False;
@@ -1363,6 +1511,8 @@ procedure Omnid_Core is
         and then Omnid.Model.Bgpd_Ok
                    (Router_Id  => Router_Id_S,
                     Local_As   => Parse_U32 (Local_As_S),
+                    Neighbors   => Neighbors,
+                    N_Neighbors => Nbr_Count,
                     Networks   => Networks,
                     Nets_Lens  => Nets_Lens,
                     N_Networks => N_Nets,
@@ -1431,6 +1581,12 @@ begin
    elsif Mode = "vhost" then
       Do_Boolean_Mode
         (Omnid.Valid.Valid_Hostname (Ada.Command_Line.Argument (2)));
+   elsif Mode = "vip6" then
+      Do_Boolean_Mode
+        (Omnid.Net.Parse_Ipv6 (Ada.Command_Line.Argument (2)));
+   elsif Mode = "vip46" then
+      Do_Boolean_Mode
+        (Omnid.Net.Valid_Ip46 (Ada.Command_Line.Argument (2)));
    elsif Mode = "vmd5" then
       Do_Boolean_Mode
         (Omnid.Valid.Valid_Md5_Password (Ada.Command_Line.Argument (2)));

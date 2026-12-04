@@ -311,6 +311,49 @@ fn split_list(s: &str) -> Vec<String> {
     s.split(',').map(|p| p.to_string()).collect()
 }
 
+// One neighbor block (10 '|'-separated fields; empty = unset):
+//   remote|remote_as|rr|desc|md5key|md5pass|multihop|localaddr|
+//   cluster|extras(comma list)
+fn parse_block(blk: &str) -> BgpdNeighbor {
+    let f = |n: usize| blk.split('|').nth(n).unwrap_or("");
+    let pu = |s: &str| s.parse::<u32>().unwrap_or(0);
+    let opt = |s: &str| if s.is_empty() { None } else { Some(pu(s)) };
+    let path = |s: &str| {
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.to_string())
+        }
+    };
+    let txt = |s: &str| {
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.to_string())
+        }
+    };
+    let extras: Vec<String> = {
+        let e = f(9);
+        if e.is_empty() {
+            Vec::new()
+        } else {
+            e.split(',').map(|x| x.to_string()).collect()
+        }
+    };
+    BgpdNeighbor {
+        remote: f(0).to_string(),
+        remote_as: pu(f(1)),
+        description: txt(f(3)),
+        md5_key_file: path(f(4)),
+        md5_password_file: path(f(5)),
+        multihop: opt(f(6)),
+        local_address: path(f(7)),
+        route_reflector: f(2) == "1",
+        cluster_id: path(f(8)),
+        extra: extras,
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().map(|s| s.as_str()).unwrap_or("");
@@ -320,21 +363,47 @@ fn main() {
             let router_id = get(1).to_string();
             let local_as: u32 = get(2).parse().unwrap_or(0);
             let networks = split_list(get(3));
-            let dc: usize = get(4).parse().unwrap_or(0);
-            let defines: Vec<String> =
-                (0..dc).map(|i| get(5 + i).to_string()).collect();
-            let base = 5 + dc;
-            let rc: usize = get(base).parse().unwrap_or(0);
-            let rules: Vec<String> =
-                (0..rc).map(|i| get(base + 1 + i).to_string()).collect();
+            let nc: usize = get(4).parse().unwrap_or(0);
+            let mut neighbors: Vec<BgpdNeighbor> = Vec::new();
+            for i in 0..nc {
+                neighbors.push(parse_block(args.get(5 + i).map(|s| s.as_str()).unwrap_or("")));
+            }
+            let dc: usize = args
+                .get(5 + nc)
+                .map(|s| s.as_str())
+                .unwrap_or("")
+                .parse()
+                .unwrap_or(0);
+            let defines: Vec<String> = (0..dc)
+                .map(|i| args.get(6 + nc + i).map(|s| s.to_string()).unwrap_or_default())
+                .collect();
+            let base = 6 + nc + dc;
+            let rc: usize = args
+                .get(base)
+                .map(|s| s.as_str())
+                .unwrap_or("")
+                .parse()
+                .unwrap_or(0);
+            let rules: Vec<String> = (0..rc)
+                .map(|i| args.get(base + 1 + i).map(|s| s.to_string()).unwrap_or_default())
+                .collect();
             println!(
                 "{}",
-                if bgpd_ok(&router_id, local_as, Vec::new(), networks,
+                if bgpd_ok(&router_id, local_as, neighbors, networks,
                            defines, rules) { "OK" } else { "REJECT" }
             );
         }
+        "vip6" => {
+            let s = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            println!("{}", if parse_ipv6(s).is_some() { "OK" } else { "REJECT" });
+        }
+        "vip46" => {
+            let s = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            println!("{}", if valid_ip46(s) { "OK" } else { "REJECT" });
+        }
         _ => {
             eprintln!("usage: vbgpd <router_id> <local_as> <networks|-> <defcount> [def...] <rulecount> [rule...]");
+            eprintln!("       vip6 <s> | vip46 <s>");
             std::process::exit(1);
         }
     }

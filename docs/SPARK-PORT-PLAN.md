@@ -253,6 +253,19 @@
        and OpenBSD's sockaddr layout: sa_len byte 0, sa_family
        byte 1 — family-at-0 is EAFNOSUPPORT=47; probe-print
        offsetof is not enough, DUMP the record bytes).
+   (f) **DONE (2026-12-04, W4.3): the store.rs datastore ported to
+       plain Ada** — see the W4 table.  The on-disk JSON format
+       (serde_json::to_string_pretty) is reproduced BYTE-FOR-BYTE
+       by the Ada serializer/parser — the differential prints the
+       raw index/pending/state bytes from both sides.  Live hits:
+       OpenBSD EWOULDBLOCK is errno 35, not the Linux 11 (probe-
+       verified; with 11 the lock treated contention as a hard
+       error); the flock-contention test needs a post-fork delay
+       in the parent or the race is scheduling luck; and Ada
+       reserved words bit three parameter/type names (At, Some,
+       Entry -> At_Root, Present, Item).  NEXT: W4.4 watcher.rs
+       (kqueue), then the W4.5 adapter exec halves and the W4.6
+       Ada main.
 2. **Everything else durable lives in:** this file (status below),
    `spark-core/README.md` (proof + differential + linking recipes),
    `SPARK-FEASIBILITY.md` (analysis of record), continuity records
@@ -315,13 +328,13 @@ deep one-shot extensionality and skolem pinning flake under
 -j8 load even when a solo per-line run closes them. r1: OpenBSD
 8.0, GNAT 16.1, 8 vCPU / 32 GB. GATE A passed; risk #1 retired.
 Proof gate convention: -j16 (32 threads), per-check timeout 120.
-Next: **W4.3 store.rs / W4.4 watcher.rs** (then the W4.5 adapter exec
-halves, W4.6 Ada main), W5 interface, W6 assembly, W7 validation →
+Next: **W4.4 watcher.rs** (kqueue), then the W4.5 adapter exec
+halves, W4.6 Ada main, W5 interface, W6 assembly, W7 validation →
 omnid 2.0.  The W1 proof core is COMPLETE (4323/4323, 0 unproved);
-the W4 shell now runs it in-language twice (Sha256_Hex, the privsep
-validators).  Capi/live wiring of the composites + sha256 remains
-queued for when an operator consumer exists (the W1(b)
-nine-validator pattern is the recipe).
+the W4 shell runs it in-language three times now (Sha256_Hex, the
+privsep validators, Secret_Path).  Capi/live wiring of the
+composites + sha256 remains queued for when an operator consumer
+exists (the W1(b) nine-validator pattern is the recipe).
 
 ## 1. Objective and end-state definition
 
@@ -495,7 +508,7 @@ porting order (riskiest-first after the C-ABI seam exists):
 |---|---|---|---|
 | 1 | `sys.rs` syscall layer | 853 | **DONE (W4.1)** — `ada/src/omnid-csys.ads` (thin bindings, probe-verified constants/rep clauses) + `ada/src/omnid-sys.ad[sb]` (function-for-function port; Sha256_Hex over the PROVED Omnid.Sha256 — first in-language W1→W4 integration).  Differential vs the VERBATIM sys.rs oracle (#[path] inclusion, cargo --offline) LIVE on r1: 4 pass / 0 fail — three-mode parity (main/harden-child/harden-parent; pledge/unveil probes live; the planted-FIFO refusal live) + the asserted sha256-1MiB recorded-bound divergence.  Recorded notes: Now_Ms u64, sequential Run drains, cap-edge refusals, bare-filename fsync_dir failure kept.  See `ada/README.md` |
 | 2 | `privsep.rs` | 1120 | **DONE (W4.2)** — `ada/src/omnid-privsep.ad[sb]`: the typed PrivReq/PrivRsp gate, all validators, `validate()`, `wlan_apply_argv`, the argv builders, `dispatch`, `stop_service`.  **Every address/prefix/hostname/wg-key decision runs in the PROVED core, called IN-LANGUAGE** (Parse_Ipv4/Parse_Addr_Prefix/Valid_Ip46/Valid_Hostname/Valid_Wg_Key — the parent's security gate is proved code).  Differential vs the VERBATIM privsep.rs (+ its real sys/crypto/model deps, feature OFF) LIVE on r1: **2 pass / 0 fail** (~140 parity lines incl. the live planted-socket/dir/symlink regfile corpus and the safe dispatch subset: pfctl -n / bgpd -n on fixtures, pgrep probes, reads) + **four asserted L1 divergences** (strict grammar rejects `+1.2.3.4` and `/024` where v1.x-liberal Rust accepts).  The mutating dispatch halves are ported+validated but not harness-executed (W6 coverage).  See `ada/README.md` |
-| 3 | `store.rs` fs ops | ~250 of 443 | open/flock/atomic-rename; logic half already W1-eligible (atomic_write landed in W4.1) |
+| 3 | `store.rs` fs ops | ~250 of 443 | **DONE (W4.3)** — `ada/src/omnid-store.ad[sb]`: the layout + `Ensure` (mode tightening), candidate/committed writes (atomic_write landed in W4.1), the v0.1 `Migrate`, history with the **v1.0.2 traversal fence** at both sites, pending/state with the LOUD-corrupt discipline, `Secret_Path` (the PROVED `Omnid.Valid.Valid_Secret_Name`, third in-language integration), and **`With_Lock`** (flock + the v0.13.3 25s deadline + backoff + the v1.0.1 panic-safety).  **On-disk format compatibility proven byte-for-byte**: the Ada JSON serializer/parser mirrors `serde_json::to_string_pretty` exactly (field order, 2-space indent, serde escapes, strict numbers, unknown fields skipped, duplicates rejected) — the differential prints the RAW index/pending/state bytes from both sides, byte-equal.  Differential vs the VERBATIM store.rs on r1: **1 pass / 0 fail** (~55 cases incl. the panic-release regression, real forked-child flock contention, the poisoned index).  Recorded: OpenBSD EWOULDBLOCK is errno 35 (NOT 11) — probe-verified.  See `ada/README.md` |
 | 4 | `watcher.rs` kqueue | 124 | smallest, validates the event loop idioms |
 | 5 | `adapters/*` exec halves | ~2000 | render half moves into W1 core; exec half = bindings (the Run path landed in W4.1) |
 | 6 | `bin/omnidd.rs` + `bin/omnid.rs` | 1336 | Ada main replaces both |

@@ -43,9 +43,18 @@ package Omnid.Csys is
    F_Setfd     : constant IC.int := 2;
    Fd_Cloexec  : constant IC.int := 1;
 
-   --  errno values used for control flow (sys/sys/errno.h)
+   --  sys/file.h (probe-verified)
+   Lock_Sh    : constant IC.int := 1;
+   Lock_Ex    : constant IC.int := 2;
+   Lock_Nb    : constant IC.int := 4;
+   Lock_Un    : constant IC.int := 8;
+   Lock_Ex_Nb : constant IC.int := 6;   --  LOCK_EX | LOCK_NB
+
+   --  errno values used for control flow (sys/sys/errno.h; the
+   --  flock-retry value probe-verified live on r1)
    E_Noent     : constant IC.int := 2;
    E_Exist     : constant IC.int := 17;
+   E_Again     : constant IC.int := 35;   --  EWOULDBLOCK on OpenBSD
 
    ----------------------------------------------------------------
    --  sys/socket.h (probe-verified)
@@ -212,6 +221,12 @@ package Omnid.Csys is
 
    function C_Fchmod (Fd : IC.int; Mode : IC.int) return IC.int
    with Import, Convention => C, External_Name => "fchmod";
+
+   function C_Chmod (Path : IC.char_array; Mode : IC.int) return IC.int
+   with Import, Convention => C, External_Name => "chmod";
+
+   function C_Flock (Fd : IC.int; Operation : IC.int) return IC.int
+   with Import, Convention => C, External_Name => "flock";
 
    function C_Fstat (Fd : IC.int; Buf : out Stat_T) return IC.int
    with Import, Convention => C, External_Name => "fstat";

@@ -16,6 +16,8 @@ pub mod crypto;
 pub mod model;
 #[path = "../../../../src/privsep.rs"]
 pub mod privsep;
+#[path = "../../../../src/store.rs"]
+pub mod store;
 
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -416,6 +418,8 @@ fn main() {
         println!("end=harden-parent");
     } else if mode == "privsep" {
         privsep_mode::run();
+    } else if mode == "store" {
+        store_mode::run();
     } else {
         println!("unknown mode");
     }
@@ -762,5 +766,389 @@ mod privsep_mode {
         dv("d.ikedshow", ps::dispatch(PrivReq::IkedShow, 1234, 1235));
 
         println!("end=privsep");
+    }
+}
+
+mod store_mode {
+    use crate::store::{HistEntry, Pending, StateFile, Store};
+    use crate::sys;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    fn b(ok: bool) -> &'static str {
+        if ok { "ok" } else { "err" }
+    }
+
+    fn mode_of(p: &str) -> i64 {
+        std::fs::metadata(p)
+            .map(|m| (m.permissions().mode() & 0o777) as i64)
+            .unwrap_or(-1)
+    }
+
+    fn read_file(p: &str) -> String {
+        sys::read_file_capped(PathBuf::from(p).as_path(), 2 * 1024 * 1024)
+            .unwrap_or_default()
+    }
+
+    pub fn run() {
+        println!("start=store");
+
+        let root = format!(
+            "/tmp/omnid-store-oracle-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let s = Store::at(PathBuf::from(&root));
+        s.ensure();
+        println!("s.ensure=ok");
+        println!("s.mode.etc={}", mode_of(&format!("{}/etc/omnid", root)));
+        println!("s.mode.var={}", mode_of(&format!("{}/var/omnid", root)));
+        println!(
+            "s.mode.artifacts={}",
+            mode_of(&format!("{}/var/omnid/artifacts", root))
+        );
+        println!(
+            "s.mode.secrets={}",
+            mode_of(&format!("{}/var/omnid/secrets", root))
+        );
+
+        // fresh reads
+        match s.read_candidate() {
+            Err(_) => println!("s.read.candidate.fresh=absent"),
+            Ok(_) => println!("s.read.candidate.fresh=other"),
+        }
+        match s.read_committed() {
+            Err(_) => println!("s.read.committed.fresh=absent"),
+            Ok(_) => println!("s.read.committed.fresh=other"),
+        }
+        println!("s.migrate.fresh={}", if s.migrate() { "yes" } else { "no" });
+
+        // committed write/read/publish
+        println!("s.write.committed={}", b(s.write_committed("blob0").is_ok()));
+        println!(
+            "s.read.committed={}",
+            match s.read_committed() {
+                Ok(c) => format!("ok,{}", c),
+                Err(_) => "err".to_string(),
+            }
+        );
+        println!("s.publish={}", b(s.publish("blob0").is_ok()));
+        println!(
+            "s.mode.committed={}",
+            mode_of(&format!("{}/var/omnid/committed.conf", root))
+        );
+        println!("s.migrate.after={}", if s.migrate() { "yes" } else { "no" });
+
+        // candidate
+        println!(
+            "s.write.candidate={}",
+            b(s.write_candidate("cand text").is_ok())
+        );
+        println!(
+            "s.read.candidate={}",
+            match s.read_candidate() {
+                Ok(c) => format!("ok,{}", c),
+                Err(_) => "err".to_string(),
+            }
+        );
+
+        // history roundtrip
+        println!("s.next_seq.fresh={}", s.next_seq());
+        let e1 = HistEntry {
+            seq: 1,
+            ts: 1,
+            txn_id: "deadbeef".into(),
+            comment: "test".into(),
+            file: "1.conf".into(),
+            sha256: "x".into(),
+        };
+        println!("s.append.hist1={}", b(s.append_history(&e1, "blob1").is_ok()));
+        println!("s.next_seq.after={}", s.next_seq());
+        println!(
+            "s.hist.len={}",
+            s.history().map(|h| h.len().to_string()).unwrap_or("err".into())
+        );
+        println!(
+            "s.hist.blob={}",
+            match s.history_blob("1.conf") {
+                Ok(c) => format!("ok,{}", c),
+                Err(_) => "err".to_string(),
+            }
+        );
+        println!(
+            "s.index.bytes={}",
+            read_file(&format!("{}/var/omnid/history/index.json", root))
+        );
+
+        // escaping round: control char + non-ASCII + quote
+        let e2 = HistEntry {
+            seq: 2,
+            ts: 2,
+            txn_id: "beef02".into(),
+            comment: "c\u{1}\u{e9}\"x".into(),
+            file: "2.conf".into(),
+            sha256: "y".into(),
+        };
+        println!("s.append.hist2={}", b(s.append_history(&e2, "blob2").is_ok()));
+        println!(
+            "s.index2.bytes={}",
+            read_file(&format!("{}/var/omnid/history/index.json", root))
+        );
+        match s.history() {
+            Ok(h) if h.len() == 2 => println!("s.hist.comment2=ok,{}", h[1].comment),
+            _ => println!("s.hist.comment2=err"),
+        }
+
+        // the traversal fence (v1.0.2)
+        println!(
+            "s.blob.trav1={}",
+            if s.history_blob("../../etc/omnid/evil.toml").is_err() {
+                "err"
+            } else {
+                "other"
+            }
+        );
+        println!(
+            "s.blob.trav2={}",
+            if s.history_blob("/etc/master.passwd").is_err() { "err" } else { "other" }
+        );
+        println!(
+            "s.blob.trav3={}",
+            if s.history_blob("..").is_err() { "err" } else { "other" }
+        );
+        // poison the whole index at parse time
+        let bad = r#"[{"seq":2,"ts":1,"txn_id":"t2","comment":"evil","file":"../../evil","sha256":"x"}]"#;
+        std::fs::write(format!("{}/var/omnid/history/index.json", root), bad).unwrap();
+        println!("s.hist.poisoned={}", b(s.history().is_ok()));
+        println!("s.next_seq.poisoned={}", s.next_seq());
+        // append over a poisoned index (unwrap_or_default)
+        let e3 = HistEntry {
+            seq: 1,
+            ts: 1,
+            txn_id: "t3".into(),
+            comment: "fresh".into(),
+            file: "3.conf".into(),
+            sha256: "z".into(),
+        };
+        println!(
+            "s.append.after_poison={}",
+            b(s.append_history(&e3, "blob3").is_ok())
+        );
+        println!(
+            "s.hist.after_poison_len={}",
+            s.history()
+                .map(|h| h.len().to_string())
+                .unwrap_or("err".into())
+        );
+
+        // pending roundtrip (v1.0.2: corrupt is LOUD)
+        println!(
+            "s.pending.fresh={}",
+            match s.read_pending() {
+                Ok(None) => "absent",
+                _ => "other",
+            }
+        );
+        let p = Pending {
+            txn_id: "t".into(),
+            deadline: 99,
+            prev_state_hash: "h".into(),
+            prev_blob: "b".into(),
+            ts: 1,
+        };
+        println!("s.write.pending={}", b(s.write_pending(&p).is_ok()));
+        println!(
+            "s.pending.bytes={}",
+            read_file(&format!("{}/var/omnid/pending.json", root))
+        );
+        println!(
+            "s.pending.read={}",
+            match s.read_pending() {
+                Ok(Some(p)) => format!("ok,{},{}", p.deadline, p.txn_id),
+                _ => "err".to_string(),
+            }
+        );
+        println!("s.clear.pending={}", b(s.clear_pending().is_ok()));
+        println!(
+            "s.pending.cleared={}",
+            match s.read_pending() {
+                Ok(None) => "absent",
+                _ => "other",
+            }
+        );
+        std::fs::write(format!("{}/var/omnid/pending.json", root), "not json").unwrap();
+        println!(
+            "s.pending.corrupt={}",
+            match s.read_pending() {
+                Ok(None) => "ok",
+                _ => "err",
+            }
+        );
+
+        // state roundtrip
+        println!(
+            "s.state.fresh={}",
+            match s.read_state() {
+                Ok(None) => "absent",
+                _ => "other",
+            }
+        );
+        let st = StateFile {
+            txn_id: "tx1".into(),
+            state_hash: "sh1".into(),
+            blob_sha: "bs1".into(),
+            ts: 77,
+            universe_ifaces: vec!["lo0".into(), "wg0".into()],
+            universe_prefixes: vec![],
+            universe_wg: vec!["wg0".into()],
+        };
+        println!("s.write.state={}", b(s.write_state(&st).is_ok()));
+        println!(
+            "s.state.bytes={}",
+            read_file(&format!("{}/var/omnid/state.json", root))
+        );
+        println!(
+            "s.state.read={}",
+            match s.read_state() {
+                Ok(Some(sf)) => format!(
+                    "ok,{},{},{},{}",
+                    sf.txn_id,
+                    sf.universe_ifaces.len(),
+                    sf.universe_prefixes.len(),
+                    sf.universe_wg.len()
+                ),
+                _ => "err".to_string(),
+            }
+        );
+        std::fs::write(format!("{}/var/omnid/state.json", root), "{oops").unwrap();
+        println!(
+            "s.state.corrupt={}",
+            match s.read_state() {
+                Ok(None) => "ok",
+                _ => "err",
+            }
+        );
+
+        // with_lock: the v1.0.1 panic-safety + v0.13.3 deadline
+        let mut got1 = 0u64;
+        let t0 = Instant::now();
+        let r1 = s.with_lock(|| {
+            got1 = 7;
+            7u64
+        });
+        println!(
+            "s.lock.op1={}",
+            if r1.is_ok() && got1 == 7 && t0.elapsed() < Duration::from_secs(1) {
+                "ok,fast"
+            } else if r1.is_ok() && got1 == 7 {
+                "ok,slow"
+            } else {
+                "err"
+            }
+        );
+        let r2 = s.with_lock(|| -> u64 {
+            panic!("pentest: forced panic under lock")
+        });
+        println!("s.lock.panic={}", if r2.is_err() { "err" } else { "ok_BAD" });
+        let mut got2 = 0u64;
+        let t1 = Instant::now();
+        let r3 = s.with_lock(|| {
+            got2 = 9;
+            9u64
+        });
+        println!(
+            "s.lock.op2={}",
+            if r3.is_ok() && got2 == 9 && t1.elapsed() < Duration::from_secs(1) {
+                "ok,fast"
+            } else if r3.is_ok() && got2 == 9 {
+                "ok,slow"
+            } else {
+                "err"
+            }
+        );
+
+        // contention: a forked child holds the lock ~1s
+        let lockp = format!("{}/var/omnid/lock", root);
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            let fd = unsafe {
+                libc::open(
+                    std::ffi::CString::new(lockp.as_bytes()).unwrap().as_ptr(),
+                    libc::O_RDWR | libc::O_CREAT,
+                    0o600,
+                )
+            };
+            if fd >= 0 {
+                unsafe {
+                    libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB);
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            std::process::exit(0);
+        } else {
+            std::thread::sleep(Duration::from_millis(300));
+            let t2 = Instant::now();
+            let mut got3 = 0u64;
+            let r = s.with_lock(|| {
+                got3 = 5;
+                5u64
+            });
+            let mut status = 0i32;
+            unsafe {
+                libc::waitpid(pid, &mut status, 0);
+            }
+            let el = t2.elapsed();
+            println!(
+                "s.lock.contended={}",
+                if r.is_ok() && el >= Duration::from_millis(500)
+                    && el < Duration::from_secs(5)
+                {
+                    "ok,fast"
+                } else if r.is_ok() {
+                    "ok,other"
+                } else {
+                    "err"
+                }
+            );
+        }
+
+        // secret_path (the proved core decides the name grammar)
+        println!(
+            "s.secret.valid={}",
+            if s.secret_path("key1").is_ok() { "ok" } else { "err" }
+        );
+        println!(
+            "s.secret.invalid={}",
+            if s.secret_path("../evil").is_ok() { "ok_BAD" } else { "err" }
+        );
+
+        // the legacy-layout migration (a SECOND store)
+        let root2 = format!("{}-legacy", root);
+        let s2 = Store::at(PathBuf::from(&root2));
+        s2.ensure();
+        let _ = sys::atomic_write(
+            PathBuf::from(format!("{}/etc/omnid/omnid.conf", root2)).as_path(),
+            "legacy",
+            0o600,
+        );
+        println!("s.migrate.legacy={}", if s2.migrate() { "yes" } else { "no" });
+        println!(
+            "s.migrate.legacy.blob={}",
+            match s2.read_committed() {
+                Ok(c) => format!("ok,{}", c),
+                Err(_) => "err".to_string(),
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
+        println!("end=store");
     }
 }

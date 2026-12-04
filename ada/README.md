@@ -1,10 +1,10 @@
 # omnid ada/ — the W4 shell port (all-Ada end state)
 
-`src/sys.rs` (853 LOC, v1.0.4 bd1694b) and `src/privsep.rs`
-(814 production LOC, same tree) ported to plain Ada: **W4.1 + W4.2**,
-the first two W4 modules in the plan-of-record's riskiest-first
-order ("`pragma Import` bindings + assumed contracts; the
-oracle-pattern from the study").
+`src/sys.rs` (853 LOC, v1.0.4 bd1694b), `src/privsep.rs` (814
+production LOC) and `src/store.rs` (340 production LOC) ported to
+plain Ada: **W4.1 + W4.2 + W4.3**, the first three W4 modules in
+the plan-of-record's riskiest-first order ("`pragma Import`
+bindings + assumed contracts; the oracle-pattern from the study").
 
 ## W4.1 — the syscall layer (`omnid-csys.ads` + `omnid-sys.ad[sb]`)
 
@@ -168,3 +168,77 @@ parse-only; pgrep probes are read-only; ResolvShow/IkedShow are pure
 reads; nothing is loaded, started, stopped, or written anywhere the
 daemon manages — verified `omnid(ok)`, `live == committed: true`
 after every run.
+
+## W4.3 — the datastore (`omnid-store.ad[sb]`)
+
+The full store.rs production half: the `Store` layout
+(`At_Root`/`New_Store`, `Ensure` with the audit v0.9.1 I-4 mode
+tightening — 0750 for the listing-sensitive dirs, 0700 secrets),
+candidate/committed reads and writes over the W4.1 atomic-write,
+the v0.1-layout `Migrate`, history (`History`/`Append_History`/
+`History_Blob`/`Next_Seq` — with the **v1.0.2 traversal fence** at
+BOTH the index parse and the read site), pending and state files
+(the v1.0.2 LOUD-corrupt discipline), `Secret_Path` (the name
+grammar decided by the PROVED `Omnid.Valid.Valid_Secret_Name`, the
+third in-language proved-core integration), and **`With_Lock`**:
+flock(2) with the v0.13.3 25-second DEADLINE (not an infinite
+retry), exponential backoff, and the v1.0.1 panic-safety — an
+exception inside the op releases the lock and surfaces as Err.
+
+### On-disk format compatibility (the hard requirement)
+
+pending.json, state.json and history/index.json are
+`serde_json::to_string_pretty` documents the RUNNING Rust daemon
+reads and writes.  The Ada serializer emits that format
+byte-for-byte (field order = declaration order, 2-space indent,
+serde's string escapes: `\"`, `\\`, `\n`, `\r`, `\t`, `\b`, `\f`,
+`\u00xx` lowercase for other control bytes, raw UTF-8 for
+non-ASCII), and the parser accepts what serde accepts (unknown
+fields skipped, duplicate/missing required keys rejected, strict
+numbers, surrogate-pair `\u` decoding, trailing garbage rejected).
+The differential prints the RAW serialized bytes from both sides —
+byte-equal, proven.
+
+### Differential (`tests/run_store.sh`, on r1 as root)
+
+The oracle mounts the **verbatim** `store.rs` (plus sys/model for
+the helpers; serde_json provides the reference format).  ~55 case
+lines: ensure + exact directory modes, fresh reads, committed
+write/read/publish (mode 0600), the legacy migration, candidate
+round-trip, the history round-trip with next_seq, **the raw index
+bytes twice** (including a control-char + non-ASCII + quote comment
+that exercises the escapes in BOTH directions), the traversal
+fence (three refused names + the pentest-poisoned index that
+corrupts the whole history read), append-over-poison, the pending
+round-trip with **raw pending bytes** + clear + LOUD corrupt, the
+state round-trip with the serde-default universe vecs + **raw
+state bytes** + corrupt, with_lock op/panic/re-acquire (the v1.0.1
+regression: the second op must acquire IMMEDIATELY after the
+panic), with_lock under real contention (a forked child holds the
+lock 1s; the parent must retry through the backoff and acquire,
+not deadline — verified on both sides), and Secret_Path.
+
+**Result: 1 pass / 0 fail**, stable across reruns; W4.2 (2/2) and
+W4.1 (4/4) stay green on the shared csys.ads.
+
+### Recorded notes
+
+* **OpenBSD EWOULDBLOCK is errno 35, not the Linux 11** — probe-
+  verified live (a blocked flock returns 35 on r1); `Csys.E_Again`
+  carries it.  With the wrong value the lock treated contention as
+  a hard error instead of retrying.
+* The lock-contention test needs a short post-fork delay in the
+  PARENT (0.3s) so the child deterministically acquires first —
+  otherwise the flock race is scheduling luck.
+* The JSON number grammar is strict (no leading zeros, no
+  fractions for u64 fields) — serde_json's own strictness, kept
+  for parity.
+* Oversize (> 2^27) secret names read as invalid (the recorded-
+  bound pattern).
+
+## Safety of the W4.3 harness on the production router
+
+Everything lives under `/tmp/omnid-store-*` (removed at exit); the
+flock tests fork children that hold a /tmp lock for 1 second; the
+lock path exercised is the FIXTURE's, never `/var/omnid/lock`; the
+daemon is untouched (verified after every run).

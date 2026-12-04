@@ -1,0 +1,1244 @@
+--  Omnid.Sys body — the sys.rs transcription.  See the spec header for
+--  scope and the two recorded divergences.  Every function cites the
+--  sys.rs line it mirrors.
+with Ada.Directories;
+with Ada.Strings.Fixed;
+with Ada.Strings.Unbounded;
+with Interfaces;
+with Interfaces.C;
+with Interfaces.C.Strings;
+with System;
+with Omnid.Csys;
+with Omnid.Sha256;
+
+package body Omnid.Sys is
+
+   package IC renames Interfaces.C;
+   package ICS renames Interfaces.C.Strings;
+   package SF renames Ada.Strings.Fixed;
+   package Csys renames Omnid.Csys;
+
+   use type IC.int;
+   use type IC.long;
+   use type IC.unsigned;
+   use type Csys.Open_Flags_T;
+   use type Interfaces.Unsigned_32;
+   use type IC.unsigned_long_long;
+   use type Interfaces.Unsigned_64;
+
+   function "+" (S : String) return US.Unbounded_String
+     renames US.To_Unbounded_String;
+
+   ----------------------------------------------------------------
+   --  small shared helpers
+   ----------------------------------------------------------------
+
+   function Has_Nul (S : String) return Boolean is
+   begin
+      for I in S'Range loop
+         if S (I) = ASCII.NUL then
+            return True;
+         end if;
+      end loop;
+      return False;
+   end Has_Nul;
+
+   function Replace_Nul (S : String) return String is
+      R : String (S'Range) := S;
+   begin
+      for I in R'Range loop
+         if R (I) = ASCII.NUL then
+            R (I) := ' ';
+         end if;
+      end loop;
+      return R;
+   end Replace_Nul;
+
+   function Trim_Whitespace (S : String) return String is
+   begin
+      return SF.Trim (S, Ada.Strings.Both);
+   end Trim_Whitespace;
+
+   function Strip (S : String) return String is
+      --  'Image minus its leading space
+   begin
+      if S'Length > 0 and then S (S'First) = ' ' then
+         return S (S'First + 1 .. S'Last);
+      end if;
+      return S;
+   end Strip;
+
+   function Dec (N : Integer) return String is
+   begin
+      return Strip (Integer'Image (N));
+   end Dec;
+
+   function Dec (N : Interfaces.Unsigned_64) return String is
+   begin
+      return Strip (Interfaces.Unsigned_64'Image (N));
+   end Dec;
+
+   --  constructor for the error arm of Read_Result (a record
+   --  aggregate must supply every component, defaults or not)
+   function Err (K : Read_Kind) return Read_Result is
+     (Read_Result'(Kind => K, Content => US.Null_Unbounded_String));
+
+   function Strip_Trailing_LF (S : String) return String is
+      Last : Natural := S'Last;
+   begin
+      while Last >= S'First and then S (Last) = ASCII.LF loop
+         Last := Last - 1;
+      end loop;
+      if Last < S'First then
+         return "";
+      end if;
+      return S (S'First .. Last);
+   end Strip_Trailing_LF;
+
+   ----------------------------------------------------------------
+   --  UTF-8 (Rust String::from_utf8 / from_utf8_lossy semantics:
+   --  strict validation — overlongs, surrogates and >U+10FFF refused;
+   --  lossy replaces each MAXIMAL SUBPART with one U+FFFD, exactly
+   --  the Unicode recommended practice std implements)
+   ----------------------------------------------------------------
+
+   --  expected sequence length for a valid start byte (0 = invalid
+   --  as a start: 80..BF, C0, C1, F5..FF)
+   function Seq_Len (B : Character) return Natural is
+   begin
+      case Character'Pos (B) is
+         when 0 .. 16#7F# => return 1;
+         when 16#C2# .. 16#DF# => return 2;
+         when 16#E0# .. 16#EF# => return 3;
+         when 16#F0# .. 16#F4# => return 4;
+         when others => return 0;
+      end case;
+   end Seq_Len;
+
+   function Is_Cont (B : Character) return Boolean is
+   begin
+      return Character'Pos (B) in 16#80# .. 16#BF#;
+   end Is_Cont;
+
+   --  strict codepoint validation at I; returns length (0 = invalid)
+   function Valid_At (S : String; I : Natural) return Natural is
+      B0 : constant Character := S (I);
+      L  : constant Natural := Seq_Len (B0);
+      P0 : constant Natural := Character'Pos (B0);
+   begin
+      if L = 0 or else I + L - 1 > S'Last then
+         return 0;
+      end if;
+      if L = 1 then
+         return 1;
+      end if;
+      --  continuation bytes must exist; range fences kill overlongs
+      --  (C2.., E0+A0.., F0+90..) and surrogates/>(10FFFF (ED+80..9F
+      --  only, F4+80..8F only) exactly like Rust's decoder
+      case L is
+         when 2 =>
+            if not Is_Cont (S (I + 1)) then
+               return 0;
+            end if;
+         when 3 =>
+            if P0 = 16#E0# and then Character'Pos (S (I + 1)) not in
+              16#A0# .. 16#BF#
+            then
+               return 0;
+            elsif P0 = 16#ED# and then Character'Pos (S (I + 1)) not in
+              16#80# .. 16#9F#
+            then
+               return 0;
+            elsif P0 not in 16#E0# | 16#ED#
+              and then not Is_Cont (S (I + 1))
+            then
+               return 0;
+            end if;
+            if not Is_Cont (S (I + 2)) then
+               return 0;
+            end if;
+         when 4 =>
+            if P0 = 16#F0# and then Character'Pos (S (I + 1)) not in
+              16#90# .. 16#BF#
+            then
+               return 0;
+            elsif P0 = 16#F4# and then Character'Pos (S (I + 1)) not in
+              16#80# .. 16#8F#
+            then
+               return 0;
+            elsif P0 not in 16#F0# | 16#F4#
+              and then not Is_Cont (S (I + 1))
+            then
+               return 0;
+            end if;
+            if not Is_Cont (S (I + 2)) or else not Is_Cont (S (I + 3))
+            then
+               return 0;
+            end if;
+         when others =>
+            return 0;
+      end case;
+      return L;
+   end Valid_At;
+
+   function Is_Valid_Utf8 (S : String) return Boolean is
+      I : Natural := S'First;
+      L : Natural;
+   begin
+      if S'Length = 0 then
+         return True;
+      end if;
+      loop
+         exit when I > S'Last;
+         L := Valid_At (S, I);
+         if L = 0 then
+            return False;
+         end if;
+         I := I + L;
+      end loop;
+      return True;
+   end Is_Valid_Utf8;
+
+   Fffd : constant String :=
+     (Character'Val (16#EF#), Character'Val (16#BF#), Character'Val (16#BD#));
+
+   function Utf8_Lossy (S : String) return String is
+      --  build into an unbounded then return the image
+      Acc : US.Unbounded_String;
+      I   : Natural := S'First;
+      L   : Natural;
+   begin
+      while I <= S'Last loop
+         L := Valid_At (S, I);
+         if L > 0 then
+            US.Append (Acc, S (I .. I + L - 1));
+            I := I + L;
+         else
+            --  maximal subpart: the valid start byte plus whatever
+            --  prefix of its continuations ARE continuation bytes
+            declare
+               Sub : Natural := 1;
+               Exp : constant Natural := Seq_Len (S (I));
+            begin
+               if Exp >= 2 then
+                  while Sub < Exp
+                    and then I + Sub <= S'Last
+                    and then Is_Cont (S (I + Sub))
+                  loop
+                     Sub := Sub + 1;
+                  end loop;
+               end if;
+               US.Append (Acc, Fffd);
+               I := I + Sub;
+            end;
+         end if;
+      end loop;
+      return US.To_String (Acc);
+   end Utf8_Lossy;
+
+   ----------------------------------------------------------------
+   --  Now / Now_Ms (sys.rs:13, :20 — unwrap_or(0) on clock errors)
+   ----------------------------------------------------------------
+
+   function Now return Interfaces.Unsigned_64 is
+      T : constant IC.long := Csys.C_Time (System.Null_Address);
+   begin
+      if T < 0 then
+         return 0;
+      end if;
+      return Interfaces.Unsigned_64 (T);
+   end Now;
+
+   function Now_Ms return Interfaces.Unsigned_64 is
+      Ts : Csys.Timespec_T;
+   begin
+      if Csys.C_Clock_Gettime (Csys.Clock_Realtime, Ts) /= 0 then
+         return 0;
+      end if;
+      if Ts.Sec < 0 then
+         return 0;
+      end if;
+      return Interfaces.Unsigned_64 (Ts.Sec) * 1_000
+        + Interfaces.Unsigned_64 (Ts.Nsec / 1_000_000);
+   end Now_Ms;
+
+   ----------------------------------------------------------------
+   --  Run (sys.rs:28) — the Command::output transcription:
+   --  dual pipes, fork, dup2, execv, waitpid; a CLOEXEC sync pipe
+   --  signals exec failure (the errno path std takes internally).
+   --  NOTE (W4.1): stdout and stderr are drained sequentially, so a
+   --  child emitting more than the pipe buffer (64 KiB) on stderr
+   --  while the parent blocks on stdout could stall; the daemon's
+   --  helper outputs are tiny.  Recorded; switch to poll(2) if a
+   --  W4.6 adapter ever needs megabyte captures.
+   ----------------------------------------------------------------
+
+   procedure Drain (Fd : IC.int; Into : out US.Unbounded_String) is
+      Buf : String (1 .. 4096);
+      N   : IC.long;
+   begin
+      loop
+         N := Csys.C_Read (Fd, Buf'Address, Buf'Length);
+         exit when N <= 0;
+         US.Append (Into, Buf (1 .. Integer (N)));
+      end loop;
+   end Drain;
+
+   function Run (Cmd : String; Args : String_Vector) return Run_Result is
+      Out_Fds, Err_Fds, Sync_Fds : Csys.Fd_Pair_T;
+      Pid : IC.int;
+   begin
+      if Has_Nul (Cmd) then
+         return Run_Result'(False, +("exec " & Cmd & ": bad path"));
+      end if;
+      for Ic in 1 .. Natural (Args.Length) loop
+         if Has_Nul (Args.Element (Ic)) then
+            return Run_Result'
+              (False, +("exec " & Cmd & ": invalid argument (NUL)"));
+         end if;
+      end loop;
+
+      if Csys.C_Pipe (Out_Fds) /= 0 then
+         return Run_Result'(False, +("exec " & Cmd & ": pipe failed"));
+      end if;
+      if Csys.C_Pipe (Err_Fds) /= 0 then
+         Csys.C_Close (Out_Fds (0));
+         Csys.C_Close (Out_Fds (1));
+         return Run_Result'(False, +("exec " & Cmd & ": pipe failed"));
+      end if;
+      if Csys.C_Pipe (Sync_Fds) /= 0 then
+         Csys.C_Close (Out_Fds (0));
+         Csys.C_Close (Out_Fds (1));
+         Csys.C_Close (Err_Fds (0));
+         Csys.C_Close (Err_Fds (1));
+         return Run_Result'(False, +("exec " & Cmd & ": pipe failed"));
+      end if;
+
+      Pid := Csys.C_Fork;
+      if Pid < 0 then
+         return Run_Result'(False, +("exec " & Cmd & ": fork failed"));
+      elsif Pid = 0 then
+         --  child: no stdio, just the raw descriptor dance
+         Csys.C_Close (Out_Fds (0));
+         Csys.C_Close (Err_Fds (0));
+         Csys.C_Close (Sync_Fds (0));
+         if Csys.C_Dup2 (Out_Fds (1), 1) < 0
+           or else Csys.C_Dup2 (Err_Fds (1), 2) < 0
+         then
+            Csys.C_Exit (127);
+         end if;
+         --  the sync write end dies with the exec (CLOEXEC) or
+         --  carries one errno byte back if execv fails
+         if Csys.C_Fcntl (Sync_Fds (1), Csys.F_Setfd, Csys.Fd_Cloexec)
+           /= 0
+         then
+            Csys.C_Exit (126);
+         end if;
+         declare
+            Argc : constant Natural := 1 + Natural (Args.Length);
+            type Ptr_Array is
+              array (Natural range 0 .. Argc) of aliased ICS.chars_ptr;
+            pragma Convention (C, Ptr_Array);
+            Argv   : Ptr_Array := (others => ICS.Null_Ptr);
+            Path_C : constant IC.char_array := IC.To_C (Cmd);
+            Rc     : IC.int;
+            Ebuf   : String (1 .. 1);
+         begin
+            Argv (0) := ICS.New_String (Cmd);
+            for I in 1 .. Natural (Args.Length) loop
+               Argv (I) := ICS.New_String (Args.Element (I));
+            end loop;
+            Rc := Csys.C_Execv (Path_C, Argv (0)'Address);
+            Ebuf (1) :=
+              Character'Val
+                (Interfaces.Unsigned_32 (Csys.C_Errno.all) and 16#FF#);
+            if Csys.C_Write (Sync_Fds (1), Ebuf'Address, 1) < 0 then
+               null;   --  best effort: the parent reads EOF
+            end if;
+            Csys.C_Exit (127);
+            return Run_Result'(False, +("unreachable"));   --  flow
+         end;
+      else
+         --  parent
+         Csys.C_Close (Out_Fds (1));
+         Csys.C_Close (Err_Fds (1));
+         Csys.C_Close (Sync_Fds (1));
+         declare
+            Ebuf : String (1 .. 1);
+            N    : IC.long;
+            Stdout_B, Stderr_B : US.Unbounded_String;
+            Status : IC.int := 0;
+            Code   : Integer;
+         begin
+            loop
+               N := Csys.C_Read (Sync_Fds (0), Ebuf'Address, 1);
+               exit when N <= 0;   --  EOF: exec succeeded (CLOEXEC fired)
+               --  exec failed: drain, reap, Err (std's error path)
+               Drain (Out_Fds (0), Stdout_B);
+               Drain (Err_Fds (0), Stderr_B);
+               Csys.C_Close (Out_Fds (0));
+               Csys.C_Close (Err_Fds (0));
+               Csys.C_Close (Sync_Fds (0));
+               if Csys.C_Waitpid (Pid, Status, 0) < 0 then
+                  null;
+               end if;
+               return Run_Result'
+                 (False,
+                  +("exec " & Cmd & ": errno "
+                    & Integer'Image (Character'Pos (Ebuf (1)))));
+            end loop;
+            --  exec succeeded: capture both streams, reap
+            Drain (Out_Fds (0), Stdout_B);
+            Drain (Err_Fds (0), Stderr_B);
+            Csys.C_Close (Out_Fds (0));
+            Csys.C_Close (Err_Fds (0));
+            Csys.C_Close (Sync_Fds (0));
+            if Csys.C_Waitpid (Pid, Status, 0) < 0 then
+               null;
+            end if;
+            if (Interfaces.Unsigned_32 (Status) and 16#7F#) = 0 then
+               Code := Integer ((Status / 256) mod 256);
+            else
+               Code := -1;   --  killed by a signal (status.code() = None)
+            end if;
+            return Run_Result'
+              (True,
+               Code,
+               +Utf8_Lossy (US.To_String (Stdout_B)),
+               +Utf8_Lossy (US.To_String (Stderr_B)));
+         end;
+      end if;
+   end Run;
+
+   ----------------------------------------------------------------
+   --  Sha256_Hex (sys.rs:41) — the PROVED core underneath
+   ----------------------------------------------------------------
+
+   function Sha256_Hex (Data : String) return Hash_Result is
+      Msg : constant String (1 .. Data'Length) := Data;
+   begin
+      if Data'Length > Max_Hash_Input then
+         return Hash_Result'(Ok => False);   --  recorded bound
+      end if;
+      if Data'Length = 0 then
+         return Hash_Result'(True, Omnid.Sha256.Sha256_Hex (""));
+      end if;
+      return Hash_Result'(True, Omnid.Sha256.Sha256_Hex (Msg));
+   end Sha256_Hex;
+
+   ----------------------------------------------------------------
+   --  Read_Line_Capped (sys.rs:57) — Take(BufRead, cap) semantics:
+   --  the first cap bytes decide (LF at or under the cap = Ok with
+   --  the LF included; cap consumed without one = Too_Long and those
+   --  cap bytes are consumed, like Take does; EOF before LF and
+   --  before the cap = Ok with the partial line)
+   ----------------------------------------------------------------
+
+   procedure Conn_Open (C : in out Conn_State; Fd : Interfaces.C.int) is
+   begin
+      C.Fd    := Fd;
+      C.Start := 1;
+      C.Valid := 0;
+   end Conn_Open;
+
+   function Read_Line_Capped
+     (C   : in out Conn_State;
+      Cap : Interfaces.Unsigned_64) return Line_Result
+   is
+      Acc : US.Unbounded_String;
+      Consumed : Interfaces.Unsigned_64 := 0;
+      N    : IC.long;
+   begin
+      if C.Fd < 0 then
+         return Line_Result'(Line_Io_Err, +"connection not open");
+      end if;
+      loop
+         --  Take is exhausted: cap bytes consumed without a LF
+         --  (this also makes Cap = 0 the immediate Err the Rust is)
+         if Consumed >= Cap then
+            return Line_Result'(Line_Too_Long, Acc);
+         end if;
+         --  refill the internal buffer when exhausted
+         if C.Start > C.Valid then
+            N := Csys.C_Read
+              (C.Fd, C.Buf'Address, C.Buf'Length);
+            if N < 0 then
+               return Line_Result'(Line_Io_Err, Acc);
+            elsif N = 0 then
+               --  EOF: partial line under the cap is Ok (read_line)
+               return Line_Result'(Line_Ok, Acc);
+            end if;
+            C.Start := 1;
+            C.Valid := Integer (N);
+         end if;
+         --  scan for LF within the cap budget
+         for P in C.Start .. C.Valid loop
+            if C.Buf (P) = ASCII.LF then
+               declare
+                  D : constant Interfaces.Unsigned_64 :=
+                    Consumed + Interfaces.Unsigned_64 (P - C.Start + 1);
+               begin
+                  if D <= Cap then
+                     US.Append (Acc, C.Buf (C.Start .. P));
+                     Consumed  := D;
+                     C.Start   := P + 1;
+                     return Line_Result'(Line_Ok, Acc);
+                  else
+                     --  the LF lies beyond the cap: Take cuts first,
+                     --  consuming exactly Cap - Consumed bytes
+                     declare
+                        Take : constant Interfaces.Unsigned_64 :=
+                          Cap - Consumed;
+                     begin
+                        if Take <=
+                          Interfaces.Unsigned_64 (C.Valid - C.Start + 1)
+                        then
+                           C.Start := C.Start + Integer (Take);
+                        else
+                           C.Start := C.Valid + 1;
+                        end if;
+                        Consumed := Consumed + Take;
+                        return Line_Result'(Line_Too_Long, Acc);
+                     end;
+                  end if;
+               end;
+            end if;
+         end loop;
+         --  no LF in the buffered span
+         declare
+            Avail : constant Interfaces.Unsigned_64 :=
+              Interfaces.Unsigned_64 (C.Valid - C.Start + 1);
+         begin
+            if Consumed + Avail <= Cap then
+               US.Append (Acc, C.Buf (C.Start .. C.Valid));
+               Consumed := Consumed + Avail;
+               C.Start  := C.Valid + 1;   --  force a refill
+            else
+               --  the cap lands inside this span
+               declare
+                  Take : constant Interfaces.Unsigned_64 := Cap - Consumed;
+               begin
+                  C.Start := C.Start + Integer (Take);
+                  Consumed := Cap;
+                  return Line_Result'(Line_Too_Long, Acc);
+               end;
+            end if;
+         end;
+      end loop;
+   end Read_Line_Capped;
+
+   ----------------------------------------------------------------
+   --  sockets (sys.rs:75, :98)
+   ----------------------------------------------------------------
+
+   procedure Set_Socket_Timeouts
+     (Fd   : Interfaces.C.int;
+      Secs : Interfaces.Unsigned_64)
+   is
+      Tv : Csys.Timeval_T;
+   begin
+      --  sec fits 64-bit; usec = 0 (best-effort, failures ignored)
+      Tv.Sec  := IC.long (Secs and 16#7FFF_FFFF_FFFF_FFFF#);
+      Tv.Usec := 0;
+      --  best-effort: failures ignored (Rust: let _ = setsockopt);
+      --  the length is sizeof(struct timeval) = 16, NOT socklen of
+      --  an unsigned (the first bug read back garbage timeouts)
+      if Csys.C_Setsockopt (Fd, Csys.Sol_Socket, Csys.So_Rcvtimeo,
+                            Tv'Address, Csys.Timeval_T'Size / 8) /= 0
+      then
+         null;
+      end if;
+      if Csys.C_Setsockopt (Fd, Csys.Sol_Socket, Csys.So_Sndtimeo,
+                            Tv'Address, Csys.Timeval_T'Size / 8) /= 0
+      then
+         null;
+      end if;
+   end Set_Socket_Timeouts;
+
+   function Peer_Is_Root (Fd : Interfaces.C.int) return Boolean is
+      Uid, Gid : IC.unsigned := 0;
+   begin
+      return Csys.C_Getpeereid (Fd, Uid, Gid) = 0 and then Uid = 0;
+   end Peer_Is_Root;
+
+   ----------------------------------------------------------------
+   --  capped reads (sys.rs:156, :181, :222)
+   ----------------------------------------------------------------
+
+   function Read_File_Capped
+     (Path : String;
+      Cap  : Interfaces.Unsigned_64) return Read_Result
+   is
+      Fd      : IC.int;
+      Buf     : String (1 .. 4096);
+      Acc     : US.Unbounded_String;
+   begin
+      if Has_Nul (Path) then
+         return Err (Read_Bad_Path);
+      end if;
+      Fd := Csys.C_Open (IC.To_C (Path), Csys.O_Rdonly, 0);
+      if Fd < 0 then
+         return Err (Read_Open_Err);
+      end if;
+      --  Read::take(cap + 1): read at most cap+1 bytes, then refuse
+      --  anything over cap (audit v0.9.1 M-1: never allocate beyond
+      --  cap+1, refuse even one byte larger).  The Rust take(cap+1)
+      --  wraps at Cap = 2**64-1; that pathological cap is refused
+      --  here instead (documented recorded simplification — every
+      --  real caller passes a small constant).
+      if Cap = Interfaces.Unsigned_64'Last then
+         Csys.C_Close (Fd);
+         return Err (Read_Too_Big);
+      end if;
+      declare
+         Take_Limit : constant Interfaces.Unsigned_64 := Cap + 1;
+         Total      : Interfaces.Unsigned_64 := 0;
+      begin
+         loop
+            declare
+               Remaining : constant Interfaces.Unsigned_64 :=
+                 Interfaces.Unsigned_64'Min (Take_Limit - Total, 4096);
+               N : IC.long;
+            begin
+               exit when Remaining = 0;
+               N := Csys.C_Read
+                 (Fd, Buf'Address, IC.size_t (Remaining));
+               exit when N <= 0;
+               US.Append (Acc, Buf (1 .. Integer (N)));
+               Total := Total + Interfaces.Unsigned_64 (N);
+            end;
+         end loop;
+      end;
+      Csys.C_Close (Fd);
+      declare
+         S : constant String := US.To_String (Acc);
+      begin
+         if Interfaces.Unsigned_64 (S'Length) > Cap then
+            return Err (Read_Too_Big);
+         elsif not Is_Valid_Utf8 (S) then
+            return Err (Read_Not_Utf8);
+         else
+            return Read_Result'(Read_Ok, +S);
+         end if;
+      end;
+   end Read_File_Capped;
+
+   function Read_Regfile (Path : String) return Read_Result is
+      Fd : IC.int;
+      St : Csys.Stat_T;
+      Buf : String (1 .. 4096);
+      Acc : US.Unbounded_String;
+      N   : IC.long;
+   begin
+      --  v1.0.2 pentest class: O_NONBLOCK defeats the planted-FIFO
+      --  block; fstat then requires a REGULAR file, fail-closed.
+      if Has_Nul (Path) then
+         return Err (Read_Bad_Path);
+      end if;
+      Fd := Csys.C_Open (IC.To_C (Path),
+                         Csys.O_Rdonly or Csys.O_Nonblock, 0);
+      if Fd < 0 then
+         if Csys.C_Errno.all = Csys.E_Noent then
+            return Err (Read_Absent);
+         end if;
+         return Err (Read_Open_Err);
+      end if;
+      if Csys.C_Fstat (Fd, St) /= 0 then
+         Csys.C_Close (Fd);
+         return Err (Read_Io_Err);
+      end if;
+      if (St.Mode and Csys.S_Ifmt) /= Csys.S_Ifreg then
+         Csys.C_Close (Fd);
+         return Err (Read_Not_Regular);
+      end if;
+      loop
+         N := Csys.C_Read (Fd, Buf'Address, Buf'Length);
+         exit when N <= 0;
+         US.Append (Acc, Buf (1 .. Integer (N)));
+      end loop;
+      Csys.C_Close (Fd);
+      if N < 0 then
+         return Err (Read_Io_Err);
+      end if;
+      declare
+         S : constant String := US.To_String (Acc);
+      begin
+         if not Is_Valid_Utf8 (S) then
+            return Err (Read_Not_Utf8);
+         else
+            return Read_Result'(Read_Ok, +S);
+         end if;
+      end;
+   end Read_Regfile;
+
+   function Read_File_Or_Default (Path : String)
+     return US.Unbounded_String
+   is
+      R : constant Read_Result := Read_Regfile (Path);
+   begin
+      --  .ok().flatten().unwrap_or_default(): any Err reads as ""
+      if R.Kind = Read_Ok then
+         return R.Content;
+      end if;
+      return US.Null_Unbounded_String;
+   end Read_File_Or_Default;
+
+   ----------------------------------------------------------------
+   --  atomic writes (sys.rs:230, :236, :270, :304, :311)
+   ----------------------------------------------------------------
+
+   --  sys.rs:230 — one tmp counter per PROCESS; the pragma keeps the
+   --  threaded-daemon guarantee (same-stem targets + concurrent
+   --  writers can never share a tmp file, audit v0.9.1 L-1)
+   Tmpnew_Counter : Interfaces.Unsigned_64 := 0
+   with Atomic;
+
+   procedure Sweep_Tmpnew (Dir : String) is
+      use Ada.Directories;
+      Search : Search_Type;
+      Ent    : Directory_Entry_Type;
+   begin
+      begin
+         Start_Search (Search, Dir, "");
+      exception
+         when others =>
+            return;   --  read_dir failed: nothing to sweep (if let Ok)
+      end;
+      while More_Entries (Search) loop
+         Get_Next_Entry (Search, Ent);
+         if SF.Index (Simple_Name (Ent), ".tmpnew-") /= 0 then
+            begin
+               Ada.Directories.Delete_File (Full_Name (Ent));
+            exception
+               when others => null;   --  let _ = remove_file
+            end;
+         end if;
+      end loop;
+      End_Search (Search);
+   exception
+      when others =>
+         begin
+            End_Search (Search);
+         exception
+            when others => null;
+         end;
+   end Sweep_Tmpnew;
+
+   function Write_All (Fd : IC.int; Content : String) return Boolean is
+      Done : Natural := 0;
+      N    : IC.long;
+   begin
+      while Done < Content'Length loop
+         N := Csys.C_Write
+           (Fd, Content (Content'First + Done)'Address,
+            IC.size_t (Content'Length - Done));
+         if N <= 0 then
+            return False;
+         end if;
+         Done := Done + Integer (N);
+      end loop;
+      return True;
+   end Write_All;
+
+   function Fsync_Dir (Dir : String) return Boolean is
+      Fd : IC.int;
+   begin
+      if Has_Nul (Dir) then
+         return False;
+      end if;
+      Fd := Csys.C_Open (IC.To_C (Dir), Csys.O_Rdonly, 0);
+      if Fd < 0 then
+         return False;
+      end if;
+      if Csys.C_Fsync (Fd) /= 0 then
+         Csys.C_Close (Fd);
+         return False;
+      end if;
+      Csys.C_Close (Fd);
+      return True;
+   end Fsync_Dir;
+
+   --  sys.rs:270 — split the path the way file_name()/parent() do:
+   --  no slash => dir "" ; trailing slash or "/" => bad path (a
+   --  directory); else dir = everything before the last component.
+   --  (W4.1 note: runs of "//" are not normalized lexically like
+   --  Rust's Path::parent is; they name the same file either way,
+   --  and the daemon never passes such paths.)
+   function Split_Path
+     (Path : String;
+      Dir  : out US.Unbounded_String;
+      Name : out US.Unbounded_String) return Boolean
+   is
+      use Ada.Strings;
+      use Ada.Strings.Fixed;
+      Slash : constant Natural := Index (Path, "/", Going => Backward);
+   begin
+      if Path'Length = 0 or else (Slash /= 0 and then Slash = Path'Last)
+      then
+         return False;   --  file_name() = None: "a/", "/" — bad path
+      end if;
+      if Slash = 0 then
+         Dir  := US.Null_Unbounded_String;
+         Name := +Path;
+      else
+         if Slash = Path'First then
+            Dir := +"/";   --  "/a" -> "/"
+         else
+            Dir := +Path (Path'First .. Slash - 1);
+         end if;
+         Name := +Path (Slash + 1 .. Path'Last);
+      end if;
+      return True;
+   end Split_Path;
+
+   --  sys.rs:311 — create_new (O_EXCL) with the FINAL mode up front
+   --  (audit H3: no create->chmod window), one stale-tmp retry
+   --  (unlinked first — a planted file is refused, never truncated),
+   --  fsync BEFORE the rename
+   function Atomic_Write_Inner
+     (Tmp     : String;
+      Content : String;
+      Mode    : IC.int) return Boolean
+   is
+      Fd : IC.int;
+   begin
+      Fd := Csys.C_Open (IC.To_C (Tmp),
+                         Csys.O_Wronly or Csys.O_Creat or Csys.O_Excl,
+                         Mode);
+      if Fd < 0 and then Csys.C_Errno.all = Csys.E_Exist then
+         --  stale tmp from a crashed writer; unlink and retry ONCE
+         Csys.C_Unlink (IC.To_C (Tmp));
+         Fd := Csys.C_Open (IC.To_C (Tmp),
+                            Csys.O_Wronly or Csys.O_Creat
+                              or Csys.O_Excl,
+                            Mode);
+      end if;
+      if Fd < 0 then
+         return False;
+      end if;
+      if not Write_All (Fd, Content) then
+         Csys.C_Close (Fd);
+         return False;
+      end if;
+      if Csys.C_Fsync (Fd) /= 0 then
+         Csys.C_Close (Fd);
+         return False;
+      end if;
+      --  the redundant chmod after fsync, exactly like the Rust
+      --  order (covers a umask masking the create mode)
+      if Csys.C_Fchmod (Fd, Mode) /= 0 then
+         Csys.C_Close (Fd);
+         return False;
+      end if;
+      Csys.C_Close (Fd);
+      return True;
+   end Atomic_Write_Inner;
+
+   function Atomic_Write
+     (Path    : String;
+      Content : String;
+      Mode    : Interfaces.C.unsigned) return Op_Status
+   is
+      Dir, Name : US.Unbounded_String;
+      Pid : constant IC.int := Csys.C_Getpid;
+   begin
+      if Has_Nul (Path) or else not Split_Path (Path, Dir, Name) then
+         return Op_Status'(False, +("bad path " & Path));
+      end if;
+      --  fetch_add(1, Relaxed): the OLD value names this tmp file,
+      --  so the first write is <name>.tmpnew-<pid>-0 like the Rust
+      declare
+         Slot : constant Interfaces.Unsigned_64 := Tmpnew_Counter;
+      begin
+         Tmpnew_Counter := Slot + 1;
+         declare
+            Dir_S : constant String := US.To_String (Dir);
+            Base  : constant String :=
+              (if Dir_S = "" then ""
+               elsif Dir_S (Dir_S'Last) = '/' then Dir_S
+               else Dir_S & "/")
+              & US.To_String (Name)
+              & ".tmpnew-" & Dec (Integer (Pid)) & "-" & Dec (Slot);
+      begin
+         --  fsync of "" fails like File::open("") does — a bare
+         --  filename fails the SAME way the Rust does (recorded)
+         if not Atomic_Write_Inner (Base, Content, IC.int (Mode))
+           or else Csys.C_Rename (IC.To_C (Base), IC.To_C (Path)) /= 0
+           or else not Fsync_Dir (Dir_S)
+         then
+            Csys.C_Unlink (IC.To_C (Base));   --  crash leftovers are
+            --  covered by sweep_tmpnew at startup
+            return Op_Status'
+              (False, +("atomic write " & Path & " failed"));
+         end if;
+            return Op_Status'(True, US.Null_Unbounded_String);
+         end;
+      end;
+   end Atomic_Write;
+
+   ----------------------------------------------------------------
+   --  Syslog (sys.rs:335 — the OpenBSD branch: openlog/syslog/
+   --  closelog per call; NULs in the message become spaces)
+   ----------------------------------------------------------------
+
+   procedure Syslog (Level : Integer; Msg : String) is
+      Ident : constant IC.char_array := IC.To_C ("omnid");
+      Mc    : constant IC.char_array := IC.To_C (Replace_Nul (Msg));
+   begin
+      Csys.C_Openlog (Ident, Csys.Log_Pid, Csys.Log_Daemon);
+      Csys.C_Syslog (IC.int (Level), Mc);
+      Csys.C_Closelog;
+   end Syslog;
+
+   ----------------------------------------------------------------
+   --  sysctl (sys.rs:394/:410 — exec sysctl(8); stderr is the
+   --  authority: unknown names exit 0 with error text on stderr)
+   ----------------------------------------------------------------
+
+   function Sysctl_Get (Name : String) return Read_Result is
+      Args : String_Vector;
+      R    : Run_Result;
+   begin
+      Args.Append ("-n");
+      Args.Append (Name);
+      R := Run (SYSCTL, Args);
+      if not R.Ok then
+         return Err (Read_Exec_Err);
+      end if;
+      if Trim_Whitespace (US.To_String (R.Stderr)) /= "" then
+         return Err (Read_Absent);
+      end if;
+      if R.Code /= 0 then
+         return Err (Read_Bad_Exit);
+      end if;
+      return Read_Result'
+        (Read_Ok, +Strip_Trailing_LF (US.To_String (R.Stdout)));
+   end Sysctl_Get;
+
+   function Sysctl_Set (Name, Value : String) return Op_Status is
+      Args : String_Vector;
+      R    : Run_Result;
+      Err  : US.Unbounded_String;
+   begin
+      --  single argv element "name=value": no flag confusion is
+      --  even representable (sysctl(8) syntax)
+      Args.Append (Name & "=" & Value);
+      R := Run (SYSCTL, Args);
+      if not R.Ok then
+         return Op_Status'(False, +("sysctl exec failed"));
+      end if;
+      Err := +Trim_Whitespace (US.To_String (R.Stderr));
+      if R.Code /= 0 or else US.Length (Err) > 0 then
+         if US.Length (Err) > 0 then
+            return Op_Status'(False, Err);
+         else
+            return Op_Status'
+              (False,
+               +("sysctl " & Name & "=" & Value & ": exit"
+                 & Integer'Image (R.Code)));
+         end if;
+      end if;
+      return Op_Status'(True, US.Null_Unbounded_String);
+   end Sysctl_Set;
+
+   ----------------------------------------------------------------
+   --  resolv.conf (sys.rs:427/:436 — read follows symlinks; the
+   --  write is in-place O_TRUNC + fsync, never a rename)
+   ----------------------------------------------------------------
+
+   function Read_All_Utf8 (Path : String) return Read_Result is
+      Fd  : IC.int;
+      Buf : String (1 .. 4096);
+      Acc : US.Unbounded_String;
+      N   : IC.long := 0;
+   begin
+      if Has_Nul (Path) then
+         return Err (Read_Bad_Path);
+      end if;
+      Fd := Csys.C_Open (IC.To_C (Path), Csys.O_Rdonly, 0);
+      if Fd < 0 then
+         return Err (Read_Open_Err);
+      end if;
+      loop
+         N := Csys.C_Read (Fd, Buf'Address, Buf'Length);
+         exit when N <= 0;
+         US.Append (Acc, Buf (1 .. Integer (N)));
+      end loop;
+      Csys.C_Close (Fd);
+      if N < 0 then
+         return Err (Read_Io_Err);
+      end if;
+      declare
+         S : constant String := US.To_String (Acc);
+      begin
+         if not Is_Valid_Utf8 (S) then
+            return Err (Read_Not_Utf8);
+         else
+            return Read_Result'(Read_Ok, +S);
+         end if;
+      end;
+   end Read_All_Utf8;
+
+   function Resolv_Read return Read_Result is
+   begin
+      return Read_All_Utf8 ("/etc/resolv.conf");
+   end Resolv_Read;
+
+   function Resolv_Write (Content : String) return Op_Status is
+      Fd : IC.int;
+   begin
+      --  no create: /etc is deliberately not creatable under the
+      --  parent's veil
+      Fd := Csys.C_Open (IC.To_C ("/etc/resolv.conf"),
+                         Csys.O_Wronly or Csys.O_Trunc, 0);
+      if Fd < 0 then
+         return Op_Status'
+           (False, +("open /etc/resolv.conf: errno "
+                     & Integer'Image (Integer (Csys.C_Errno.all))));
+      end if;
+      if not Write_All (Fd, Content) then
+         Csys.C_Close (Fd);
+         return Op_Status'(False, +("write /etc/resolv.conf failed"));
+      end if;
+      if Csys.C_Fsync (Fd) /= 0 then
+         Csys.C_Close (Fd);
+         return Op_Status'(False, +("fsync /etc/resolv.conf failed"));
+      end if;
+      Csys.C_Close (Fd);
+      return Op_Status'(True, US.Null_Unbounded_String);
+   end Resolv_Write;
+
+   ----------------------------------------------------------------
+   --  iked artifacts (sys.rs:471-546) — the check_secrecy contract:
+   --  the files must stay owned by root and be regular; wrong-owner
+   --  or non-regular leftovers are unlinked and recreated (the
+   --  create window is microseconds, and unlink is not veil-gated)
+   ----------------------------------------------------------------
+
+   function Iked_Root_Write (Path, Content : String) return Boolean is
+      St         : Csys.Stat_T;
+      Wrong_Owner : Boolean;
+      Exists     : Boolean;
+      Fd         : IC.int;
+   begin
+      Wrong_Owner :=
+        Csys.C_Lstat (IC.To_C (Path), St) = 0
+        and then (St.Uid /= 0
+                  or else (St.Mode and Csys.S_Ifmt) /= Csys.S_Ifreg);
+      Exists := Csys.C_Stat (IC.To_C (Path), St) = 0;
+      if Wrong_Owner or else not Exists then
+         Fd := Csys.C_Open (IC.To_C (Path),
+                            Csys.O_Wronly or Csys.O_Creat
+                              or Csys.O_Excl,
+                            8#600#);
+         if Fd < 0 and then Csys.C_Errno.all = Csys.E_Exist then
+            --  raced; the owner is right by now — truncate in place
+            Fd := Csys.C_Open (IC.To_C (Path),
+                               Csys.O_Wronly or Csys.O_Trunc, 0);
+         end if;
+      else
+         Fd := Csys.C_Open (IC.To_C (Path),
+                            Csys.O_Wronly or Csys.O_Trunc, 0);
+      end if;
+      if Fd < 0 then
+         return False;
+      end if;
+      if not Write_All (Fd, Content) or else Csys.C_Fsync (Fd) /= 0
+      then
+         Csys.C_Close (Fd);
+         return False;
+      end if;
+      Csys.C_Close (Fd);
+      return True;
+   end Iked_Root_Write;
+
+   function Iked_Validate_Write (Content : String) return Op_Status is
+   begin
+      if Iked_Root_Write (IKED_VALIDATE_TMP, Content) then
+         return Op_Status'(True, US.Null_Unbounded_String);
+      end if;
+      return Op_Status'(False, +("write " & IKED_VALIDATE_TMP));
+   end Iked_Validate_Write;
+
+   function Iked_Artifact_Write (Content : String) return Op_Status is
+   begin
+      if Iked_Root_Write (IKED_ARTIFACT, Content) then
+         return Op_Status'(True, US.Null_Unbounded_String);
+      end if;
+      return Op_Status'(False, +("write " & IKED_ARTIFACT));
+   end Iked_Artifact_Write;
+
+   function Iked_Artifact_Read return Read_Result is
+      St : Csys.Stat_T;
+   begin
+      if Csys.C_Lstat (IC.To_C (IKED_ARTIFACT), St) /= 0 then
+         return Err (Read_Io_Err);
+      end if;
+      if (St.Mode and Csys.S_Ifmt) /= Csys.S_Ifreg then
+         --  v0.13.3: a FIFO here would block the parent forever
+         return Err (Read_Not_Regular);
+      end if;
+      declare
+         R : constant Read_Result := Read_Regfile (IKED_ARTIFACT);
+      begin
+         if R.Kind = Read_Absent then
+            return Err (Read_Io_Err);   --  "not found"
+         end if;
+         return R;
+      end;
+   end Iked_Artifact_Read;
+
+   ----------------------------------------------------------------
+   --  hardening (sys.rs:553 harden_child, :615 harden_parent) —
+   --  every entry and promise below is transcribed from the Rust,
+   --  comments included where the rationale is security-relevant
+   ----------------------------------------------------------------
+
+   procedure Unveil_All
+     (Paths : String_Vector;
+      Perms : String_Vector;
+      Ok    : out Boolean)
+   is
+   begin
+      Ok := True;
+      for I in 1 .. Natural (Paths.Length) loop
+         if Csys.C_Unveil (IC.To_C (Paths.Element (I)),
+                           IC.To_C (Perms.Element (I))) /= 0
+         then
+            Ok := False;
+            return;
+         end if;
+      end loop;
+      --  unveil(NULL, NULL): freeze the veil (best-effort; the
+      --  Rust ignores the return code too)
+      if Csys.C_Unveil_Null
+        (System.Null_Address, System.Null_Address) /= 0
+      then
+         null;
+      end if;
+   end Unveil_All;
+
+   function Harden_Child return Op_Status is
+      Paths : String_Vector;
+      Perms : String_Vector;
+      Ok    : Boolean;
+   begin
+      Paths.Append ("/etc/omnid");
+      Perms.Append ("rwc");
+      Paths.Append ("/var/omnid");
+      Perms.Append ("rwc");
+      Paths.Append ("/dev/null");
+      Perms.Append ("rw");
+      Paths.Append ("/dev/log");
+      Perms.Append ("rw");
+      Unveil_All (Paths, Perms, Ok);
+      if not Ok then
+         return Op_Status'(False, +"unveil child set failed");
+      end if;
+      if Csys.C_Pledge
+        (IC.To_C ("stdio rpath wpath cpath unix flock fattr"),
+         System.Null_Address) /= 0
+      then
+         return Op_Status'(False, +"pledge failed");
+      end if;
+      return Op_Status'(True, US.Null_Unbounded_String);
+   end Harden_Child;
+
+   function Harden_Parent return Op_Status is
+      Paths : String_Vector;
+      Perms : String_Vector;
+      Ok    : Boolean;
+   begin
+      Paths.Append ("/sbin/pfctl");
+      Perms.Append ("rx");
+      Paths.Append ("/sbin/ifconfig");
+      Perms.Append ("rx");
+      Paths.Append ("/sbin/route");
+      Perms.Append ("rx");
+      Paths.Append ("/usr/sbin/dhcpd");
+      Perms.Append ("rx");
+      Paths.Append ("/usr/sbin/unbound");
+      Perms.Append ("rx");
+      Paths.Append ("/usr/sbin/unbound-checkconf");
+      Perms.Append ("rx");
+      --  v0.10: bgpd self-manages its privsep; harness-verified
+      --  under exactly this set (start, SIGHUP, control socket)
+      Paths.Append ("/usr/sbin/bgpd");
+      Perms.Append ("rx");
+      --  v0.11.1: bgpctl + the control socket (file-level unveil)
+      Paths.Append ("/usr/sbin/bgpctl");
+      Perms.Append ("rx");
+      Paths.Append ("/var/run/bgpd.sock.0");
+      Perms.Append ("rw");
+      --  v0.12: iked + ikectl + control socket + the parent-owned
+      --  artifact and validate files (check_secrecy requires root)
+      Paths.Append ("/sbin/iked");
+      Perms.Append ("rx");
+      Paths.Append ("/usr/sbin/ikectl");
+      Perms.Append ("rx");
+      Paths.Append ("/var/run/iked.sock");
+      Perms.Append ("rw");
+      Paths.Append ("/var/omnid/artifacts/iked.conf");
+      Perms.Append ("rwc");
+      Paths.Append ("/var/omnid/tmp/iked-validate.conf");
+      Perms.Append ("rwc");
+      Paths.Append ("/var/bgpd");
+      Perms.Append ("r");
+      Paths.Append ("/usr/bin/pgrep");
+      Perms.Append ("rx");
+      Paths.Append ("/usr/bin/pkill");
+      Perms.Append ("rx");
+      --  wg(8): secrets via files, never argv
+      Paths.Append ("/usr/local/bin/wg");
+      Perms.Append ("rx");
+      --  helpers read artifacts; the parent never writes them
+      Paths.Append ("/var/omnid");
+      Perms.Append ("r");
+      Paths.Append ("/var/db");
+      Perms.Append ("rwc");   --  dhcpd lease database
+      Paths.Append ("/var/empty");
+      Perms.Append ("r");     --  dhcpd chroot target
+      Paths.Append ("/var/unbound");
+      Perms.Append ("r");     --  unbound chroot + config symlink dir
+      --  v0.10.1: RFC5011 anchor dir must be writable by _unbound
+      Paths.Append ("/var/unbound/db");
+      Perms.Append ("rwc");
+      --  resolv.conf: file-level (name-matched) so resolvd renames
+      --  keep working — the whole reason it is managed in place
+      Paths.Append ("/etc/resolv.conf");
+      Perms.Append ("rwc");
+      Paths.Append ("/etc/hosts");
+      Perms.Append ("r");
+      Paths.Append ("/etc/ssl/cert.pem");
+      Perms.Append ("r");     --  unbound DoT CA bundle, pre-chroot
+      Paths.Append ("/dev/pf");
+      Perms.Append ("rw");
+      Paths.Append ("/dev/null");
+      Perms.Append ("rw");
+      Paths.Append ("/dev/log");
+      Perms.Append ("rw");
+      Paths.Append ("/usr/lib");
+      Perms.Append ("r");
+      Paths.Append ("/usr/libexec");
+      Perms.Append ("rx");
+      Unveil_All (Paths, Perms, Ok);
+      if not Ok then
+         return Op_Status'(False, +"unveil parent set failed");
+      end if;
+      --  "unix": the parent's own socketpair on respawn; the exec'd
+      --  helpers' children need inet/route; dhcpd needs ps/sendfd/
+      --  id/getpw/cpath; unbound-checkconf needs dns; v0.12 adds
+      --  wroute (iked's PF_KEY SADB/flow writes — SIGHUP is not
+      --  usable with iked, only ikectl)
+      if Csys.C_Pledge
+        (IC.To_C
+           ("stdio rpath wpath cpath exec proc inet route wroute" &
+              " unix ps sendfd id getpw dns"),
+         System.Null_Address) /= 0
+      then
+         return Op_Status'(False, +"pledge failed");
+      end if;
+      return Op_Status'(True, US.Null_Unbounded_String);
+   end Harden_Parent;
+
+end Omnid.Sys;

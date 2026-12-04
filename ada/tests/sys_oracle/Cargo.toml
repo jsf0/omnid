@@ -1,0 +1,12 @@
+[package]
+name = "sys_oracle"
+version = "0.1.0"
+edition = "2021"
+
+# standalone: not a member of the omnid workspace (it includes
+# src/sys.rs by #[path] and is never built as part of the daemon)
+[workspace]
+
+[dependencies]
+libc = "0.2"
+sha2 = "0.10"

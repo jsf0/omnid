@@ -211,6 +211,36 @@
        (daemon now rejects '+5'/'05'/'+1.2.3.4' endpoints).
    (c) W4 shell port can start anytime (sys.rs first; kqueue + boot
        cycles fold in there).
+   (d) **DONE (2026-12-04, W4.1): the sys.rs syscall layer ported
+       to plain Ada — `ada/`** — `omnid-csys.ads` (thin pragma
+       Import bindings; every constant and the OpenBSD struct-stat
+       layout probe-extracted from r1's headers with compile-time
+       size checks — st_mode FIRST, the OpenBSD quirk) +
+       `omnid-sys.ad[sb]` (function-for-function: Run =
+       Command::output's fork/dual-pipe/execv/waitpid with a
+       CLOEXEC sync pipe for exec failure; Sha256_Hex over the
+       PROVED Omnid.Sha256 — the first in-language W1→W4
+       integration, the live hash path no longer needs the sha2
+       crate; read_line_capped over a buffered Conn_State with
+       Take(cap) semantics; the planted-FIFO refusal;
+       atomic_write with the audit-H3 mode discipline; sysctl
+       stderr-authority semantics; the iked check_secrecy rules;
+       harden_child/harden_parent with the daemon's exact unveil
+       sets and promise strings).  Differential vs the VERBATIM
+       sys.rs oracle (`#[path]` inclusion — no copy can drift),
+       LIVE on r1 as root: **4 pass / 0 fail** (three-mode parity
+       main/harden-child/harden-parent — the pledge/unveil probes
+       run for real, non-unveiled opens EPERM, exec refused — plus
+       the asserted sha256-1MiB recorded-bound divergence).
+       Recorded notes in ada/README.md (Now_Ms u64, sequential Run
+       drains, cap-edge refusals, bare-filename fsync_dir parity
+       failure).  TWO live-hit lessons recorded in the skill:
+       hex-vs-octal transcription of C constants (0x200 written
+       as 8#200# = 128 silently turns every O_CREAT open into a
+       plain open) and the Ada statement/aggregate/slice rules.
+       NEXT: W4.2 privsep.rs (the socketpair/getpeereid/uid-drop
+       sequence — peer_is_root over an ACCEPTED socket lands
+       there), then W4.3 store.rs, W4.4 watcher.rs.
 2. **Everything else durable lives in:** this file (status below),
    `spark-core/README.md` (proof + differential + linking recipes),
    `SPARK-FEASIBILITY.md` (analysis of record), continuity records
@@ -272,9 +302,12 @@ one-level prefix stepping stones for the middle concat segment;
 deep one-shot extensionality and skolem pinning flake under
 -j8 load even when a solo per-line run closes them. r1: OpenBSD
 8.0, GNAT 16.1, 8 vCPU / 32 GB. GATE A passed; risk #1 retired.
-Next: the [dhcpd] header slice, the state-hash/SHA-256 port, or
-W4 shell port (sys.rs), then W5 interface, W6 assembly, W7
-validation → omnid 2.0.
+Proof gate convention: -j16 (32 threads), per-check timeout 120.
+Next: **W4.2 privsep.rs** (then W4.3 store.rs / W4.4 watcher.rs),
+W5 interface, W6 assembly, W7 validation → omnid 2.0.  The W1
+proof core is COMPLETE (4323/4323, 0 unproved); Capi/live wiring
+of the composites + sha256 remains queued for when an operator
+consumer exists (the W1(b) nine-validator pattern is the recipe).
 
 ## 1. Objective and end-state definition
 
@@ -439,18 +472,18 @@ swap the daemon's `redact_secrets` / rollback-bounds internals to call
 `omnid_capi` behind a feature flag; prove the daemon's suite still
 green on r1. This makes every later core module adoptable by flag.
 
-### W4 — Shell port (plain Ada; STARTS AFTER W2 GATE)
+### W4 — Shell port (plain Ada; STARTS AFTER W2 GATE — GATE A passed, W4 OPEN)
 
 Module list with source sizes (Rust LOC → estimated Ada effort), in
 porting order (riskiest-first after the C-ABI seam exists):
 
-| Order | Module | Rust LOC | Notes |
+| Order | Module | Rust LOC | Status |
 |---|---|---|---|
-| 1 | `sys.rs` syscall layer | 853 | `pragma Import` bindings + assumed contracts; the oracle-pattern from the study |
-| 2 | `privsep.rs` | 1120 | fork/socketpair/getpeereid/uid-drop sequence; runtime-checked |
-| 3 | `store.rs` fs ops | ~250 of 443 | open/flock/atomic-rename; logic half already W1-eligible |
+| 1 | `sys.rs` syscall layer | 853 | **DONE (W4.1)** — `ada/src/omnid-csys.ads` (thin bindings, probe-verified constants/rep clauses) + `ada/src/omnid-sys.ad[sb]` (function-for-function port; Sha256_Hex over the PROVED Omnid.Sha256 — first in-language W1→W4 integration).  Differential vs the VERBATIM sys.rs oracle (#[path] inclusion, cargo --offline) LIVE on r1: 4 pass / 0 fail — three-mode parity (main/harden-child/harden-parent; pledge/unveil probes live; the planted-FIFO refusal live) + the asserted sha256-1MiB recorded-bound divergence.  Recorded notes: Now_Ms u64, sequential Run drains, cap-edge refusals, bare-filename fsync_dir failure kept.  See `ada/README.md` |
+| 2 | `privsep.rs` | 1120 | fork/socketpair/getpeereid/uid-drop sequence; runtime-checked; the W1(b) two-gate auth semantics already proved in Omnid.Auth |
+| 3 | `store.rs` fs ops | ~250 of 443 | open/flock/atomic-rename; logic half already W1-eligible (atomic_write landed in W4.1) |
 | 4 | `watcher.rs` kqueue | 124 | smallest, validates the event loop idioms |
-| 5 | `adapters/*` exec halves | ~2000 | render half moves into W1 core; exec half = bindings |
+| 5 | `adapters/*` exec halves | ~2000 | render half moves into W1 core; exec half = bindings (the Run path landed in W4.1) |
 | 6 | `bin/omnidd.rs` + `bin/omnid.rs` | 1336 | Ada main replaces both |
 | 7 | TOML front end | (toml crate) | decision needed — see open questions |
 

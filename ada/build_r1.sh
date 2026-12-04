@@ -17,4 +17,7 @@ gnatmake -D "$A/obj" \
 gnatmake -D "$A/obj" \
   -I"$A/src" -I"$A/../spark-core/src" \
   -o "$A/bin/w4_store_test" w4_store_test.adb
-echo "built: $A/bin/w4_sys_test $A/bin/w4_privsep_test $A/bin/w4_store_test"
+gnatmake -D "$A/obj" \
+  -I"$A/src" -I"$A/../spark-core/src" \
+  -o "$A/bin/w4_watcher_test" w4_watcher_test.adb
+echo "built: $A/bin/w4_sys_test $A/bin/w4_privsep_test $A/bin/w4_store_test $A/bin/w4_watcher_test"

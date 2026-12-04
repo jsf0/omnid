@@ -1,10 +1,11 @@
 # omnid ada/ — the W4 shell port (all-Ada end state)
 
 `src/sys.rs` (853 LOC, v1.0.4 bd1694b), `src/privsep.rs` (814
-production LOC) and `src/store.rs` (340 production LOC) ported to
-plain Ada: **W4.1 + W4.2 + W4.3**, the first three W4 modules in
-the plan-of-record's riskiest-first order ("`pragma Import`
-bindings + assumed contracts; the oracle-pattern from the study").
+production LOC), `src/store.rs` (340 production LOC) and
+`src/watcher.rs` (124 production LOC) ported to plain Ada:
+**W4.1 + W4.2 + W4.3 + W4.4**, the first four W4 modules in the
+plan-of-record's riskiest-first order ("`pragma Import` bindings +
+assumed contracts; the oracle-pattern from the study").
 
 ## W4.1 — the syscall layer (`omnid-csys.ads` + `omnid-sys.ad[sb]`)
 
@@ -159,6 +160,59 @@ reruns, and W4.1 stays 4/4 on the shared csys.ads.
   bind fails EAFNOSUPPORT=47; verified against
   `sys/kern/uipc_usrreq.c`, which also requires `sa_len` == the
   bind length).
+
+## W4.4 — the kqueue watcher (`omnid-watcher.ad[sb]`)
+
+watcher.rs's own logic, function-for-function: `open_ro` (the
+v1.0.2 O_NONBLOCK + regular-file guard — a planted FIFO at a
+watched path must not hang the watcher), `add_vnode_watch`
+(EV_ADD|EV_CLEAR on EVFILT_VNODE with all six NOTE_* fflags —
+constants probe-extracted from r1's sys/event.h via kqprobe:
+NOTE_DELETE=0x1 NOTE_WRITE=0x2 NOTE_EXTEND=0x4 NOTE_ATTRIB=0x8
+NOTE_RENAME=0x20 NOTE_REVOKE=0x40; `struct kevent` 32 bytes,
+pinned by rep clauses + a compile-time size check), and the
+loop: per-cycle INDEPENDENT (re)arming (the v0.10.2 fix — a
+missing canonical must not disarm the artifact watch), fds
+closed every cycle, the 3s kevent timeout, the 500ms settle
+after events, clean cycles logging nothing, the v0.13.1 tick
+counter with the every-10th-cycle live-state sweep (u32 modular
+wrap kept).
+
+**Seams (recorded liberty)**: watcher.rs calls `txn::{repair_if_
+drift, quarantine_canonical, audit}` and `event::emit` — modules
+of the W4.5/W4.6 work.  The Rust side mounts watcher.rs VERBATIM
+against recording stub modules (`watcher_txn_stub.rs` /
+`watcher_event_stub.rs`); the Ada side takes the four calls as
+ANONYMOUS access-to-subprogram parameters (the `With_Lock` idiom
+— a library-level named access type would reject the harness's
+local callbacks).  W4.6's Ada main wires the real Omnid.Txn /
+Omnid.Event and a GNAT task for `spawn`.
+
+### Differential (`tests/run_watcher.sh`, on r1 as root)
+
+Both sides run the loop against identical fixtures with
+identical touch schedules; the recording seams log one line per
+call (unix-ms timestamps) to per-side log files; the harness
+SIGKILLs the loops and post-processes both logs into first/fast
+(<2s)/slow (>=2s) gap buckets, then diffs.  Four cases:
+**armed** (two artifact touches -> first/fast/fast then a slow
+timeout cycle — the vnode watch is live), **fifo** (a planted
+FIFO at the canonical path; the loop must not hang and the
+artifact stays watched — the v1.0.2 refusal), **independence**
+(canonical missing; artifact touches still produce fast gaps —
+the v0.10.2 independent arming), **sweep** (a quiet 32s run ->
+repair+quarantine every cycle and `audit` exactly once, on the
+10th tick).  **Result: 4 pass / 0 fail**, stable across reruns;
+W4.1 (4/4), W4.2 (2/2), W4.3 (1/1) stay green on the shared
+csys.ads.
+
+### Safety of the W4.4 harness on the production router
+
+Fixtures under `/tmp/omnid-watch-*` (removed at exit); the
+watched paths are the fixture's `var/omnid/artifacts/pf-boot.conf`
+and `etc/omnid/omnid.conf`, never the daemon's; watchers are
+SIGKILLed; kqueue fds belong to the test processes only; the
+daemon is untouched (verified after every run).
 
 ## Safety of the W4.2 harness on the production router
 

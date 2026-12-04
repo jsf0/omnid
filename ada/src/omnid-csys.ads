@@ -18,6 +18,7 @@ with Interfaces.C;
 with System;
 
 package Omnid.Csys is
+   use type Interfaces.C.short;   --  unary minus: EVFILT_VNODE (-4)
 
    package IC renames Interfaces.C;
 
@@ -343,5 +344,57 @@ package Omnid.Csys is
      (Promises : IC.char_array;
       Paths    : System.Address) return IC.int
    with Import, Convention => C, External_Name => "pledge";
+
+   ----------------------------------------------------------------
+   --  kqueue (the W4.4 watcher surface; constants probe-extracted
+   --  from r1's sys/event.h via the cc-compiled kqprobe, 2026-12-04)
+   ----------------------------------------------------------------
+
+   Evfilt_Vnode : constant IC.short := -4;
+
+   Ev_Add      : constant IC.unsigned_short := 16#1#;     --  EV_ADD
+   Ev_Clear    : constant IC.unsigned_short := 16#20#;   --  EV_CLEAR
+   Ev_Eof      : constant IC.unsigned_short := 16#8000#;
+   Ev_Error    : constant IC.unsigned_short := 16#4000#;
+
+   Note_Delete : constant IC.unsigned := 16#1#;
+   Note_Write  : constant IC.unsigned := 16#2#;
+   Note_Extend : constant IC.unsigned := 16#4#;
+   Note_Attrib : constant IC.unsigned := 16#8#;
+   Note_Rename : constant IC.unsigned := 16#20#;
+   Note_Revoke : constant IC.unsigned := 16#40#;
+
+   --  struct kevent (probe: 32 bytes; ident@0 filter@8 flags@10
+   --  fflags@12 data@16 udata@24)
+   type Kevent_T is record
+      Ident  : IC.size_t;           --  uintptr_t
+      Filter : IC.short;             --  int16_t
+      Flags  : IC.unsigned_short;   --  uint16_t
+      Fflags : IC.unsigned;         --  uint32_t
+      Data   : IC.long;              --  intptr_t
+      Udata  : System.Address;       --  void *
+   end record;
+   for Kevent_T use record
+      Ident  at 0  range 0 .. 63;
+      Filter at 8  range 0 .. 15;
+      Flags  at 10 range 0 .. 15;
+      Fflags at 12 range 0 .. 31;
+      Data   at 16 range 0 .. 63;
+      Udata  at 24 range 0 .. 63;
+   end record;
+   pragma Compile_Time_Error (Kevent_T'Size /= 256,
+                              "struct kevent layout drift");
+
+   function C_Kqueue return IC.int
+   with Import, Convention => C, External_Name => "kqueue";
+
+   function C_Kevent
+     (Kq         : IC.int;
+      Changelist : access Kevent_T;
+      Nchanges   : IC.int;
+      Eventlist  : access Kevent_T;
+      Nevents    : IC.int;
+      Timeout    : access Timespec_T) return IC.int
+   with Import, Convention => C, External_Name => "kevent";
 
 end Omnid.Csys;

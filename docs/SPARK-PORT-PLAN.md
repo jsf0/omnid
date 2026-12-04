@@ -263,9 +263,22 @@
        error); the flock-contention test needs a post-fork delay
        in the parent or the race is scheduling luck; and Ada
        reserved words bit three parameter/type names (At, Some,
-       Entry -> At_Root, Present, Item).  NEXT: W4.4 watcher.rs
-       (kqueue), then the W4.5 adapter exec halves and the W4.6
-       Ada main.
+       Entry -> At_Root, Present, Item).  NEXT: the W4.5 adapter
+       exec halves, then the W4.6 Ada main.
+   (g) **DONE (2026-12-04, W4.4): the watcher.rs kqueue loop
+       ported to plain Ada** — see the W4 table.  The loop's
+       txn/event dependencies are recording seams (Rust: verbatim
+       watcher.rs against stub crate modules; Ada: anonymous
+       access-to-subprogram parameters — the With_Lock idiom,
+       since a library-level named access type rejects local
+       callbacks).  Live hits: NOTE_* values are NOT the Linux
+       inotify order (probe: DELETE=0x1 WRITE=0x2 EXTEND=0x4
+       ATTRIB=0x8); GNAT parse errors to remember — an anonymous
+       access profile must not REUSE an outer parameter's name,
+       and a missing `))` at the end of a parameter list reports
+       as "procedure should be function"; local objects passed
+       'Access need `aliased`.  NEXT: W4.5 adapter exec halves,
+       then the W4.6 Ada main.
 2. **Everything else durable lives in:** this file (status below),
    `spark-core/README.md` (proof + differential + linking recipes),
    `SPARK-FEASIBILITY.md` (analysis of record), continuity records
@@ -328,13 +341,15 @@ deep one-shot extensionality and skolem pinning flake under
 -j8 load even when a solo per-line run closes them. r1: OpenBSD
 8.0, GNAT 16.1, 8 vCPU / 32 GB. GATE A passed; risk #1 retired.
 Proof gate convention: -j16 (32 threads), per-check timeout 120.
-Next: **W4.4 watcher.rs** (kqueue), then the W4.5 adapter exec
-halves, W4.6 Ada main, W5 interface, W6 assembly, W7 validation →
-omnid 2.0.  The W1 proof core is COMPLETE (4323/4323, 0 unproved);
-the W4 shell runs it in-language three times now (Sha256_Hex, the
-privsep validators, Secret_Path).  Capi/live wiring of the
-composites + sha256 remains queued for when an operator consumer
-exists (the W1(b) nine-validator pattern is the recipe).
+Next: **W4.5 adapter exec halves** (~2000 LOC; the render half
+moves into the W1 core, the exec half is bindings over the W4.1
+Run path), then the W4.6 Ada main, W5 interface, W6 assembly,
+W7 validation → omnid 2.0.  The W1 proof core is COMPLETE
+(4323/4323, 0 unproved); the W4 shell runs it in-language three
+times now (Sha256_Hex, the privsep validators, Secret_Path).
+Capi/live wiring of the composites + sha256 remains queued for
+when an operator consumer exists (the W1(b) nine-validator
+pattern is the recipe).
 
 ## 1. Objective and end-state definition
 
@@ -509,7 +524,7 @@ porting order (riskiest-first after the C-ABI seam exists):
 | 1 | `sys.rs` syscall layer | 853 | **DONE (W4.1)** — `ada/src/omnid-csys.ads` (thin bindings, probe-verified constants/rep clauses) + `ada/src/omnid-sys.ad[sb]` (function-for-function port; Sha256_Hex over the PROVED Omnid.Sha256 — first in-language W1→W4 integration).  Differential vs the VERBATIM sys.rs oracle (#[path] inclusion, cargo --offline) LIVE on r1: 4 pass / 0 fail — three-mode parity (main/harden-child/harden-parent; pledge/unveil probes live; the planted-FIFO refusal live) + the asserted sha256-1MiB recorded-bound divergence.  Recorded notes: Now_Ms u64, sequential Run drains, cap-edge refusals, bare-filename fsync_dir failure kept.  See `ada/README.md` |
 | 2 | `privsep.rs` | 1120 | **DONE (W4.2)** — `ada/src/omnid-privsep.ad[sb]`: the typed PrivReq/PrivRsp gate, all validators, `validate()`, `wlan_apply_argv`, the argv builders, `dispatch`, `stop_service`.  **Every address/prefix/hostname/wg-key decision runs in the PROVED core, called IN-LANGUAGE** (Parse_Ipv4/Parse_Addr_Prefix/Valid_Ip46/Valid_Hostname/Valid_Wg_Key — the parent's security gate is proved code).  Differential vs the VERBATIM privsep.rs (+ its real sys/crypto/model deps, feature OFF) LIVE on r1: **2 pass / 0 fail** (~140 parity lines incl. the live planted-socket/dir/symlink regfile corpus and the safe dispatch subset: pfctl -n / bgpd -n on fixtures, pgrep probes, reads) + **four asserted L1 divergences** (strict grammar rejects `+1.2.3.4` and `/024` where v1.x-liberal Rust accepts).  The mutating dispatch halves are ported+validated but not harness-executed (W6 coverage).  See `ada/README.md` |
 | 3 | `store.rs` fs ops | ~250 of 443 | **DONE (W4.3)** — `ada/src/omnid-store.ad[sb]`: the layout + `Ensure` (mode tightening), candidate/committed writes (atomic_write landed in W4.1), the v0.1 `Migrate`, history with the **v1.0.2 traversal fence** at both sites, pending/state with the LOUD-corrupt discipline, `Secret_Path` (the PROVED `Omnid.Valid.Valid_Secret_Name`, third in-language integration), and **`With_Lock`** (flock + the v0.13.3 25s deadline + backoff + the v1.0.1 panic-safety).  **On-disk format compatibility proven byte-for-byte**: the Ada JSON serializer/parser mirrors `serde_json::to_string_pretty` exactly (field order, 2-space indent, serde escapes, strict numbers, unknown fields skipped, duplicates rejected) — the differential prints the RAW index/pending/state bytes from both sides, byte-equal.  Differential vs the VERBATIM store.rs on r1: **1 pass / 0 fail** (~55 cases incl. the panic-release regression, real forked-child flock contention, the poisoned index).  Recorded: OpenBSD EWOULDBLOCK is errno 35 (NOT 11) — probe-verified.  See `ada/README.md` |
-| 4 | `watcher.rs` kqueue | 124 | smallest, validates the event loop idioms |
+| 4 | `watcher.rs` kqueue | 124 | **DONE (W4.4)** — `ada/src/omnid-watcher.ad[sb]`: open_ro (the v1.0.2 O_NONBLOCK + reg-file guard), add_vnode_watch (kqueue EV_ADD/EV_CLEAR + the six NOTE_* fflags, probe-extracted: NOTE_DELETE=0x1 WRITE=0x2 EXTEND=0x4 ATTRIB=0x8 RENAME=0x20 REVOKE=0x40; `struct kevent` rep-pinned), the loop (per-cycle INDEPENDENT re-arming — the v0.10.2 fix; 3s kevent timeout; 500ms settle; clean cycles silent; the v0.13.1 tick with the every-10th sweep, u32 modular wrap).  The txn/event deps are RECORDING SEAMS both sides (Rust: verbatim watcher.rs against stub modules; Ada: anonymous access-to-subprogram params — real txn.rs/event.rs are W4.5/W4.6, W4.6 wires them + a task for spawn).  Differential LIVE on r1: **4 pass / 0 fail** (armed/fifo/independence/sweep — vnode reactivity, the planted-FIFO refusal, independent arming, and the 10th-tick audit, all bucketed-gap diffed), stable across reruns; W4.1-3 regressions green.  See `ada/README.md` |
 | 5 | `adapters/*` exec halves | ~2000 | render half moves into W1 core; exec half = bindings (the Run path landed in W4.1) |
 | 6 | `bin/omnidd.rs` + `bin/omnid.rs` | 1336 | Ada main replaces both |
 | 7 | TOML front end | (toml crate) | decision needed — see open questions |

@@ -18,6 +18,12 @@ pub mod model;
 pub mod privsep;
 #[path = "../../../../src/store.rs"]
 pub mod store;
+#[path = "watcher_event_stub.rs"]
+pub mod event;       // recording stub; real event.rs is W4.5/W4.6
+#[path = "watcher_txn_stub.rs"]
+pub mod txn;         // recording stub; real txn.rs is W4.5/W4.6
+#[path = "../../../../src/watcher.rs"]
+pub mod watcher;
 
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -420,8 +426,25 @@ fn main() {
         privsep_mode::run();
     } else if mode == "store" {
         store_mode::run();
+    } else if mode == "watcher" {
+        watcher_mode::run();
     } else {
         println!("unknown mode");
+    }
+}
+
+mod watcher_mode {
+    use crate::store::Store;
+    use crate::watcher;
+    use std::path::PathBuf;
+
+    pub fn run() {
+        let root = std::env::args().nth(2).expect("fixture root");
+        let store = Store::at(PathBuf::from(root));
+        watcher::spawn(store);   // verbatim: the thread + loop
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
     }
 }
 

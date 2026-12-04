@@ -150,7 +150,7 @@ package body Omnid.Route is
                when ASCII.HT =>
                   US.Append (Acc, "\t");
                when '\' =>
-                  US.Append (Acc, "\\");
+                  US.Append (Acc, "\");
                when others =>
                   if Character'Pos (C) < 16#20# then
                      US.Append (Acc,

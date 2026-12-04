@@ -1,0 +1,671 @@
+--  Omnid.Dhcpd body — the verbatim transcription of
+--  src/adapters/dhcpd.rs (v1.0.4 bd1694b).
+with Ada.Strings.Unbounded;
+with Ada.Containers;
+with Interfaces;
+with Omnid.Cfg;
+with Omnid.Jsonx;
+with Omnid.Net;
+with Omnid.Sys;
+
+package body Omnid.Dhcpd is
+
+   package Sv    renames Cfg.Str_Vector;
+   package Sys   renames Omnid.Sys;
+   package Net   renames Omnid.Net;
+
+   use type US.Unbounded_String;
+   use type Ada.Containers.Count_Type;
+   use type Sys.Read_Kind;
+   use type Interfaces.Unsigned_32;
+   use type Cfg.Str_Vector.Vector;
+   use Interfaces;
+
+   function "+"
+     (S : String) return US.Unbounded_String
+     renames US.To_Unbounded_String;
+
+   function Err (Msg : String) return Str_Result is
+   begin
+      return (Ok => False, Err => +Msg);
+   end Err;
+
+   ----------------------------------------------------------------
+   --  local helpers (declared before use)
+   ----------------------------------------------------------------
+
+   function Trim_Ascii (S : String) return String is
+      First : Positive := S'First;
+      Last  : Natural  := S'Last;
+   begin
+      while First <= Last
+        and then (S (First) = ' ' or else S (First) = ASCII.HT
+                  or else S (First) = ASCII.LF
+                  or else S (First) = ASCII.CR)
+      loop
+         First := First + 1;
+      end loop;
+      while Last >= First
+        and then (S (Last) = ' ' or else S (Last) = ASCII.HT
+                  or else S (Last) = ASCII.LF
+                  or else S (Last) = ASCII.CR)
+      loop
+         Last := Last - 1;
+      end loop;
+      if First > Last then
+         return "";
+      end if;
+      return S (First .. Last);
+   end Trim_Ascii;
+
+   function U32_Image (V : Interfaces.Unsigned_32) return String is
+      --  no leading space (Rust u32 Display)
+      S : constant String := Interfaces.Unsigned_32'Image (V);
+   begin
+      if S'Length > 0 and then S (S'First) = ' ' then
+         return S (S'First + 1 .. S'Last);
+      end if;
+      return S;
+   end U32_Image;
+
+   --  netmask_str (dhcpd.rs:45): the dotted netmask of a plen
+   function Netmask_Str (Plen : Natural) return String is
+      Mask : Interfaces.Unsigned_32;
+   begin
+      if Plen = 0 then
+         Mask := 0;
+      elsif Plen >= 32 then
+         Mask := 16#FFFF_FFFF#;
+      else
+         Mask := Shift_Left (16#FFFF_FFFF#, 32 - Plen);
+      end if;
+      return U32_Image (Shift_Right (Mask, 24))
+        & "." & U32_Image (Shift_Right (Mask, 16) and 16#FF#)
+        & "." & U32_Image (Shift_Right (Mask, 8) and 16#FF#)
+        & "." & U32_Image (Mask and 16#FF#);
+   end Netmask_Str;
+
+   --  the dotted form of a big-endian u32 address
+   function Addr_Image (A : Interfaces.Unsigned_32) return String is
+   begin
+      return U32_Image (Shift_Right (A, 24))
+        & "." & U32_Image (Shift_Right (A, 16) and 16#FF#)
+        & "." & U32_Image (Shift_Right (A, 8) and 16#FF#)
+        & "." & U32_Image (A and 16#FF#);
+   end Addr_Image;
+
+   --  the PROVED core parse (the W4.2 rebasing pattern)
+   function Core_Msg (S : String) return String is
+      Msg : constant String (1 .. S'Length) := S;
+   begin
+      return Msg;
+   end Core_Msg;
+
+   --  parse_addr_prefix via the proved core: "10.10.0.0/24" ->
+   --  ("10.10.0.0", 24)
+   function Parse_Prefix (Prefix : String)
+     return Str_Result
+   is
+      R : constant Net.Prefix_Result :=
+        Net.Parse_Addr_Prefix (Core_Msg (Prefix));
+   begin
+      if R.Ok then
+         return (Ok => True,
+                 Err => +Addr_Image (R.Addr));
+      end if;
+      return Err ("dhcpd.subnets: bad prefix " & '"'
+        & Prefix & '"');
+   end Parse_Prefix;
+
+   ----------------------------------------------------------------
+   --  emit_subnet (dhcpd.rs:64): one subnet block at the given
+   --  indent level (0 = top level, 1 = inside shared-network)
+   ----------------------------------------------------------------
+   procedure Emit_Subnet
+     (Acc    : in out US.Unbounded_String;
+      Prefix : String;
+      Sub    : Cfg.Dhcpd_Subnet_T;
+      Indent : Natural;
+      Ok     : out Boolean;
+      Errmsg : out US.Unbounded_String)
+   is
+      Ap : constant Str_Result := Parse_Prefix (Prefix);
+      Pad   : constant String (1 .. Indent + 1) :=
+        (others => ASCII.HT);
+      Close : constant String (1 .. Indent) :=
+        (others => ASCII.HT);
+   begin
+      Ok := True;
+      Errmsg := US.Null_Unbounded_String;
+      if not Ap.Ok then
+         Ok := False;
+         Errmsg := Ap.Err;
+         return;
+      end if;
+      --  plen: recover from the parsed prefix (re-parse for the
+      --  length — the core returns it; use the second parse)
+      declare
+         R : constant Net.Prefix_Result :=
+           Net.Parse_Addr_Prefix (Core_Msg (Prefix));
+         Plen : constant Natural := Natural (R.Len);
+      begin
+         US.Append (Acc, ASCII.LF & Close & "subnet "
+           & US.To_String (Ap.Err)
+           & " netmask " & Netmask_Str (Plen) & " {" & ASCII.LF);
+         if Sub.Router_Present then
+            US.Append (Acc, Pad & "option routers "
+              & US.To_String (Sub.Router) & ";" & ASCII.LF);
+         end if;
+         if not Sv.Is_Empty (Sub.Dns) then
+            US.Append (Acc, Pad & "option domain-name-servers ");
+            for I in 1 .. Natural (Sv.Length (Sub.Dns)) loop
+               if I > 1 then
+                  US.Append (Acc, ", ");
+               end if;
+               US.Append (Acc, Sv.Element (Sub.Dns, I));
+            end loop;
+            US.Append (Acc, ";" & ASCII.LF);
+         end if;
+         if Sv.Length (Sub.Range_Pair) = 2 then
+            US.Append (Acc, Pad & "range "
+              & Sv.Element (Sub.Range_Pair, 1) & " "
+              & Sv.Element (Sub.Range_Pair, 2) & ";" & ASCII.LF);
+         end if;
+         US.Append (Acc, Close & "}" & ASCII.LF);
+      end;
+   end Emit_Subnet;
+
+   ----------------------------------------------------------------
+   --  generate (dhcpd.rs:89)
+   ----------------------------------------------------------------
+   function Generate (C : Cfg.Config_T) return Str_Result is
+      use Cfg.Subnet_Maps;
+      use Cfg.Host_Maps;
+      D : Cfg.Dhcpd_Section_T renames C.Dhcpd;
+      Acc : US.Unbounded_String;
+   begin
+      if not C.Dhcpd.Present then
+         return (Ok => True, Err => US.Null_Unbounded_String);
+      end if;
+      US.Append (Acc, "# GENERATED BY omnid -- DO NOT EDIT. Hand "
+        & "edits are detected by" & ASCII.LF);
+      US.Append (Acc, "# `omnid audit` and reverted with `omnid "
+        & "audit --fix`." & ASCII.LF);
+      if D.Domain_Present then
+         US.Append (Acc, "option domain-name " & '"'
+           & US.To_String (D.Domain) & '"' & ";" & ASCII.LF);
+      end if;
+      if not Sv.Is_Empty (D.Dns) then
+         US.Append (Acc, "option domain-name-servers ");
+         for I in 1 .. Natural (Sv.Length (D.Dns)) loop
+            if I > 1 then
+               US.Append (Acc, ", ");
+            end if;
+            US.Append (Acc, Sv.Element (D.Dns, I));
+         end loop;
+         US.Append (Acc, ";" & ASCII.LF);
+      end if;
+      if D.Default_Lease_Present then
+         US.Append (Acc, "default-lease-time "
+           & U32_Image (D.Default_Lease) & ";" & ASCII.LF);
+      end if;
+      if D.Max_Lease_Present then
+         US.Append (Acc, "max-lease-time "
+           & U32_Image (D.Max_Lease) & ";" & ASCII.LF);
+      end if;
+      --  v0.8.0: shared-network grouping.  Plain subnets first
+      --  (map iteration order), then shared groups in sorted sn
+      --  order (Rust's BTreeMap<&str, Vec>), members in map
+      --  iteration order.
+      declare
+         Cur : Cfg.Subnet_Maps.Cursor := D.Subnets.First;
+      begin
+         while Has_Element (Cur) loop
+            if not Element (Cur).Shared_Present then
+               declare
+                  Ok : Boolean;
+                  Em : US.Unbounded_String;
+               begin
+                  Emit_Subnet (Acc, Key (Cur), Element (Cur),
+                               0, Ok, Em);
+                  if not Ok then
+                     return (Ok => False, Err => Em);
+                  end if;
+               end;
+            end if;
+            Next (Cur);
+         end loop;
+      end;
+      --  the shared groups: collect distinct sn names in sorted
+      --  order (ordered insertion into a vector)
+      declare
+         Snames : Cfg.Str_Vector.Vector;
+         Cur    : Cfg.Subnet_Maps.Cursor := D.Subnets.First;
+      begin
+         while Has_Element (Cur) loop
+            if Element (Cur).Shared_Present then
+               declare
+                  Sn   : constant String :=
+                    US.To_String (Element (Cur).Shared);
+                  Seen : Boolean := False;
+               begin
+                  --  insertion-sorted (few names; linear ok)
+                  for I in 1 .. Natural (Sv.Length (Snames)) loop
+                     if Sv.Element (Snames, I) = Sn then
+                        Seen := True;
+                     end if;
+                  end loop;
+                  if not Seen then
+                     --  keep the vector sorted
+                     declare
+                        Pos : Positive := 1;
+                     begin
+                           while Natural (Pos)
+                             <= Natural (Sv.Length (Snames))
+                             and then
+                               Sv.Element (Snames, Pos) < Sn
+                           loop
+                              Pos := Pos + 1;
+                           end loop;
+                           Sv.Insert (Snames, Pos, Sn);
+                        end;
+                  end if;
+               end;
+            end if;
+            Next (Cur);
+         end loop;
+         for G in 1 .. Natural (Sv.Length (Snames)) loop
+            US.Append (Acc, ASCII.LF & "shared-network "
+              & Sv.Element (Snames, G) & " {" & ASCII.LF);
+            declare
+               Cur2 : Cfg.Subnet_Maps.Cursor := D.Subnets.First;
+            begin
+               while Has_Element (Cur2) loop
+                  if Element (Cur2).Shared_Present
+                    and then US.To_String (Element (Cur2).Shared)
+                      = Sv.Element (Snames, G)
+                  then
+                     declare
+                        Ok : Boolean;
+                        Em : US.Unbounded_String;
+                     begin
+                        Emit_Subnet (Acc, Key (Cur2),
+                                     Element (Cur2), 1, Ok, Em);
+                        if not Ok then
+                           return (Ok => False, Err => Em);
+                        end if;
+                     end;
+                  end if;
+                  Next (Cur2);
+               end loop;
+            end;
+            US.Append (Acc, "}" & ASCII.LF);
+         end loop;
+      end;
+      --  host reservations (map order)
+      declare
+         Cur : Cfg.Host_Maps.Cursor := D.Hosts.First;
+      begin
+         while Has_Element (Cur) loop
+            US.Append (Acc, ASCII.LF & "host " & Key (Cur)
+              & " {" & ASCII.LF);
+            US.Append (Acc, ASCII.HT & "hardware ethernet "
+              & US.To_String (Element (Cur).Mac) & ";" & ASCII.LF);
+            US.Append (Acc, ASCII.HT & "fixed-address "
+              & US.To_String (Element (Cur).Address) & ";"
+              & ASCII.LF);
+            US.Append (Acc, "}" & ASCII.LF);
+            Next (Cur);
+         end loop;
+      end;
+      return (Ok => True, Err => Acc);
+   end Generate;
+
+   ----------------------------------------------------------------
+   --  validate (dhcpd.rs:145)
+   ----------------------------------------------------------------
+   function Validate
+     (C      : Cfg.Config_T;
+      Tmpdir : String;
+      Test   : access function (P : String) return Run_R)
+     return Str_Result
+   is
+   begin
+      if not C.Dhcpd.Present then
+         return (Ok => True, Err => US.Null_Unbounded_String);
+      end if;
+      declare
+         G : constant Str_Result := Generate (C);
+      begin
+         if not G.Ok then
+            return G;
+         end if;
+         declare
+            P : constant String :=
+              Tmpdir & "/dhcpd-validate.conf";
+            W : constant Sys.Op_Status :=
+              Sys.Atomic_Write (P, US.To_String (G.Err), 8#600#);
+            R : Run_R;
+         begin
+            if not W.Ok then
+               return Err (US.To_String (W.Err));
+            end if;
+            R := Test (P);
+            if not R.Ok then
+               return Err (US.To_String (R.Rpc));
+            end if;
+            if R.Code = 0 then
+               return (Ok => True, Err => US.Null_Unbounded_String);
+            end if;
+            declare
+               Detail : US.Unbounded_String :=
+                 +Trim_Ascii (US.To_String (R.Err));
+            begin
+               if US.Length (Detail) = 0 then
+                  Detail := +Trim_Ascii (US.To_String (R.Outp));
+               end if;
+               return Err ("dhcpd -n rejected the config: "
+                 & US.To_String (Detail));
+            end;
+         end;
+      end;
+   end Validate;
+
+   ----------------------------------------------------------------
+   --  apply (dhcpd.rs:200)
+   ----------------------------------------------------------------
+   function Apply
+     (C             : Cfg.Config_T;
+      Old           : Cfg.Config_T;
+      Boot_Artifact : String;
+      Running       : access function return Bool_R;
+      Stop          : access function return Run_R;
+      Start         : access function
+                       (Listen : Cfg.Str_Vector.Vector)
+                       return Run_R) return Str_Result
+   is
+      Was_Managed : constant Boolean := Old.Dhcpd.Present;
+   begin
+      if not C.Dhcpd.Present then
+         --  leaving the config entirely: stop if we managed it
+         if Was_Managed then
+            declare
+               R : constant Bool_R := Running.all;
+            begin
+               if not R.Ok then
+                  return Err (US.To_String (R.Err));
+               end if;
+               if R.Value then
+                  declare
+                     D : constant Run_R := Stop.all;
+                  begin
+                     if not D.Ok then
+                        return Err (US.To_String (D.Rpc));
+                     end if;
+                     if D.Code /= 0 then
+                        return Err ("dhcpd stop: "
+                          & Trim_Ascii (US.To_String (D.Err)));
+                     end if;
+                  end;
+               end if;
+            end;
+         end if;
+         return (Ok => True, Err => US.Null_Unbounded_String);
+      end if;
+      --  Some(d): write the artifact, converge the service
+      declare
+         G : constant Str_Result := Generate (C);
+      begin
+         if not G.Ok then
+            return G;
+         end if;
+         declare
+            Current : constant US.Unbounded_String :=
+              Sys.Read_File_Or_Default (Boot_Artifact);
+            Artifact_Changed : constant Boolean :=
+              Current /= G.Err;
+            W : constant Sys.Op_Status :=
+              Sys.Atomic_Write (Boot_Artifact,
+                                US.To_String (G.Err), 8#600#);
+         begin
+            if not W.Ok then
+               return Err (US.To_String (W.Err));
+            end if;
+            --  the listen set is argv, not artifact: a pure
+            --  listen change must still restart.  Absent old
+            --  section -> listen counts as changed.
+            declare
+               Listen_Changed : constant Boolean :=
+                 (if Old.Dhcpd.Present
+                  then Old.Dhcpd.Listen /= C.Dhcpd.Listen
+                  else True);
+            begin
+               declare
+                  R : constant Bool_R := Running.all;
+               begin
+                  if not R.Ok then
+                     return Err (US.To_String (R.Err));
+                  end if;
+                  if C.Dhcpd.Enabled then
+                     if Artifact_Changed or else Listen_Changed
+                       or else not R.Value
+                     then
+                        if R.Value then
+                           declare
+                              D : constant Run_R := Stop.all;
+                           begin
+                              if not D.Ok then
+                                 return Err
+                                   (US.To_String (D.Rpc));
+                              end if;
+                              if D.Code /= 0 then
+                                 return Err ("dhcpd stop: "
+                                   & Trim_Ascii
+                                       (US.To_String (D.Err)));
+                              end if;
+                           end;
+                        end if;
+                        --  start_service(d) + the bounded wait
+                        declare
+                           S : constant Run_R :=
+                             Start (C.Dhcpd.Listen);
+                        begin
+                           if not S.Ok then
+                              return Err
+                                (US.To_String (S.Rpc));
+                           end if;
+                           if S.Code /= 0 then
+                              return Err ("dhcpd start: "
+                                & Trim_Ascii
+                                    (US.To_String (S.Err)));
+                           end if;
+                           for Attempt in 1 .. 8 loop
+                              declare
+                                 W2 : constant Bool_R :=
+                                   Running.all;
+                              begin
+                                 if W2.Ok and then W2.Value then
+                                    return (Ok => True,
+                                            Err =>
+                                              US.Null_Unbounded_String);
+                                 end if;
+                                 if not W2.Ok then
+                                    return Err
+                                      (US.To_String (W2.Err));
+                                 end if;
+                              end;
+                              delay 0.25;
+                           end loop;
+                           return Err ("dhcpd did not come up "
+                             & "after start");
+                        end;
+                     end if;
+                  elsif R.Value then
+                     declare
+                        D : constant Run_R := Stop.all;
+                     begin
+                        if not D.Ok then
+                           return Err (US.To_String (D.Rpc));
+                        end if;
+                        if D.Code /= 0 then
+                           return Err ("dhcpd stop: "
+                             & Trim_Ascii (US.To_String (D.Err)));
+                        end if;
+                     end;
+                  end if;
+               end;
+            end;
+         end;
+      end;
+      return (Ok => True, Err => US.Null_Unbounded_String);
+   end Apply;
+
+   ----------------------------------------------------------------
+   --  verify (dhcpd.rs:248)
+   ----------------------------------------------------------------
+   function Verify
+     (C             : Cfg.Config_T;
+      Boot_Artifact : String;
+      Running       : access function return Bool_R)
+     return Str_Result
+   is
+   begin
+      if not C.Dhcpd.Present then
+         return (Ok => True, Err => US.Null_Unbounded_String);
+      end if;
+      declare
+         R : constant Bool_R := Running.all;
+      begin
+         if not R.Ok then
+            return Err (US.To_String (R.Err));
+         end if;
+         if C.Dhcpd.Enabled and then not R.Value then
+            return Err ("verify dhcpd: should be enabled/running "
+              & "but is not");
+         end if;
+         if (not C.Dhcpd.Enabled) and then R.Value then
+            return Err ("verify dhcpd: should be stopped but a "
+              & "dhcpd process is running");
+         end if;
+      end;
+      declare
+         G : constant Str_Result := Generate (C);
+      begin
+         if not G.Ok then
+            return G;
+         end if;
+         declare
+            Have : constant US.Unbounded_String :=
+              Sys.Read_File_Or_Default (Boot_Artifact);
+         begin
+            if G.Err /= Have then
+               return Err ("verify dhcpd: installed artifact "
+                 & "differs from the committed config");
+            end if;
+         end;
+      end;
+      return (Ok => True, Err => US.Null_Unbounded_String);
+   end Verify;
+
+   ----------------------------------------------------------------
+   --  state_line (dhcpd.rs:270)
+   ----------------------------------------------------------------
+   function State_Line
+     (Boot_Artifact : String;
+      Running       : access function return Bool_R)
+     return String
+   is
+      R : constant Bool_R := Running.all;
+      Running_S : constant String :=
+        (if R.Ok and then R.Value then "true" else "false");
+      Artifact : US.Unbounded_String;
+   begin
+      declare
+         F : constant Sys.Read_Result :=
+           Sys.Read_Regfile (Boot_Artifact);
+      begin
+         if F.Kind = Sys.Read_Ok then
+            declare
+               H : constant Sys.Hash_Result :=
+                 Sys.Sha256_Hex (US.To_String (F.Content));
+            begin
+               if H.Ok then
+                  Artifact := +H.Hex;
+               else
+                  Artifact := +"<none>";
+               end if;
+            end;
+         else
+            Artifact := +"<none>";
+         end if;
+      end;
+      return "dhcpd=running:" & Running_S
+        & ",artifact:" & US.To_String (Artifact);
+   end State_Line;
+
+   ----------------------------------------------------------------
+   --  drift (dhcpd.rs:282)
+   ----------------------------------------------------------------
+   function Drift
+     (C             : Cfg.Config_T;
+      Old           : Cfg.Config_T;
+      Boot_Artifact : String;
+      Running       : access function return Bool_R)
+     return String
+   is
+      Acc   : US.Unbounded_String;
+      Count : Natural := 0;
+
+      procedure Emit (Text : String) is
+      begin
+         if Count > 0 then
+            US.Append (Acc, ",");
+         end if;
+         US.Append (Acc, Text);
+         Count := Count + 1;
+      end Emit;
+
+   begin
+      if not C.Dhcpd.Present and then not Old.Dhcpd.Present then
+         return "[]";
+      end if;
+      declare
+         Want_Running : constant Boolean :=
+           (if C.Dhcpd.Present then C.Dhcpd.Enabled else False);
+         R : constant Bool_R := Running.all;
+         Is_Running : constant Boolean :=
+           (R.Ok and then R.Value);
+      begin
+         if Want_Running /= Is_Running then
+            Emit ("{"
+                  & Omnid.Jsonx.Jstr ("actual_running") & ":"
+                  & (if Is_Running then "true" else "false") & ","
+                  & Omnid.Jsonx.Jstr ("desired_running") & ":"
+                  & (if Want_Running then "true" else "false") & ","
+                  & Omnid.Jsonx.Jstr ("service") & ":"
+                  & Omnid.Jsonx.Jstr ("dhcpd") & "}");
+         end if;
+      end;
+      if C.Dhcpd.Present then
+         declare
+            G : constant Str_Result := Generate (C);
+         begin
+            if G.Ok then
+               declare
+                  Have : constant US.Unbounded_String :=
+                    Sys.Read_File_Or_Default (Boot_Artifact);
+               begin
+                  if G.Err /= Have then
+                     Emit ("{"
+                       & Omnid.Jsonx.Jstr ("artifact") & ":"
+                       & Omnid.Jsonx.Jstr (Artifact_Name) & ","
+                       & Omnid.Jsonx.Jstr ("mismatch") & ":true}");
+                  end if;
+               end;
+            end if;
+         end;
+      end if;
+      return "[" & US.To_String (Acc) & "]";
+   end Drift;
+
+end Omnid.Dhcpd;

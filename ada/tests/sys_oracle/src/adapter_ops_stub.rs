@@ -32,6 +32,10 @@ fn route_root() -> String {
     std::env::var("W4_ROUTE_ROOT").unwrap_or_default()
 }
 
+fn svc_root() -> String {
+    std::env::var("W4_SVC_ROOT").unwrap_or_default()
+}
+
 impl StubOps {
     pub fn sysctl_show(&self, name: &str) -> Result<Option<String>, String> {
         if name.starts_with("stub.err.") {
@@ -117,6 +121,87 @@ impl StubOps {
         } else {
             Ok((0, String::new(), String::new()))
         }
+    }
+
+    //  unbound.rs / dhcpd.rs surface (fixture-backed; start/stop
+    //  RECORD ONLY — the service is never touched)
+    fn checkconf(&self) -> Result<(i32, String, String), String> {
+        let p = format!("{}/checkconf-result.txt", svc_root());
+        let t = std::fs::read_to_string(&p).unwrap_or_default();
+        if let Some(d) = t.strip_prefix("failout:") {
+            Ok((1, d.to_string(), String::new()))
+        } else if let Some(d) = t.strip_prefix("fail:") {
+            Ok((1, String::new(), d.to_string()))
+        } else {
+            Ok((0, String::new(), String::new()))
+        }
+    }
+
+    pub fn unbound_test(
+        &self, _p: &str) -> Result<(i32, String, String), String> {
+        self.checkconf()
+    }
+    pub fn dhcpd_test(
+        &self, _p: &str) -> Result<(i32, String, String), String> {
+        self.checkconf()
+    }
+
+    fn svc_running(&self) -> Result<bool, String> {
+        let p = format!("{}/svc-down", svc_root());
+        Ok(!std::path::Path::new(&p).exists())
+    }
+    pub fn unbound_running(&self) -> Result<bool, String> {
+        self.svc_running()
+    }
+    pub fn dhcpd_running(&self) -> Result<bool, String> {
+        self.svc_running()
+    }
+
+    fn svc_stop(&self, name: &str) -> Result<(i32, String, String), String> {
+        println!("a.svc_stop {}", name);
+        let p = format!("{}/stop-fail", svc_root());
+        if std::path::Path::new(&p).exists() {
+            Ok((1, String::new(),
+                "harness-scripted failure".to_string()))
+        } else {
+            Ok((0, String::new(), String::new()))
+        }
+    }
+    pub fn unbound_stop(&self) -> Result<(i32, String, String), String> {
+        self.svc_stop("unbound")
+    }
+    pub fn dhcpd_stop(&self) -> Result<(i32, String, String), String> {
+        self.svc_stop("dhcpd")
+    }
+
+    fn svc_start(&self, name: &str, listen: Option<&[String]>)
+        -> Result<(i32, String, String), String>
+    {
+        match listen {
+            Some(l) => {
+                print!("a.svc_start {} listen=", name);
+                for (i, v) in l.iter().enumerate() {
+                    if i > 0 { print!(","); }
+                    print!("{}", v);
+                }
+                println!();
+            }
+            None => println!("a.svc_start {}", name),
+        }
+        let p = format!("{}/start-fail", svc_root());
+        if std::path::Path::new(&p).exists() {
+            Ok((1, String::new(),
+                "harness-scripted failure".to_string()))
+        } else {
+            Ok((0, String::new(), String::new()))
+        }
+    }
+    pub fn unbound_start(&self) -> Result<(i32, String, String), String> {
+        self.svc_start("unbound", None)
+    }
+    pub fn dhcpd_start(
+        &self, listen: &[String]) -> Result<(i32, String, String), String> {
+        self.svc_start("dhcpd", Some(listen))
     }
 
     //  resolver.rs surface (fixture-backed, both sides identical)

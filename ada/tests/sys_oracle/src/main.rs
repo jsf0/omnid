@@ -40,6 +40,10 @@ pub mod adapters {
 }
 #[path = "../../../../src/adapters/route.rs"]
 pub mod route_adapter;   // VERBATIM adapters/route.rs
+#[path = "../../../../src/adapters/unbound.rs"]
+pub mod unbound_adapter; // VERBATIM adapters/unbound.rs
+#[path = "../../../../src/adapters/dhcpd.rs"]
+pub mod dhcpd_adapter;   // VERBATIM adapters/dhcpd.rs
 
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -450,6 +454,10 @@ fn main() {
         resolver_mode::run();
     } else if mode == "route" {
         route_mode::run();
+    } else if mode == "unbound" {
+        unbound_mode::run();
+    } else if mode == "dhcpd" {
+        dhcpd_mode::run();
     } else {
         println!("unknown mode");
     }
@@ -929,6 +937,400 @@ mod route_mode {
             let dv: Value = rt::drift(&c, &old);
             println!("d.drift={}", serde_json::to_string(&dv).unwrap());
         }
+    }
+}
+
+mod unbound_mode {
+    use crate::model::Config;
+    use crate::unbound_adapter as ub;
+    use crate::sys;
+    use std::path::Path;
+
+    fn escape(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('\t', "\\t")
+         .replace('\n', "\\n")
+    }
+
+    fn report(tag: &str, r: Result<(), String>) {
+        match r {
+            Ok(()) => println!("{}=ok", tag),
+            Err(e) => println!("{}=err:{}", tag, e),
+        }
+    }
+
+    fn report_text(tag: &str, r: Result<String, String>) {
+        match r {
+            Ok(t) => println!("{}={}", tag, escape(&t)),
+            Err(e) => println!("{}=err:{}", tag, e),
+        }
+    }
+
+    fn full_cfg(enabled: bool) -> Config {
+        let c = Config::parse(
+            "[unbound]\nenabled = true\nlisten = [\"vether0\"]\n\
+             access = [\"10.10.0.0/24\", \"10.99.0.0/16\"]\n\
+             forwarders = [\"9.9.9.9\", \"1.1.1.1\"]\n\
+             [unbound.records]\n\
+             \"printer.edge.lan\" = \"10.10.0.50\"\n\
+             \"nas.edge.lan\" = \"10.10.0.51\"\n\
+             \"gw.other.lan\" = \"192.168.50.1\"\n").unwrap();
+        let mut c = c;
+        c.unbound.as_mut().unwrap().enabled = enabled;
+        c.check().unwrap();
+        c
+    }
+
+    fn dot_cfg() -> Config {
+        let c = Config::parse(
+            "[unbound]\nenabled = true\ndnssec = true\n\
+             tls_upstream = true\n\
+             forwarders = [\"9.9.9.9#dns.quad9.net\", \
+             \"149.112.112.112#dns.quad9.net\"]\n").unwrap();
+        c.check().unwrap();
+        c
+    }
+
+    fn listen_cfg(names: &str, declare: bool) -> Config {
+        let mut t = format!(
+            "[unbound]\nenabled = true\nlisten = [{}]\n\
+             forwarders = [\"9.9.9.9\"]\n", names);
+        if declare {
+            t.push_str(
+                "[interfaces.wgnew]\ncreate = true\n\
+                 ips = [\"10.99.9.9/32\"]\n");
+        }
+        let c = Config::parse(&t).unwrap();
+        c.check().unwrap();
+        c
+    }
+
+    pub fn run() {
+        let root = std::env::args().nth(2).expect("fixture root");
+        std::env::set_var("W4_SVC_ROOT", &root);
+        std::env::set_var("W4_ROUTE_ROOT", &root);   // the iface stub
+        let tmpd = format!("{}/tmpu", root);
+        let art = format!("{}/unbound-artifact.conf", root);
+        std::fs::create_dir_all(&tmpd).unwrap();
+
+        let set = |p: &str, c: &str| {
+            sys::atomic_write(Path::new(p), c, 0o600).unwrap()
+        };
+        let clear = |p: &str| { let _ = std::fs::remove_file(p); };
+
+        //  g.* : generate
+        report_text("g.empty", ub::generate(&Config::empty()));
+        report_text("g.full", ub::generate(&full_cfg(true)));
+        report_text("g.dot", ub::generate(&dot_cfg()));
+        report_text("g.stopped", ub::generate(&full_cfg(false)));
+
+        //  iface fixture: vether0 exists
+        std::fs::create_dir_all(format!("{}/ifaces", root)).unwrap();
+        set(&format!("{}/ifaces/vether0.txt", root),
+            "addr 10.10.0.1\n");
+        set(&format!("{}/checkconf-result.txt", root), "ok");
+
+        report_text("g.listen", ub::generate(
+            &listen_cfg("\"vether0\", \"wgnew\"", true)));
+        //  val.ok
+        report("val.ok", ub::validate(&full_cfg(true),
+            Path::new(&tmpd)));
+        report_text("val.artifact", Ok(std::fs::read_to_string(
+            format!("{}/unbound-validate.conf", tmpd))
+            .unwrap_or_default()));
+
+        //  val.omit
+        {
+            let c = listen_cfg("\"vether0\", \"wgnew\"", true);
+            report("val.omit", ub::validate(&c, Path::new(&tmpd)));
+            report_text("val.omitart", Ok(std::fs::read_to_string(
+                format!("{}/unbound-validate.conf", tmpd))
+                .unwrap_or_default()));
+        }
+
+        //  val.nosuch
+        report("val.nosuch", ub::validate(
+            &listen_cfg("\"wgmiss\"", false),
+            Path::new(&tmpd)));
+
+        //  val.fail / val.failout
+        set(&format!("{}/checkconf-result.txt", root),
+            "fail:cfg error: syntax error in line 3");
+        report("val.fail", ub::validate(&full_cfg(true),
+            Path::new(&tmpd)));
+        set(&format!("{}/checkconf-result.txt", root),
+            "failout:stdout cfg error");
+        report("val.failout", ub::validate(&full_cfg(true),
+            Path::new(&tmpd)));
+        set(&format!("{}/checkconf-result.txt", root), "ok");
+
+        //  a.* : apply
+        set(&art, "OLD");
+        clear(&format!("{}/svc-down", root));
+        report("a.changed", ub::apply(&full_cfg(true),
+            &Config::empty(), Path::new(&art)));
+
+        report("a.unchanged", ub::apply(&full_cfg(true),
+            &Config::empty(), Path::new(&art)));
+
+        set(&format!("{}/svc-down", root), "down");
+        report("a.not_running", ub::apply(&full_cfg(true),
+            &Config::empty(), Path::new(&art)));
+        clear(&format!("{}/svc-down", root));
+
+        report("a.disabled", ub::apply(&full_cfg(false),
+            &Config::empty(), Path::new(&art)));
+
+        report("a.teardown", ub::apply(&Config::empty(),
+            &full_cfg(true), Path::new(&art)));
+
+        set(&format!("{}/svc-down", root), "down");
+        report("a.teardown_silent", ub::apply(&Config::empty(),
+            &full_cfg(true), Path::new(&art)));
+        clear(&format!("{}/svc-down", root));
+
+        set(&art, "OLD");
+        set(&format!("{}/start-fail", root), "x");
+        report("a.start_fail", ub::apply(&full_cfg(true),
+            &Config::empty(), Path::new(&art)));
+        clear(&format!("{}/start-fail", root));
+
+        set(&format!("{}/svc-down", root), "down");
+        report("a.no_come_up", ub::apply(&full_cfg(true),
+            &Config::empty(), Path::new(&art)));
+        clear(&format!("{}/svc-down", root));
+
+        set(&format!("{}/stop-fail", root), "x");
+        report("a.stop_fail", ub::apply(&full_cfg(false),
+            &Config::empty(), Path::new(&art)));
+        clear(&format!("{}/stop-fail", root));
+
+        //  ver.* : verify
+        set(&art, &ub::generate(&full_cfg(true)).unwrap());
+        report("ver.ok", ub::verify(&full_cfg(true),
+            Path::new(&art)));
+        set(&format!("{}/svc-down", root), "down");
+        report("ver.enabled_stopped", ub::verify(&full_cfg(true),
+            Path::new(&art)));
+        clear(&format!("{}/svc-down", root));
+        report("ver.disabled_running", ub::verify(&full_cfg(false),
+            Path::new(&art)));
+        set(&art, "TAMPER");
+        report("ver.artifact", ub::verify(&full_cfg(true),
+            Path::new(&art)));
+
+        //  sl.* : state_line
+        set(&art, "nameserver 127.0.0.1\n");
+        println!("sl.present={}",
+            ub::state_line(Path::new(&art)).unwrap());
+        println!("sl.none={}",
+            ub::state_line(Path::new(&format!("{}/no-such", root)))
+                .unwrap());
+
+        //  d.* : drift
+        let dv = ub::drift(&Config::empty(), &Config::empty(),
+            Path::new(&art));
+        println!("d.both_absent={}", serde_json::to_string(&dv).unwrap());
+        set(&format!("{}/svc-down", root), "down");
+        let dv = ub::drift(&full_cfg(true), &Config::empty(),
+            Path::new(&art));
+        println!("d.service={}", serde_json::to_string(&dv).unwrap());
+        set(&art, "TAMPER");
+        let dv = ub::drift(&full_cfg(true), &Config::empty(),
+            Path::new(&art));
+        println!("d.svc_artifact={}", serde_json::to_string(&dv).unwrap());
+        set(&art, &ub::generate(&full_cfg(true)).unwrap());
+        clear(&format!("{}/svc-down", root));
+        let dv = ub::drift(&full_cfg(true), &Config::empty(),
+            Path::new(&art));
+        println!("d.insync={}", serde_json::to_string(&dv).unwrap());
+        let dv = ub::drift(&Config::empty(), &full_cfg(true),
+            Path::new(&art));
+        println!("d.teardown_watch={}", serde_json::to_string(&dv).unwrap());
+    }
+}
+
+mod dhcpd_mode {
+    use crate::model::Config;
+    use crate::dhcpd_adapter as dh;
+    use crate::sys;
+    use std::path::Path;
+
+    fn escape(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('\t', "\\t")
+         .replace('\n', "\\n")
+    }
+
+    fn report(tag: &str, r: Result<(), String>) {
+        match r {
+            Ok(()) => println!("{}=ok", tag),
+            Err(e) => println!("{}=err:{}", tag, e),
+        }
+    }
+
+    fn report_text(tag: &str, r: Result<String, String>) {
+        match r {
+            Ok(t) => println!("{}={}", tag, escape(&t)),
+            Err(e) => println!("{}=err:{}", tag, e),
+        }
+    }
+
+    fn full_cfg(enabled: bool, listen: &str) -> Config {
+        let t = format!(
+            "[dhcpd]\nenabled = {}\nlisten = [\"{}\"]\n\
+             domain = \"edge.test\"\ndns = [\"10.10.0.1\"]\n\
+             default_lease_time = 86400\n\
+             max_lease_time = 172800\n\
+             [dhcpd.subnets.\"10.10.0.0/24\"]\n\
+             router = \"10.10.0.1\"\n\
+             dns = [\"10.10.0.1\", \"10.10.0.2\"]\n\
+             range = [\"10.10.0.100\", \"10.10.0.200\"]\n",
+            enabled, listen);
+        let c = Config::parse(&t).unwrap();
+        c.check().unwrap();
+        c
+    }
+
+    fn shared_cfg() -> Config {
+        let t = "[dhcpd]\nenabled = true\nlisten = [\"vether0\"]\n\
+                 [dhcpd.subnets.\"10.10.0.0/24\"]\n\
+                 router = \"10.10.0.1\"\nshared_network = \"lan\"\n\
+                 [dhcpd.subnets.\"10.10.1.0/24\"]\n\
+                 router = \"10.10.1.1\"\nshared_network = \"lan\"\n\
+                 [dhcpd.subnets.\"192.168.50.0/24\"]\n\
+                 router = \"192.168.50.1\"\n";
+        let c = Config::parse(t).unwrap();
+        c.check().unwrap();
+        c
+    }
+
+    fn hosts_cfg() -> Config {
+        let t = "[dhcpd]\nenabled = true\nlisten = [\"vether0\"]\n\
+                 [dhcpd.subnets.\"10.10.0.0/24\"]\n\
+                 router = \"10.10.0.1\"\n\
+                 [dhcpd.hosts.\"printer\"]\n\
+                 mac = \"AA:BB:CC:DD:EE:FF\"\n\
+                 address = \"10.10.0.50\"\n\
+                 [dhcpd.hosts.\"nas-1\"]\n\
+                 mac = \"aa:bb:cc:dd:ee:01\"\n\
+                 address = \"10.10.0.51\"\n";
+        let c = Config::parse(t).unwrap();
+        c.check().unwrap();
+        c
+    }
+
+    fn netmasks_cfg() -> Config {
+        let t = "[dhcpd]\nenabled = true\nlisten = [\"vether0\"]\n\
+                 [dhcpd.subnets.\"10.10.0.0/20\"]\n\
+                 [dhcpd.subnets.\"10.10.8.0/23\"]\n";
+        let c = Config::parse(t).unwrap();
+        c.check().unwrap();
+        c
+    }
+
+    pub fn run() {
+        let root = std::env::args().nth(2).expect("fixture root");
+        std::env::set_var("W4_SVC_ROOT", &root);
+        let tmpd = format!("{}/tmpd", root);
+        let art = format!("{}/dhcpd-artifact.conf", root);
+        std::fs::create_dir_all(&tmpd).unwrap();
+
+        let set = |p: &str, c: &str| {
+            sys::atomic_write(Path::new(p), c, 0o600).unwrap()
+        };
+        let clear = |p: &str| { let _ = std::fs::remove_file(p); };
+
+        //  g.* : generate
+        report_text("g.empty", dh::generate(&Config::empty()));
+        report_text("g.full", dh::generate(&full_cfg(true, "vether0")));
+        report_text("g.shared", dh::generate(&shared_cfg()));
+        report_text("g.hosts", dh::generate(&hosts_cfg()));
+        report_text("g.netmasks", dh::generate(&netmasks_cfg()));
+
+        //  val.* : validate
+        set(&format!("{}/checkconf-result.txt", root), "ok");
+        report("val.ok", dh::validate(
+            &full_cfg(true, "vether0"), Path::new(&tmpd)));
+        set(&format!("{}/checkconf-result.txt", root),
+            "fail:Configuration file errors encountered");
+        report("val.fail", dh::validate(
+            &full_cfg(true, "vether0"), Path::new(&tmpd)));
+        set(&format!("{}/checkconf-result.txt", root), "ok");
+
+        //  a.* : apply
+        set(&art, "OLD");
+        clear(&format!("{}/svc-down", root));
+        report("a.changed", dh::apply(&full_cfg(true, "vether0"),
+            &Config::empty(), Path::new(&art)));
+
+        report("a.unchanged", dh::apply(
+            &full_cfg(true, "vether0"),
+            &full_cfg(true, "vether0"), Path::new(&art)));
+
+        report("a.listen_changed", dh::apply(
+            &full_cfg(true, "vether1"),
+            &full_cfg(true, "vether0"), Path::new(&art)));
+
+        report("a.disabled", dh::apply(&full_cfg(false, "vether0"),
+            &Config::empty(), Path::new(&art)));
+
+        report("a.teardown", dh::apply(&Config::empty(),
+            &full_cfg(true, "vether0"), Path::new(&art)));
+
+        set(&format!("{}/svc-down", root), "down");
+        report("a.teardown_silent", dh::apply(&Config::empty(),
+            &full_cfg(true, "vether0"), Path::new(&art)));
+        clear(&format!("{}/svc-down", root));
+
+        set(&art, "OLD");
+        set(&format!("{}/start-fail", root), "x");
+        report("a.start_fail", dh::apply(&full_cfg(true, "vether0"),
+            &Config::empty(), Path::new(&art)));
+        clear(&format!("{}/start-fail", root));
+
+        set(&format!("{}/svc-down", root), "down");
+        report("a.no_come_up", dh::apply(&full_cfg(true, "vether0"),
+            &Config::empty(), Path::new(&art)));
+        clear(&format!("{}/svc-down", root));
+
+        //  ver.* : verify
+        set(&art, &dh::generate(&full_cfg(true, "vether0")).unwrap());
+        report("ver.ok", dh::verify(&full_cfg(true, "vether0"),
+            Path::new(&art)));
+        set(&format!("{}/svc-down", root), "down");
+        report("ver.enabled_stopped", dh::verify(
+            &full_cfg(true, "vether0"), Path::new(&art)));
+        clear(&format!("{}/svc-down", root));
+        report("ver.disabled_running", dh::verify(
+            &full_cfg(false, "vether0"), Path::new(&art)));
+        set(&art, "TAMPER");
+        report("ver.artifact", dh::verify(&full_cfg(true, "vether0"),
+            Path::new(&art)));
+
+        //  sl.* : state_line
+        set(&art, "option domain-name \"x\";\n");
+        println!("sl.present={}",
+            dh::state_line(Path::new(&art)).unwrap());
+        println!("sl.none={}",
+            dh::state_line(Path::new(&format!("{}/no-such", root)))
+                .unwrap());
+
+        //  d.* : drift
+        let dv = dh::drift(&Config::empty(), &Config::empty(),
+            Path::new(&art));
+        println!("d.both_absent={}", serde_json::to_string(&dv).unwrap());
+        set(&format!("{}/svc-down", root), "down");
+        let dv = dh::drift(&full_cfg(true, "vether0"),
+            &Config::empty(), Path::new(&art));
+        println!("d.service={}", serde_json::to_string(&dv).unwrap());
+        set(&art, "TAMPER");
+        let dv = dh::drift(&full_cfg(true, "vether0"),
+            &Config::empty(), Path::new(&art));
+        println!("d.svc_artifact={}", serde_json::to_string(&dv).unwrap());
+        set(&art, &dh::generate(&full_cfg(true, "vether0")).unwrap());
+        clear(&format!("{}/svc-down", root));
+        let dv = dh::drift(&full_cfg(true, "vether0"),
+            &Config::empty(), Path::new(&art));
+        println!("d.insync={}", serde_json::to_string(&dv).unwrap());
     }
 }
 

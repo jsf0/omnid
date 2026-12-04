@@ -1,12 +1,11 @@
 # omnid ada/ — the W4 shell port (all-Ada end state)
 
 `src/sys.rs` (853 LOC, v1.0.4 bd1694b), `src/privsep.rs` (814
-production LOC), `src/store.rs` (340 production LOC),
-`src/watcher.rs` (124 production LOC), `src/adapters/sysctl.rs`
-(214), `src/adapters/resolver.rs` (323) and
-`src/adapters/route.rs` (350 production LOC) ported to plain
-Ada: **W4.1 + W4.2 + W4.3 + W4.4 + W4.5.1-3** — three of the
-nine adapters done; six + the registry remain.
+production LOC), `src/store.rs` (340), `src/watcher.rs` (124) and
+five of the nine adapters — `sysctl.rs` (214), `resolver.rs` (323),
+`route.rs` (350), `unbound.rs` (416), `dhcpd.rs` (420) — ported to
+plain Ada: **W4.1 + W4.2 + W4.3 + W4.4 + W4.5.1-5** — five of the
+nine adapters done; four + the registry remain.
 
 ## W4.1 — the syscall layer (`omnid-csys.ads` + `omnid-sys.ad[sb]`)
 
@@ -381,6 +380,98 @@ Rust is now part of the checklist.
 Fixtures under `/tmp/omnid-route-*`; route(8) is NEVER executed
 (add/delete record only; get is fixture-fed text); the routing
 table is never modified; the daemon untouched.
+
+## W4.5.4 — the unbound adapter (`omnid-unbound.ad[sb]`)
+
+unbound.rs function-for-function: generate (the unbound.conf
+render — the always-present loopback listener + listen
+interface: lines, default-refuse ACLs + access allows, the DNSSEC
+root anchor, the DoT cert bundle, local zones derived from each
+record's LAST TWO LABELS in first-seen order, local-data A
+records, the catch-all forward-zone with the per-forwarder
+ip@853#tls-name DoT rewriting), validate (the interface
+anticipation: exists now or declared create=true, with the
+not-yet-existing interfaces OMITTED from the checkconf variant —
+the rebuilt variant is diffed byte-for-byte — plus unbound-checkconf
+with stderr-wins diagnostics), the service-control trio with the
+8x250ms bounded come-up wait, apply (the convergence matrix:
+restart only when the artifact changed or the state is wrong),
+verify, state_line, drift.
+
+## W4.5.5 — the dhcpd adapter (`omnid-dhcpd.ad[sb]`)
+
+dhcpd.rs function-for-function: generate (the dhcpd.conf render —
+netmask math via u32 shifts, subnet blocks at indent levels, the
+v0.8.0 shared-network grouping (plain subnets in map order, then
+groups in sorted-name order with members in map order), host
+reservations), validate (dhcpd -n), the service-control trio
+(start takes the LISTEN set), apply (the convergence matrix PLUS
+the dhcpd-specific LISTEN-CHANGED rule: the listen set is argv,
+not artifact, so a pure listen change must still restart),
+verify, state_line, drift.  The prefix parse in emit_subnet runs
+the PROVED W1 core in-language (Omnid.Net.Parse_Addr_Prefix —
+the strict grammar; the model-checked configs both sides feed it
+are canonical, so it agrees with the liberal model parser; the
+dotted address is re-rendered from the parsed u32).
+
+**Cfg grows**: the full [unbound] section (listen/access/
+forwarders/records/dnssec/tls_upstream — Access and Range are
+Ada 2012 RESERVED WORDS, renamed Access_Nets/Range_Pair) and the
+full [dhcpd] section (listen/domain/dns/lease times/subnets/
+hosts).  **Ops grows**: unbound_test/dhcpd_test (checkconf
+fixture-flagged), unbound_running/dhcpd_running (svc-down flag),
+unbound_stop/start and dhcpd_stop/start (RECORDING ONLY; dhcpd
+start logs the listen set) with stop-fail/start-fail script
+arms; the iface::state stub is reused by unbound validate.
+**New shared unit**: `omnid-jsonx.ad[sb]` (the serde_json
+Jstr/Hex2 escape helpers — the earlier adapters keep their local
+copies until the W4.6 cleanup).
+
+### Differentials (`tests/run_unbound.sh`, `tests/run_dhcpd.sh`)
+
+unbound PASS — 41 lines (generate empty/full/DoT+DNSSEC/stopped/
+listen; validate ok with the variant==generate proof, the OMIT
+case with the rebuilt variant diffed, nosuch, checkconf fail on
+stderr/stdout; apply changed/unchanged/not-running/disabled/
+teardown/teardown-silent/start-fail/no-come-up/stop-fail; verify
+x4; state_line present/none; drift both-absent/service/
+svc+artifact/insync/teardown-watch).  dhcpd PASS — 34 lines
+(generate empty/full/shared/hosts/netmasks /20 + /23; validate
+ok/fail; apply changed/unchanged/LISTEN-CHANGED/disabled/
+teardown/silent/start-fail/no-come-up; verify x4; state_line;
+drift x4).  Both stable across reruns; all prior suites green.
+
+### Recorded notes (this pair)
+
+* **Ada strings have NO escapes**: `\"` inside an Ada string
+  literal TERMINATES it — embedded quotes need `'"'` character
+  concatenation or doubled `""`.  A whole bug class (the
+  local-zone/local-data/forward-zone/domain-name literals, the
+  dhcpd bad-prefix Debug message) came from writing JSON-style
+  escapes into Ada source.
+* **`"\\"` is TWO backslashes in Ada** — every backslash-escape
+  arm of every Escape/Jstr helper was silently emitting 2 chars
+  (invisible until a differential feeds backslashes; fixed in all
+  landed adapters too).
+* Bulk renames must not touch Ada ATTRIBUTES: the Access/Range
+  reserved-word sweep also rewrote `'Access` and `'Range` — grep
+  for the tick-prefixed forms after any identifier sweep.
+* Model-checked oracle configs constrain the fixtures: interface
+  names reject hyphens (wgnew, not wg-new) and [unbound] enabled
+  requires forwarders — parse-only configs (the route lane) dodge
+  both, but checked configs must satisfy model::check.
+* The .lines() phantom-line rule bit once more in the omit
+  rebuild: a trailing LF adds NO line to a filter/rejoin.
+* Fixture dirs must be created before seeding (a silent
+  Atomic_Write failure to a missing parent dir read as "the
+  interface does not exist").
+
+### Safety of the W4.5.4/5 harnesses on the production router
+
+Fixtures under /tmp/omnid-{unbound,dhcpd}-*; unbound-checkconf /
+dhcpd -n never execute (checkconf results are fixture flags);
+stop/start RECORD ONLY (unbound/dhcpd are never touched); the
+daemon untouched.
 
 ## Safety of the W4.2 harness on the production router
 

@@ -98,7 +98,7 @@ procedure W4_Resolver_Test is
          if S (I) = ASCII.LF then
             US.Append (Acc, "\n");
          elsif S (I) = '\' then
-            US.Append (Acc, "\\");
+            US.Append (Acc, "\");
          else
             US.Append (Acc, (1 => S (I)));
          end if;
@@ -172,16 +172,16 @@ procedure W4_Resolver_Test is
    begin
       return (Sysctl     => C.Sysctl,
               Interfaces => C.Interfaces,
-              Unbound    => (Present => True, Enabled => True),
-              Routing    => (Static_Routes => Cfg.Route_Maps.Empty_Map));
+              Unbound    => (Present => True, Enabled => True, others => <>),
+              others     => <>);
    end Cfg_Dhcp_Unbound;
 
    function Cfg_Unbound_Enabled return Cfg.Config_T is
    begin
       return (Sysctl     => Cfg.Knob_Maps.Empty_Map,
               Interfaces => Cfg.Iface_Maps.Empty_Map,
-              Unbound    => (Present => True, Enabled => True),
-              Routing    => (Static_Routes => Cfg.Route_Maps.Empty_Map));
+              Unbound    => (Present => True, Enabled => True, others => <>),
+              others     => <>);
    end Cfg_Unbound_Enabled;
 
 begin
@@ -211,8 +211,8 @@ begin
       C : constant Cfg.Config_T :=
         (Sysctl     => Cfg.Knob_Maps.Empty_Map,
          Interfaces => Cfg.Iface_Maps.Empty_Map,
-         Unbound    => (Present => True, Enabled => False),
-         Routing    => (Static_Routes => Cfg.Route_Maps.Empty_Map));
+         Unbound    => (Present => True, Enabled => False, others => <>),
+         others     => <>);
       R : constant Rs.Opt_R := Rs.Desired_Resolv (C);
    begin
       if R.Present then

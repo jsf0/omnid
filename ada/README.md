@@ -2,11 +2,11 @@
 
 `src/sys.rs` (853 LOC, v1.0.4 bd1694b), `src/privsep.rs` (814
 production LOC), `src/store.rs` (340 production LOC),
-`src/watcher.rs` (124 production LOC) and
-`src/adapters/sysctl.rs` (214 production LOC) ported to plain
-Ada: **W4.1 + W4.2 + W4.3 + W4.4 + W4.5.1** — the W4 shell lane is
-into the adapters (W4.5, sliced per module; sysctl first,
-establishing the Config and Ops seams).
+`src/watcher.rs` (124 production LOC), `src/adapters/sysctl.rs`
+(214 production LOC) and `src/adapters/resolver.rs` (323
+production LOC) ported to plain Ada: **W4.1 + W4.2 + W4.3 + W4.4 +
+W4.5.1 + W4.5.2** — the adapter lane's first two modules
+(sysctl, resolver) are done; seven adapters + the registry remain.
 
 ## W4.1 — the syscall layer (`omnid-csys.ads` + `omnid-sys.ad[sb]`)
 
@@ -271,6 +271,54 @@ harness's own atomic writes to FIXTURE paths, never
 `/etc/sysctl.conf` or the daemon's `/var/omnid/artifacts`;
 sysctl reads are read-only `sysctl -n` execs; the mutating
 sysctl(8) path is NEVER executed; the daemon is untouched.
+
+## W4.5.2 — the resolver adapter (`omnid-resolver.ad[sb]`)
+
+resolver.rs function-for-function: generate_dhcpleased (the
+`ignore dns` artifact, sorted), desired_resolv (managed only
+while [unbound] is present AND enabled), the resolv_prefix_ok
+leading-lines convergence rule, validate (dhcpleased required by
+managed DHCP + the v0.13.1 resolvd-war refusal with the
+managed-interface allowance), apply (the v0.10.2 one-write
+dhcpleased install + the in-place resolv.conf convergence + the
+one-shot unmanaged seed restore), verify, state_line (the v0.13.1
+artifact-hash form — Sys.Sha256_Hex, the PROVED core), and drift.
+
+**Cfg grows**: Interfaces (Iface_T with the dhcp flag — ordered
+map, BTreeMap parity) + the unbound Present/Enabled section.
+**Ops grows**: resolv_show / dhcpleased_running / resolv_deploy —
+show and running read the HARNESS FIXTURES (live-resolv.conf +
+the dhcpleased-down flag) so the convergence logic gets
+deterministic case coverage; deploy is RECORDING ONLY (never
+touches /etc/resolv.conf) with a scripted stub-fail arm.
+
+### Differential (`tests/run_resolver.sh`, on r1 as root)
+
+29 case lines; the fixture roots are normalized out of the
+recorded a.deploy lines before diffing.  Cases: generate
+(empty/sorted-two), desired (absent/disabled/managed), validate
+(managed-allowance through a resolvd line / the full war refusal
+with the remediation / dhcpleased-down), apply (the dhcp artifact
+install bytes / managed write+deploy / CONVERGED no-deploy with
+trailing lines tolerated / the seed restore / no-restore / the
+scripted deploy failure), verify (ok/down/artifact/prefix),
+state_line (present sha256 / missing `<none>` / down), drift
+(empty / the combined running+artifact+file array, keys sorted).
+
+**Result: PASS (29 lines)**, stable across reruns.  The
+differential caught two real port bugs before it went green: a
+Rust `.lines()` phantom-line miscount (a trailing LF must not
+add a line — the want's phantom empty line lost to live's real
+third line), and the war remediation's first-token extraction
+splitting the JOINED list (trailing comma — Rust uses the raw
+`unmanaged[0]`).  W4.1-W4.5.1 all stay green.
+
+### Safety of the W4.5.2 harness on the production router
+
+Fixtures under `/tmp/omnid-resolver-*` (removed at exit); the
+live resolv.conf the adapters "see" is the FIXTURE's, never
+/etc/resolv.conf; resolv_deploy records only; the daemon is
+untouched.
 
 ## Safety of the W4.2 harness on the production router
 

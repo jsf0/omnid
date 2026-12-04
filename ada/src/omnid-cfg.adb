@@ -6,7 +6,9 @@ package body Omnid.Cfg is
 
    function Empty_Config return Config_T is
    begin
-      return (Sysctl => Knob_Maps.Empty_Map);
+      return (Sysctl     => Knob_Maps.Empty_Map,
+              Interfaces => Iface_Maps.Empty_Map,
+              Unbound    => (Present => False, Enabled => False));
    end Empty_Config;
 
    ------------------
@@ -16,7 +18,9 @@ package body Omnid.Cfg is
    function Sysctl_Config (Pairs : in out Knob_Maps.Map)
      return Config_T is
    begin
-      return (Sysctl => Pairs);
+      return (Sysctl     => Pairs,
+              Interfaces => Iface_Maps.Empty_Map,
+              Unbound    => (Present => False, Enabled => False));
    end Sysctl_Config;
 
 end Omnid.Cfg;

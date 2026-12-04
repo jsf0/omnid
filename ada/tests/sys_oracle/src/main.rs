@@ -28,6 +28,8 @@ pub mod watcher;
 pub mod ops;         // recording stub; real ops.rs is the W4.6 channel
 #[path = "../../../../src/adapters/sysctl.rs"]
 pub mod sysctl_adapter;   // VERBATIM adapters/sysctl.rs
+#[path = "../../../../src/adapters/resolver.rs"]
+pub mod resolver_adapter; // VERBATIM adapters/resolver.rs
 
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -434,6 +436,8 @@ fn main() {
         watcher_mode::run();
     } else if mode == "sysctl" {
         sysctl_mode::run();
+    } else if mode == "resolver" {
+        resolver_mode::run();
     } else {
         println!("unknown mode");
     }
@@ -451,6 +455,239 @@ mod watcher_mode {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
+    }
+}
+
+mod resolver_mode {
+    use crate::model::Config;
+    use crate::resolver_adapter as rs;
+    use crate::sys;
+    use serde_json::Value;
+    use std::path::Path;
+
+    fn escape(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('\n', "\\n")
+    }
+
+    fn report(tag: &str, r: Result<(), String>) {
+        match r {
+            Ok(()) => println!("{}=ok", tag),
+            Err(e) => println!("{}=err:{}", tag, e),
+        }
+    }
+
+    fn dhcp_cfg(names: &str, unbound_enabled: bool) -> Config {
+        //  "em0,em1" -> [interfaces.emN] dhcp = true (+ [unbound])
+        let mut toml = String::new();
+        for n in names.split(',').filter(|s| !s.is_empty()) {
+            toml.push_str(&format!(
+                "[interfaces.{}]\ndhcp = true\nup = true\n",
+                n
+            ));
+        }
+        if unbound_enabled {
+            toml.push_str(
+                "[unbound]\nenabled = true\nforwarders = [\"9.9.9.9\"]\n");
+        }
+        let c = Config::parse(&toml).expect("parse");
+        c.check().expect("check");
+        c
+    }
+
+    pub fn run() {
+        let root = std::env::args().nth(2).expect("fixture root");
+        std::env::set_var("W4_RESOLV_ROOT", &root);
+
+        let live = format!("{}/live-resolv.conf", root);
+        let flag = format!("{}/dhcpleased-down", root);
+        let dhcp_art = format!("{}/dhcpleased-artifact.conf", root);
+        let resolv_art = format!("{}/resolv-artifact.conf", root);
+        let fail_art = format!("{}/resolv-artifact-stub-fail.conf", root);
+        let seedp = format!("{}/resolv-seed", root);
+
+        let set = |p: &str, c: &str| {
+            sys::atomic_write(Path::new(p), c, 0o600).unwrap()
+        };
+        let clear = |p: &str| {
+            let _ = std::fs::remove_file(p);
+        };
+        let read = |p: &str| {
+            sys::read_file_or_default(Path::new(p))
+        };
+
+        //  g.* : generate_dhcpleased
+        println!("g.empty={}", escape(&rs::generate_dhcpleased(&Config::empty())));
+        {
+            let mut c = Config::empty();
+            c.interfaces.insert("em1".into(),
+                model_iface(true));   // out of order
+            c.interfaces.insert("em0".into(), model_iface(true));
+            c.interfaces.insert("lo9".into(), model_iface(false));
+            println!("g.two={}", escape(&rs::generate_dhcpleased(&c)));
+        }
+
+        //  dr.* : desired_resolv
+        println!("dr.absent={}",
+            if rs::desired_resolv(&Config::empty(), Path::new(&seedp))
+                .unwrap().is_some() { "present" } else { "none" });
+        {
+            let c = Config::parse("[unbound]\nenabled = false\n").unwrap();
+            c.check().unwrap();
+            println!("dr.disabled={}",
+                if rs::desired_resolv(&c, Path::new(&seedp))
+                    .unwrap().is_some() { "present" } else { "none" });
+        }
+        {
+            let c = dhcp_cfg("", true);
+            println!("dr.managed={}",
+                escape(&rs::desired_resolv(&c, Path::new(&seedp))
+                    .unwrap().unwrap()));
+        }
+
+        //  v.* : validate
+        set(&live, "# resolvd: em0\nnameserver 1.2.3.4\n");
+        clear(&flag);
+        report("v.ok", rs::validate(&dhcp_cfg("em0", true)));
+
+        set(&live, "# resolvd: veb0 veb1\n");
+        report("v.war", rs::validate(&dhcp_cfg("em0", true)));
+
+        set(&flag, "down");
+        report("v.down", rs::validate(&dhcp_cfg("em0,em1", false)));
+        clear(&flag);
+
+        //  a.* : apply
+        set(&live, "nameserver 1.2.3.4\n");
+        clear(&seedp);
+        set(&dhcp_art, "OLD");
+        report("a.dhcp", rs::apply(
+            &dhcp_cfg("em0,em1", false),
+            &Config::empty(),
+            Path::new(&dhcp_art),
+            Path::new(&resolv_art),
+            Path::new(&seedp),
+        ));
+        println!("a.dhcpart={}", escape(&read(&dhcp_art)));
+
+        set(&live, "nameserver 1.2.3.4\n");
+        clear(&resolv_art);
+        report("a.managed", rs::apply(
+            &dhcp_cfg("", true),
+            &Config::empty(),
+            Path::new(&dhcp_art),
+            Path::new(&resolv_art),
+            Path::new(&seedp),
+        ));
+        println!("a.resolvart={}", escape(&read(&resolv_art)));
+
+        set(&live,
+            "nameserver 127.0.0.1\nlookup file bind\nnameserver 9.9.9.9\n");
+        report("a.converged", rs::apply(
+            &dhcp_cfg("", true),
+            &Config::empty(),
+            Path::new(&dhcp_art),
+            Path::new(&resolv_art),
+            Path::new(&seedp),
+        ));
+
+        set(&live, "nameserver 127.0.0.1\nlookup file bind\n");
+        set(&seedp, "operator content\n");
+        report("a.restore", rs::apply(
+            &Config::empty(),
+            &Config::empty(),
+            Path::new(&dhcp_art),
+            Path::new(&resolv_art),
+            Path::new(&seedp),
+        ));
+        println!("a.restored={}", escape(&read(&resolv_art)));
+
+        set(&live, "nameserver 1.2.3.4\n");
+        report("a.no_restore", rs::apply(
+            &Config::empty(),
+            &Config::empty(),
+            Path::new(&dhcp_art),
+            Path::new(&resolv_art),
+            Path::new(&seedp),
+        ));
+
+        set(&live, "nameserver 1.2.3.4\n");
+        report("a.deploy_fail", rs::apply(
+            &dhcp_cfg("", true),
+            &Config::empty(),
+            Path::new(&dhcp_art),
+            Path::new(&fail_art),
+            Path::new(&seedp),
+        ));
+
+        //  ver.* : verify
+        set(&live, "nameserver 127.0.0.1\nlookup file bind\n");
+        set(&dhcp_art, &rs::generate_dhcpleased(&dhcp_cfg("em0,em1", false)));
+        report("ver.ok", rs::verify(
+            &dhcp_cfg("em0,em1", true),
+            Path::new(&dhcp_art),
+            Path::new(&seedp),
+        ));
+
+        set(&flag, "down");
+        report("ver.down", rs::verify(
+            &dhcp_cfg("em0", false),
+            Path::new(&dhcp_art),
+            Path::new(&seedp),
+        ));
+        clear(&flag);
+
+        set(&dhcp_art, "TAMPER");
+        report("ver.artifact", rs::verify(
+            &dhcp_cfg("em0", false),
+            Path::new(&dhcp_art),
+            Path::new(&seedp),
+        ));
+
+        set(&dhcp_art, &rs::generate_dhcpleased(&dhcp_cfg("em0", false)));
+        set(&live, "nameserver 1.2.3.4\n");
+        report("ver.prefix", rs::verify(
+            &dhcp_cfg("em0", true),
+            Path::new(&dhcp_art),
+            Path::new(&seedp),
+        ));
+
+        //  sl.* : state_line
+        set(&resolv_art, "nameserver 127.0.0.1\nlookup file bind\n");
+        println!("sl.present={}",
+            rs::state_line(Path::new(&resolv_art)).unwrap());
+        println!("sl.none={}",
+            rs::state_line(Path::new(&format!("{}/no-such-artifact", root)))
+                .unwrap());
+        set(&flag, "down");
+        println!("sl.down={}",
+            rs::state_line(Path::new(&resolv_art)).unwrap());
+        clear(&flag);
+
+        //  d.* : drift
+        let dv: Value = rs::drift(
+            &Config::empty(),
+            Path::new(&dhcp_art),
+            Path::new(&seedp),
+        );
+        println!("d.empty={}", serde_json::to_string(&dv).unwrap());
+
+        set(&dhcp_art, "TAMPER");
+        set(&live, "nameserver 1.2.3.4\n");
+        set(&flag, "down");
+        let dv: Value = rs::drift(
+            &dhcp_cfg("em0,em1", true),
+            Path::new(&dhcp_art),
+            Path::new(&seedp),
+        );
+        println!("d.combined={}", serde_json::to_string(&dv).unwrap());
+        clear(&flag);
+    }
+
+    fn model_iface(dhcp: bool) -> crate::model::InterfaceCfg {
+        let mut i = crate::model::InterfaceCfg::default();
+        i.dhcp = dhcp;
+        i.up = Some(true);
+        i
     }
 }
 

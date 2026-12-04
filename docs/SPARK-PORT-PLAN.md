@@ -238,9 +238,21 @@
        hex-vs-octal transcription of C constants (0x200 written
        as 8#200# = 128 silently turns every O_CREAT open into a
        plain open) and the Ada statement/aggregate/slice rules.
-       NEXT: W4.2 privsep.rs (the socketpair/getpeereid/uid-drop
-       sequence — peer_is_root over an ACCEPTED socket lands
-       there), then W4.3 store.rs, W4.4 watcher.rs.
+       NEXT: W4.3 store.rs (the flock/atomic-rename half;
+       atomic_write already landed in W4.1), W4.4 watcher.rs
+       (kqueue), and the fork/socketpair/getpeereid/uid-drop
+       channel plumbing when the W4.6 Ada main lands.
+   (e) **DONE (2026-12-04, W4.2): the privsep.rs gate ported to
+       plain Ada** — see the W4 table.  The parent-side validation
+       now runs the PROVED core in-language (the W1(b) Capi
+       pattern, one language deeper); four asserted L1 divergences
+       (strict vs v1.x-liberal '+octet'/'/024').  Live hits
+       recorded in the skill (pitfall 65's slice-shrink bug bit
+       TWICE more — Route_Argv and the wlan .lines() loop, both
+       found instantly by the differential as mid-suite crashes;
+       and OpenBSD's sockaddr layout: sa_len byte 0, sa_family
+       byte 1 — family-at-0 is EAFNOSUPPORT=47; probe-print
+       offsetof is not enough, DUMP the record bytes).
 2. **Everything else durable lives in:** this file (status below),
    `spark-core/README.md` (proof + differential + linking recipes),
    `SPARK-FEASIBILITY.md` (analysis of record), continuity records
@@ -303,11 +315,13 @@ deep one-shot extensionality and skolem pinning flake under
 -j8 load even when a solo per-line run closes them. r1: OpenBSD
 8.0, GNAT 16.1, 8 vCPU / 32 GB. GATE A passed; risk #1 retired.
 Proof gate convention: -j16 (32 threads), per-check timeout 120.
-Next: **W4.2 privsep.rs** (then W4.3 store.rs / W4.4 watcher.rs),
-W5 interface, W6 assembly, W7 validation → omnid 2.0.  The W1
-proof core is COMPLETE (4323/4323, 0 unproved); Capi/live wiring
-of the composites + sha256 remains queued for when an operator
-consumer exists (the W1(b) nine-validator pattern is the recipe).
+Next: **W4.3 store.rs / W4.4 watcher.rs** (then the W4.5 adapter exec
+halves, W4.6 Ada main), W5 interface, W6 assembly, W7 validation →
+omnid 2.0.  The W1 proof core is COMPLETE (4323/4323, 0 unproved);
+the W4 shell now runs it in-language twice (Sha256_Hex, the privsep
+validators).  Capi/live wiring of the composites + sha256 remains
+queued for when an operator consumer exists (the W1(b)
+nine-validator pattern is the recipe).
 
 ## 1. Objective and end-state definition
 
@@ -480,7 +494,7 @@ porting order (riskiest-first after the C-ABI seam exists):
 | Order | Module | Rust LOC | Status |
 |---|---|---|---|
 | 1 | `sys.rs` syscall layer | 853 | **DONE (W4.1)** — `ada/src/omnid-csys.ads` (thin bindings, probe-verified constants/rep clauses) + `ada/src/omnid-sys.ad[sb]` (function-for-function port; Sha256_Hex over the PROVED Omnid.Sha256 — first in-language W1→W4 integration).  Differential vs the VERBATIM sys.rs oracle (#[path] inclusion, cargo --offline) LIVE on r1: 4 pass / 0 fail — three-mode parity (main/harden-child/harden-parent; pledge/unveil probes live; the planted-FIFO refusal live) + the asserted sha256-1MiB recorded-bound divergence.  Recorded notes: Now_Ms u64, sequential Run drains, cap-edge refusals, bare-filename fsync_dir failure kept.  See `ada/README.md` |
-| 2 | `privsep.rs` | 1120 | fork/socketpair/getpeereid/uid-drop sequence; runtime-checked; the W1(b) two-gate auth semantics already proved in Omnid.Auth |
+| 2 | `privsep.rs` | 1120 | **DONE (W4.2)** — `ada/src/omnid-privsep.ad[sb]`: the typed PrivReq/PrivRsp gate, all validators, `validate()`, `wlan_apply_argv`, the argv builders, `dispatch`, `stop_service`.  **Every address/prefix/hostname/wg-key decision runs in the PROVED core, called IN-LANGUAGE** (Parse_Ipv4/Parse_Addr_Prefix/Valid_Ip46/Valid_Hostname/Valid_Wg_Key — the parent's security gate is proved code).  Differential vs the VERBATIM privsep.rs (+ its real sys/crypto/model deps, feature OFF) LIVE on r1: **2 pass / 0 fail** (~140 parity lines incl. the live planted-socket/dir/symlink regfile corpus and the safe dispatch subset: pfctl -n / bgpd -n on fixtures, pgrep probes, reads) + **four asserted L1 divergences** (strict grammar rejects `+1.2.3.4` and `/024` where v1.x-liberal Rust accepts).  The mutating dispatch halves are ported+validated but not harness-executed (W6 coverage).  See `ada/README.md` |
 | 3 | `store.rs` fs ops | ~250 of 443 | open/flock/atomic-rename; logic half already W1-eligible (atomic_write landed in W4.1) |
 | 4 | `watcher.rs` kqueue | 124 | smallest, validates the event loop idioms |
 | 5 | `adapters/*` exec halves | ~2000 | render half moves into W1 core; exec half = bindings (the Run path landed in W4.1) |

@@ -10,6 +10,12 @@
 
 #[path = "../../../../src/sys.rs"]
 pub mod sys;
+#[path = "../../../../src/crypto.rs"]
+pub mod crypto;
+#[path = "../../../../src/model.rs"]
+pub mod model;
+#[path = "../../../../src/privsep.rs"]
+pub mod privsep;
 
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -408,7 +414,353 @@ fn main() {
             println!("probe.dev_pf=open_err");
         }
         println!("end=harden-parent");
+    } else if mode == "privsep" {
+        privsep_mode::run();
     } else {
         println!("unknown mode");
+    }
+}
+
+mod privsep_mode {
+    use crate::privsep::{self as ps, PrivReq};
+    use crate::sys;
+
+    fn v(tag: &str, r: Result<(), String>) {
+        println!("{}={}", tag, if r.is_ok() { "ok" } else { "err" });
+    }
+
+    fn vb(tag: &str, ok: bool) {
+        println!("{}={}", tag, if ok { "ok" } else { "err" });
+    }
+
+    fn dv(tag: &str, r: ps::PrivRsp) {
+        use ps::PrivRsp::*;
+        match r {
+            Bootstrap { uid, gid } => {
+                println!("{}=bootstrap,{},{}", tag, uid, gid)
+            }
+            Ok => println!("{}=ok", tag),
+            Output { code, .. } => {
+                println!("{}=output,code={}", tag, code)
+            }
+            Error { .. } => println!("{}=err", tag),
+        }
+    }
+
+    fn argv_line(a: &[String]) -> String {
+        a.join("|")
+    }
+
+    const K: &str = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXd7ulHbksK=";
+
+    pub fn run() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::UnixListener;
+
+        println!("start=privsep");
+
+        // ---- A. validators (the verbatim Rust; the Ada side calls
+        // the PROVED core — the DIV lines are the asserted L1
+        // divergences: strict vs the v1.x-liberal '+octet'/"/024")
+        vb("vif.1", ps::valid_iface("vio0").is_ok());
+        vb("vif.2", ps::valid_iface("lo1").is_ok());
+        vb("vif.3", ps::valid_iface("").is_ok());
+        vb("vif.4", ps::valid_iface("Vio0").is_ok());
+        vb("vif.5", ps::valid_iface("eth0;rm -rf").is_ok());
+        vb("vif.6", ps::valid_iface(&"a".repeat(16)).is_ok());
+        vb("vif.7", ps::valid_iface("wg0").is_ok());
+
+        vb("vpath.1", ps::valid_path("/var/omnid/artifacts/pf-boot.conf").is_ok());
+        vb("vpath.2", ps::valid_path("/var/omnid/tmp/validate.conf").is_ok());
+        vb("vpath.3", ps::valid_path("/etc/pf.conf").is_ok());
+        vb("vpath.4", ps::valid_path("/var/omnid/../../etc/passwd").is_ok());
+        vb("vpath.5", ps::valid_path("/var/omnid/x;ls").is_ok());
+        vb("vpath.6", ps::valid_path("/var/omnid/tmp/w42-a/b_c.d-e").is_ok());
+        vb("vpath.7", ps::valid_path(&format!("/var/omnid/{}", "x".repeat(117))).is_ok());
+
+        vb("vaddr.1", ps::valid_addr("127.0.1.1").is_ok());
+        vb("vaddr.2", ps::valid_addr("127.0.1.1;reboot").is_ok());
+        vb("vaddr.3", ps::valid_addr("10.0.0.256").is_ok());
+        vb("vaddr.4", ps::valid_addr("banana").is_ok());
+        vb("vaddr.5", ps::valid_addr("1.2.3.4").is_ok());
+        vb("vaddr.6", ps::valid_addr("05.1.2.3").is_ok());
+        vb("vaddr.7", ps::valid_addr("1.2.3.04").is_ok());
+        vb("vaddr.8", ps::valid_addr("255.255.255.255").is_ok());
+        vb("DIV.vaddr.1", ps::valid_addr("+1.2.3.4").is_ok());
+
+        vb("vprefix.1", ps::valid_prefix("10.99.0.0/24").is_ok());
+        vb("vprefix.2", ps::valid_prefix("10.99.0.1/32").is_ok());
+        vb("vprefix.3", ps::valid_prefix("banana/24").is_ok());
+        vb("vprefix.4", ps::valid_prefix("10.0.0.0/33").is_ok());
+        vb("vprefix.5", ps::valid_prefix("10.0.0.1/8").is_ok());
+        vb("DIV.vprefix.1", ps::valid_prefix("10.0.0.0/024").is_ok());
+        vb("DIV.vprefix.2", ps::valid_prefix("+1.2.3.4/8").is_ok());
+
+        vb("vaip.1", ps::valid_aip("10.99.1.1/32").is_ok());
+        vb("vaip.2", ps::valid_aip("10.0.0.0/8").is_ok());
+        vb("vaip.3", ps::valid_aip("banana/24").is_ok());
+
+        vb("vwgkey.1", ps::valid_wg_b64_key(K).is_ok());
+        vb("vwgkey.2", ps::valid_wg_b64_key("bogus").is_ok());
+        vb("vwgkey.3", ps::valid_wg_b64_key(&format!("{}=", "A".repeat(43))).is_ok());
+        vb("vwgkey.4", ps::valid_wg_b64_key(&"A".repeat(44)).is_ok());
+        vb("vwgkey.5", ps::valid_wg_b64_key(&format!("{}==", "A".repeat(43))).is_ok());
+
+        vb("vsname.1", ps::valid_sysctl_name("net.inet.ip.forwarding").is_ok());
+        vb("vsname.2", ps::valid_sysctl_name("hw.setperf").is_ok());
+        vb("vsname.3", ps::valid_sysctl_name("kern").is_ok());
+        vb("vsname.4", ps::valid_sysctl_name("net.inet..forwarding").is_ok());
+        vb("vsname.5", ps::valid_sysctl_name("net.inet.ip.forwarding;reboot").is_ok());
+        vb("vsname.6", ps::valid_sysctl_name("Kern.Time").is_ok());
+        vb("vsname.7", ps::valid_sysctl_name("a_b.c_d").is_ok());
+        vb("vsname.8", ps::valid_sysctl_name(&format!("a.{}", "x".repeat(63))).is_ok());
+
+        vb("vsvalue.1", ps::valid_sysctl_value("1").is_ok());
+        vb("vsvalue.2", ps::valid_sysctl_value("512").is_ok());
+        vb("vsvalue.3", ps::valid_sysctl_value("yes").is_ok());
+        vb("vsvalue.4", ps::valid_sysctl_value("r1.example.com").is_ok());
+        vb("vsvalue.5", ps::valid_sysctl_value("-1").is_ok());
+        vb("vsvalue.6", ps::valid_sysctl_value("a=b").is_ok());
+        vb("vsvalue.7", ps::valid_sysctl_value("a b").is_ok());
+        vb("vsvalue.8", ps::valid_sysctl_value("a\tb").is_ok());
+        vb("vsvalue.9", ps::valid_sysctl_value("").is_ok());
+        vb("vsvalue.10", ps::valid_sysctl_value(&"v".repeat(129)).is_ok());
+
+        vb("vdesc.1", ps::valid_desc("uplink to dc1").is_ok());
+        vb("vdesc.2", ps::valid_desc("-F /etc/passwd").is_ok());
+        vb("vdesc.3", ps::valid_desc("").is_ok());
+        vb("vdesc.4", ps::valid_desc("x\ny").is_ok());
+
+        // ---- B. validate() over the request corpus
+        vb("val.1", ps::validate(&PrivReq::WgSetKey { iface: "wg0".into(), path: "/var/omnid/tmp/wg-key-t123".into() }).is_ok());
+        vb("val.2", ps::validate(&PrivReq::WgSetKey { iface: "wg0".into(), path: "/etc/wg0.key".into() }).is_ok());
+        vb("val.3", ps::validate(&PrivReq::WgSetKey { iface: "wg0".into(), path: "/var/omnid/tmp/../etc/master.passwd".into() }).is_ok());
+        vb("val.4", ps::validate(&PrivReq::WgSetKey { iface: "wg0;rm".into(), path: "/var/omnid/tmp/wg-key-t123".into() }).is_ok());
+        vb("val.5", ps::validate(&PrivReq::WgSetPort { iface: "wg0".into(), port: 51820 }).is_ok());
+        vb("val.6", ps::validate(&PrivReq::WgSetPort { iface: "wg0".into(), port: 0 }).is_ok());
+
+        let mk = |psk: bool, ep: Option<(&str, u16)>, aips: Vec<&str>, pka: Option<u32>| PrivReq::WgSetPeer {
+            iface: "wg0".into(),
+            peer: K.into(),
+            psk_path: if psk { Some("/var/omnid/tmp/wg-psk-t123".into()) } else { None },
+            endpoint: ep.map(|(a, p)| (a.to_string(), p)),
+            aips: aips.into_iter().map(|s| s.to_string()).collect(),
+            pka,
+        };
+        vb("val.7", ps::validate(&mk(true, Some(("203.0.113.9", 51820)), vec!["10.99.0.0/24", "10.99.9.9/32"], Some(25))).is_ok());
+        vb("val.8", {
+            let r = PrivReq::WgSetPeer { iface: "wg0".into(), peer: K.into(), psk_path: Some("/root/psk".into()), endpoint: None, aips: vec![], pka: None };
+            ps::validate(&r).is_ok()
+        });
+        vb("val.9", ps::validate(&mk(true, None, vec![], None)).is_ok());
+        vb("val.10", ps::validate(&mk(true, None, vec!["10.99.1.1/32"], None)).is_ok());
+        vb("val.11", ps::validate(&mk(true, Some(("vpn.example.com;rm", 51820)), vec!["10.0.0.0/8"], None)).is_ok());
+        vb("val.12", ps::validate(&mk(true, Some(("203.0.113.9", 0)), vec!["10.0.0.0/8"], None)).is_ok());
+        vb("val.13", ps::validate(&mk(false, None, vec!["10.0.0.0/8"], None)).is_ok());
+        vb("val.14", ps::validate(&mk(true, Some(("upstream.example.org", 51820)), vec!["10.0.0.0/8"], None)).is_ok());
+        vb("val.15", ps::validate(&mk(true, Some(("example.org;rm -rf", 51820)), vec!["10.0.0.0/8"], None)).is_ok());
+        vb("val.16", ps::validate(&mk(true, Some(("-F", 51820)), vec!["10.0.0.0/8"], None)).is_ok());
+        vb("val.17", ps::validate(&mk(true, None, vec!["10.0.0.0/8"], Some(4000))).is_ok());
+        vb("val.18", ps::validate(&mk(true, None, vec!["banana/24"], None)).is_ok());
+
+        vb("val.19", ps::validate(&PrivReq::WgPeerRemove { iface: "wg0".into(), peer: K.into() }).is_ok());
+        vb("val.20", ps::validate(&PrivReq::WgPeerRemove { iface: "wg0".into(), peer: "bogus".into() }).is_ok());
+        vb("val.21", ps::validate(&PrivReq::WgSetDescr { iface: "wg0".into(), peer: K.into(), descr: "dc1 uplink".into() }).is_ok());
+        vb("val.22", ps::validate(&PrivReq::WgSetDescr { iface: "wg0".into(), peer: K.into(), descr: "-F /etc/passwd".into() }).is_ok());
+        vb("val.23", ps::validate(&PrivReq::WgSetDescr { iface: "wg0".into(), peer: "bogus".into(), descr: "x".into() }).is_ok());
+
+        vb("val.24", ps::validate(&PrivReq::RouteAdd { prefix: "10.99.0.0/24".into(), gw: "127.0.1.1".into(), iface: false }).is_ok());
+        vb("val.25", ps::validate(&PrivReq::RouteAdd { prefix: "10.99.0.5/32".into(), gw: "127.0.1.1".into(), iface: false }).is_ok());
+        vb("val.26", ps::validate(&PrivReq::RouteAdd { prefix: "10.99.0.5/32".into(), gw: "bogus".into(), iface: false }).is_ok());
+        vb("val.27", ps::validate(&PrivReq::RouteGet { prefix: "10.99.0.5/32".into() }).is_ok());
+        vb("val.28", ps::validate(&PrivReq::RouteGet { prefix: "10.99.0.0/33".into() }).is_ok());
+        vb("val.29", ps::validate(&PrivReq::RouteDelete { prefix: "10.99.0.5/32".into() }).is_ok());
+        vb("val.30", ps::validate(&PrivReq::IfMtu { iface: "lo1".into(), mtu: 8000 }).is_ok());
+        vb("val.31", ps::validate(&PrivReq::IfMtu { iface: "lo1".into(), mtu: 0 }).is_ok());
+        vb("val.32", ps::validate(&PrivReq::IfMtu { iface: "lo1".into(), mtu: 9_999_999 }).is_ok());
+        vb("val.33", ps::validate(&PrivReq::IfAlias { iface: "lo1".into(), addr: "10.0.0.1".into(), prefix: 33 }).is_ok());
+        vb("val.34", ps::validate(&PrivReq::IfAlias { iface: "lo1".into(), addr: "10.0.0.1".into(), prefix: 24 }).is_ok());
+
+        vb("val.35", ps::validate(&PrivReq::DhcpdTest { path: "/var/omnid/tmp/v.conf".into() }).is_ok());
+        vb("val.36", ps::validate(&PrivReq::DhcpdTest { path: "/etc/dhcpd.conf".into() }).is_ok());
+        vb("val.37", ps::validate(&PrivReq::DhcpdRunning).is_ok());
+        vb("val.38", ps::validate(&PrivReq::DhcpdStop).is_ok());
+        vb("val.39", ps::validate(&PrivReq::DhcpdStart { ifaces: vec!["vether0".into()] }).is_ok());
+        vb("val.40", ps::validate(&PrivReq::DhcpdStart { ifaces: vec![] }).is_ok());
+        vb("val.41", ps::validate(&PrivReq::DhcpdStart { ifaces: vec!["vether0".into(), "vether0".into()] }).is_ok());
+        vb("val.42", ps::validate(&PrivReq::DhcpdStart { ifaces: vec!["x;rm".into()] }).is_ok());
+
+        vb("val.43", ps::validate(&PrivReq::UnboundTest { path: "/var/omnid/tmp/v.conf".into() }).is_ok());
+        vb("val.44", ps::validate(&PrivReq::UnboundTest { path: "/etc/unbound.conf".into() }).is_ok());
+        vb("val.45", ps::validate(&PrivReq::UnboundRunning).is_ok());
+        vb("val.46", ps::validate(&PrivReq::UnboundStop).is_ok());
+        vb("val.47", ps::validate(&PrivReq::UnboundStart).is_ok());
+
+        vb("val.48", ps::validate(&PrivReq::SysctlSet { name: "net.inet.ip.forwarding".into(), value: "1".into() }).is_ok());
+        vb("val.49", ps::validate(&PrivReq::SysctlSet { name: "kern.somaxconn".into(), value: "512".into() }).is_ok());
+        vb("val.50", ps::validate(&PrivReq::SysctlSet { name: "kern.hostname".into(), value: "r1.example.com".into() }).is_ok());
+        vb("val.51", ps::validate(&PrivReq::SysctlSet { name: "net.inet.ip.forwarding".into(), value: "yes".into() }).is_ok());
+        vb("val.52", ps::validate(&PrivReq::SysctlSet { name: "net.inet.ip.forwarding;reboot".into(), value: "1".into() }).is_ok());
+        vb("val.53", ps::validate(&PrivReq::SysctlSet { name: "net.inet.ip.forwarding".into(), value: "-1".into() }).is_ok());
+        vb("val.54", ps::validate(&PrivReq::SysctlSet { name: "net.inet.ip.forwarding".into(), value: "a=b".into() }).is_ok());
+        vb("val.55", ps::validate(&PrivReq::SysctlSet { name: "net.inet.ip.forwarding".into(), value: "a b".into() }).is_ok());
+        vb("val.56", ps::validate(&PrivReq::SysctlSet { name: "kern".into(), value: "1".into() }).is_ok());
+        vb("val.57", ps::validate(&PrivReq::SysctlSet { name: "net.inet..forwarding".into(), value: "1".into() }).is_ok());
+        vb("val.58", ps::validate(&PrivReq::SysctlShow { name: "net.inet.icmp.rediraccept".into() }).is_ok());
+        vb("val.59", ps::validate(&PrivReq::SysctlShow { name: "hw.setperf".into() }).is_ok());
+
+        vb("val.60", ps::validate(&PrivReq::IfAutoconf { iface: "em0".into(), on: true }).is_ok());
+        vb("val.61", ps::validate(&PrivReq::IfAutoconf { iface: "em0;rm".into(), on: true }).is_ok());
+        vb("val.62", ps::validate(&PrivReq::IfWlanApply { iface: "athn0".into(), path: "/var/omnid/artifacts/hostname.athn0".into() }).is_ok());
+        vb("val.63", ps::validate(&PrivReq::IfWlanApply { iface: "athn0".into(), path: "/etc/hostname.athn0".into() }).is_ok());
+
+        vb("val.64", ps::validate(&PrivReq::DhcpLeasedRunning).is_ok());
+        vb("val.65", ps::validate(&PrivReq::ResolvDeploy { path: "/var/omnid/artifacts/resolv.conf".into() }).is_ok());
+        vb("val.66", ps::validate(&PrivReq::ResolvDeploy { path: "/etc/resolv.conf".into() }).is_ok());
+        vb("val.67", ps::validate(&PrivReq::ResolvShow).is_ok());
+
+        vb("val.68", ps::validate(&PrivReq::BgpdNeighborReset { peer: "1.2.3.4".into() }).is_ok());
+        vb("val.69", ps::validate(&PrivReq::BgpdNeighborReset { peer: "fd00::1".into() }).is_ok());
+        vb("val.70", ps::validate(&PrivReq::BgpdNeighborReset { peer: "bogus".into() }).is_ok());
+        vb("DIV.val.1", ps::validate(&PrivReq::BgpdNeighborReset { peer: "+1.2.3.4".into() }).is_ok());
+
+        vb("val.71", ps::validate(&PrivReq::IkedTest { content: "ikev2 cfg".into() }).is_ok());
+        vb("val.72", ps::validate(&PrivReq::IkedTest { content: "x".repeat(64 * 1024 + 1) }).is_ok());
+
+        // ---- C. live regfile cases
+        let dir = format!("/var/omnid/tmp/w42-{}", std::process::id());
+        let sockp = format!("{}-sock", dir);
+        let _ = std::fs::remove_file(&sockp);
+        let _l = UnixListener::bind(&sockp).unwrap();
+        vb("reg.socket", ps::valid_regfile(&sockp).is_ok());
+
+        vb("reg.dir", ps::valid_regfile("/var/omnid/tmp").is_ok());
+
+        let real = format!("{}-real", dir);
+        let link = format!("{}-link", dir);
+        std::fs::write(&real, "x").unwrap();
+        let _ = std::fs::remove_file(&link);
+        let _ = symlink(&real, &link);
+        vb("reg.symlink", ps::valid_regfile(&link).is_ok());
+
+        vb("reg.regular", ps::valid_regfile(&real).is_ok());
+        vb("reg.missing", ps::valid_regfile(&format!("{}-nonexistent", dir)).is_ok());
+
+        let _ = std::fs::remove_file(&sockp);
+        let _ = std::fs::remove_file(&real);
+        let _ = std::fs::remove_file(&link);
+
+        // ---- D. argv builders
+        println!("rargv.1={}", argv_line(&ps::route_argv("add", "10.99.0.0/24", Some("127.0.1.1"), false)));
+        println!("rargv.2={}", argv_line(&ps::route_argv("add", "10.99.0.5/32", Some("127.0.1.1"), false)));
+        println!("rargv.3={}", argv_line(&ps::route_argv("get", "10.99.0.5/32", None, false)));
+        println!("rargv.4={}", argv_line(&ps::route_argv("add", "10.99.1.0/24", Some("10.99.9.1"), true)));
+        println!("rargv.5={}", argv_line(&ps::route_argv("add", "10.99.3.7/32", Some("10.99.9.1"), true)));
+        println!("rargv.6={}", argv_line(&ps::route_argv("delete", "10.99.0.5/32", None, false)));
+
+        let aips = vec!["10.99.0.0/24".to_string(), "10.99.9.7/32".to_string()];
+        let w1 = ps::wg_set_peer_argv(
+            "wg0",
+            K,
+            Some("/var/omnid/tmp/wg-psk-t123"),
+            Some(("203.0.113.10".to_string(), 51820)),
+            &aips,
+            Some(25),
+        );
+        println!("wargv.1={}", argv_line(&w1));
+        let aips2 = vec!["10.0.0.0/8".to_string()];
+        let w2 = ps::wg_set_peer_argv("wg0", K, None, None, &aips2, None);
+        println!("wargv.2={}", argv_line(&w2));
+
+        let art = "# GENERATED BY omnid -- DO NOT EDIT.\n# line two\nnwid AP wpakey 12345678 chan 6 media autoselect mode 11n mediaopt hostap up\n";
+        match ps::wlan_apply_argv(art, "athn0") {
+            Ok(a) => println!("wlan.1={}", argv_line(&a)),
+            Err(_) => println!("wlan.1=err"),
+        }
+        match ps::wlan_apply_argv("# only comments\n\n", "athn0") {
+            Ok(a) => println!("wlan.2={}", argv_line(&a)),
+            Err(_) => println!("wlan.2=err"),
+        }
+        match ps::wlan_apply_argv("", "athn0") {
+            Ok(a) => println!("wlan.3={}", argv_line(&a)),
+            Err(_) => println!("wlan.3=err"),
+        }
+        match ps::wlan_apply_argv("nwid -F /etc/passwd\n", "athn0") {
+            Ok(a) => println!("wlan.4={}", argv_line(&a)),
+            Err(_) => println!("wlan.4=err"),
+        }
+        match ps::wlan_apply_argv("nwid a\u{e9}b\n", "athn0") {
+            Ok(a) => println!("wlan.5={}", argv_line(&a)),
+            Err(_) => println!("wlan.5=err"),
+        }
+
+        // ---- E. dispatch — the SAFE subset only
+        dv("d.bootstrap", ps::dispatch(PrivReq::Bootstrap, 1234, 1235));
+        dv("d.ping", ps::dispatch(PrivReq::Ping, 1234, 1235));
+
+        match ps::dispatch(PrivReq::PfRules, 1234, 1235) {
+            ps::PrivRsp::Output { code, stdout, .. } => {
+                println!("d.pfrules=output,code={},sha={}", code, sys::sha256_hex(&stdout))
+            }
+            _ => println!("d.pfrules=err"),
+        }
+        match ps::dispatch(PrivReq::PfInfo, 1234, 1235) {
+            ps::PrivRsp::Output { code, .. } => {
+                println!("d.pfinfo=output,code={}", code)
+            }
+            _ => println!("d.pfinfo=err"),
+        }
+        match ps::dispatch(PrivReq::IfShow { iface: "lo0".into() }, 1234, 1235) {
+            ps::PrivRsp::Output { code, stdout, .. } => {
+                println!("d.ifshow.lo0=output,code={},sha={}", code, sys::sha256_hex(&stdout))
+            }
+            _ => println!("d.ifshow.lo0=err"),
+        }
+
+        let fix = format!("{}-pf.conf", dir);
+        std::fs::write(&fix, "pass all\n").unwrap();
+        match ps::dispatch(PrivReq::PfValidate { path: fix.clone() }, 1234, 1235) {
+            ps::PrivRsp::Output { code, stderr, .. } => {
+                println!("d.pfvalidate=output,code={},err_empty={}", code, if stderr.is_empty() { "yes" } else { "no" })
+            }
+            _ => println!("d.pfvalidate=err"),
+        }
+        let fix2 = format!("{}-bgpd.conf", dir);
+        std::fs::write(&fix2, "AS 65001\nrouter-id 1.2.3.4\n").unwrap();
+        match ps::dispatch(PrivReq::BgpdTest { path: fix2.clone() }, 1234, 1235) {
+            ps::PrivRsp::Output { code, stderr, .. } => {
+                println!("d.bgpdtest=output,code={},err_empty={}", code, if stderr.is_empty() { "yes" } else { "no" })
+            }
+            _ => println!("d.bgpdtest=err"),
+        }
+        let _ = std::fs::remove_file(&fix);
+        let _ = std::fs::remove_file(&fix2);
+
+        dv("d.reject.path", ps::dispatch(PrivReq::PfValidate { path: "/etc/pf.conf".into() }, 1234, 1235));
+        dv("d.reject.iface", ps::dispatch(PrivReq::IfShow { iface: "em0;rm".into() }, 1234, 1235));
+        dv("d.reject.sysctlset", ps::dispatch(PrivReq::SysctlSet { name: "net.inet.ip.forwarding;reboot".into(), value: "1".into() }, 1234, 1235));
+        dv("d.reject.wgport0", ps::dispatch(PrivReq::WgSetPort { iface: "wg0".into(), port: 0 }, 1234, 1235));
+
+        match ps::dispatch(PrivReq::SysctlShow { name: "hw.setperf".into() }, 1234, 1235) {
+            ps::PrivRsp::Error { detail } if detail == "sysctl requests are served by the sysctl-setter, not this dispatch" => {
+                println!("d.sysctlshow=refused")
+            }
+            _ => println!("d.sysctlshow=OTHER"),
+        }
+
+        dv("d.dhcpdrunning", ps::dispatch(PrivReq::DhcpdRunning, 1234, 1235));
+        dv("d.unboundrunning", ps::dispatch(PrivReq::UnboundRunning, 1234, 1235));
+        dv("d.bgpdrunning", ps::dispatch(PrivReq::BgpdRunning, 1234, 1235));
+        dv("d.dhcpleasedrunning", ps::dispatch(PrivReq::DhcpLeasedRunning, 1234, 1235));
+
+        match ps::dispatch(PrivReq::ResolvShow, 1234, 1235) {
+            ps::PrivRsp::Output { code, stdout, .. } => {
+                println!("d.resolvshow=output,code={},sha={}", code, sys::sha256_hex(&stdout))
+            }
+            _ => println!("d.resolvshow=output,code=ERR"),
+        }
+        dv("d.ikedshow", ps::dispatch(PrivReq::IkedShow, 1234, 1235));
+
+        println!("end=privsep");
     }
 }

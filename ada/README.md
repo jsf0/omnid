@@ -1,11 +1,12 @@
-# omnid ada/ — the W4 shell port (all-Ada end state, module 1)
+# omnid ada/ — the W4 shell port (all-Ada end state)
 
-`src/sys.rs` (853 LOC, v1.0.4 bd1694b) ported function-for-function to
-plain Ada: **W4.1, the syscall layer** — the first W4 module in the
-plan-of-record's riskiest-first order ("`pragma Import` bindings +
-assumed contracts; the oracle-pattern from the study").
+`src/sys.rs` (853 LOC, v1.0.4 bd1694b) and `src/privsep.rs`
+(814 production LOC, same tree) ported to plain Ada: **W4.1 + W4.2**,
+the first two W4 modules in the plan-of-record's riskiest-first
+order ("`pragma Import` bindings + assumed contracts; the
+oracle-pattern from the study").
 
-## Units
+## W4.1 — the syscall layer (`omnid-csys.ads` + `omnid-sys.ad[sb]`)
 
 | Unit | Role |
 |---|---|
@@ -87,3 +88,83 @@ probe process; `/etc/resolv.conf` is READ only; nothing under
 `/etc/omnid`, `/var/omnid`, or any managed artifact is touched, and
 the daemon keeps running throughout (verified: `omnid(ok)`,
 `live == committed: true` after the suite).
+
+## W4.2 — the privsep gate (`omnid-privsep.ad[sb]`)
+
+The privileged-operation RPC layer, function-for-function: the typed
+`PrivReq`/`PrivRsp` (a plain-Ada fat record keyed by `Req_Kind`),
+every parent-side validator (`valid_iface/path/regfile/addr/prefix/
+aip/wg_b64_key/sysctl_name/sysctl_value/desc`), the field-by-field
+`Validate` gate, `wlan_apply_argv` (netstart's per-line action with
+every token re-validated — the parent trusts nothing, not even its
+own child's artifacts), `route_argv` (the `-net` vs `-host` /32
+discipline), `wg_set_peer_argv` (argv hygiene: never a secret), and
+`Dispatch` over the W4.1 `Sys.Run` — plus `stop_service` (ported,
+never differentially executed: its only callers use production
+service names).
+
+**THE BIG INTEGRATION**: every address/prefix/hostname/wg-key
+decision runs inside the **GNATprove-proved SPARK core, called
+in-language** (no C ABI): `Valid_Addr`/`Valid_Prefix`/`Valid_Aip` →
+`Omnid.Net.Parse_Ipv4`/`Parse_Addr_Prefix`, `BgpdNeighborReset` →
+`Omnid.Net.Valid_Ip46`, endpoint hosts → `Omnid.Valid.Valid_Hostname`
+(with `Parse_Ipv4` first, mirroring model.rs), wg keys →
+`Omnid.Model.Valid_Wg_Key`.  The parent's security gate is now
+proved code — the in-language continuation of the v1.2.0 W1(b)
+Capi pattern.
+
+### Differential (`tests/run_privsep.sh`, on r1 as root)
+
+The oracle mounts the **verbatim** `privsep.rs` plus its real
+dependencies (`sys.rs`, `crypto.rs`, `model.rs` — all `#[path]`,
+feature `spark-core` OFF, so model.rs runs its retained Rust
+reference paths; the oracle IS the v1.x behavior).  ~140 parity
+lines: 62 validator cases, 72 `validate()` request cases, the live
+regfile corpus (planted unix-socket / directory / symlink refused,
+regular and missing pass — the v0.13.3 pentest class, live), exact
+argv-builder vectors, and the **safe dispatch subset** (Bootstrap,
+Ping, `pfctl -sr`/`-si`, `ifconfig lo0`, `pfctl -n -f` and
+`bgpd -n -f` on fixture files — parse-only, no load — four rejected
+requests, the sysctl-setter refusal constant, pgrep probes, resolv
+and iked READS; outputs hashed through the proved SHA-256 core).
+
+**Result: 2 pass / 0 fail** (parity + divergences), stable across
+reruns, and W4.1 stays 4/4 on the shared csys.ads.
+
+### Recorded divergences (the L1 liberty family, asserted per side)
+
+* **The strict proved grammar** rejects the v1.x-liberal forms the
+  Rust still accepts: `+1.2.3.4` (octet `+` sign), `/024` (leading-
+  zero plen), and the ip46 `+1.2.3.4` neighbor — four `DIV.*` cases,
+  oracle=ok / Ada=err, the same shipped-liberty family as the
+  endpoint grammar.
+* Error DETAIL text is not compared (shell territory) except the
+  sysctl-setter refusal, a parent-chosen constant transcribed
+  verbatim.
+
+### Recorded notes
+
+* Oversize fields (> `Net.Max_Input` = 2^27, absurd for a network
+  address) read as invalid — the W1(b) recorded-bound pattern.
+* `stop_service` is compile-verified only: its only callers are
+  production service stops.  Its building blocks (`Run` pkill/pgrep,
+  the bounded wait loops) are differential-proven via W4.1.
+* The mutating dispatch halves (PfLoad, if/route/wg mutations,
+  daemon start/stop, ResolvDeploy, IfWlanApply) are ported and
+  validated but never executed by the harness; their argv reach the
+  same validated-builder + `Run` composition.  They get live
+  coverage in the W6 assembly, when the Ada parent runs them.
+* The unix-socket fixture needed the REAL OpenBSD sockaddr layout:
+  `sa_len` is byte 0 and `sa_family` byte 1 (family at byte 0 →
+  bind fails EAFNOSUPPORT=47; verified against
+  `sys/kern/uipc_usrreq.c`, which also requires `sa_len` == the
+  bind length).
+
+## Safety of the W4.2 harness on the production router
+
+Fixtures under `/var/omnid/tmp/w42-<pid>-*` (socket/fifo/symlink/
+conf files) are created and removed; the pfctl/bgpd execs are `-n`
+parse-only; pgrep probes are read-only; ResolvShow/IkedShow are pure
+reads; nothing is loaded, started, stopped, or written anywhere the
+daemon manages — verified `omnid(ok)`, `live == committed: true`
+after every run.

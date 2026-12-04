@@ -61,6 +61,28 @@ package Omnid.Csys is
    ----------------------------------------------------------------
    S_Ifmt      : constant IC.unsigned := 8#170000#;
    S_Ifreg     : constant IC.unsigned := 8#100000#;
+   S_Ifdir     : constant IC.unsigned := 8#40000#;
+
+   ----------------------------------------------------------------
+   --  sys/socket.h + sys/un.h (probe-verified: sa_len is byte 0,
+   --  sa_family is byte 1 — the OpenBSD sockaddr LAYOUT — and
+   --  sun_path at offset 2; AF_UNIX=1, SOCK_STREAM=1.  NOTE from
+   --  uipc_usrreq.c:1596: sa_len must EQUAL the bind length, or
+   --  the kernel returns EINVAL)
+   ----------------------------------------------------------------
+   Af_Unix2    : constant IC.int := 1;
+   Sock_Dgram2 : constant IC.int := 2;
+
+   type Sockaddr_Un_T is record
+      Len    : IC.unsigned_char;     --  sa_len (byte 0)
+      Family : IC.unsigned_char;     --  sa_family (byte 1)
+      Path   : String (1 .. 104);    --  sun_path (offset 2)
+   end record;
+   for Sockaddr_Un_T use record
+      Len    at 0 range 0 .. 7;
+      Family at 1 range 0 .. 7;
+      Path   at 2 range 0 .. 831;
+   end record;
 
    ----------------------------------------------------------------
    --  sys/syslog.h (probe-verified)
@@ -267,6 +289,18 @@ package Omnid.Csys is
       Uid : out IC.unsigned;
       Gid : out IC.unsigned) return IC.int
    with Import, Convention => C, External_Name => "getpeereid";
+
+   function C_Socket (Domain, Typ, Proto : IC.int) return IC.int
+   with Import, Convention => C, External_Name => "socket";
+
+   function C_Bind
+     (Fd   : IC.int;
+      Addr : System.Address;
+      Len  : IC.unsigned) return IC.int
+   with Import, Convention => C, External_Name => "bind";
+
+   function C_Symlink (Target, Linkpath : IC.char_array) return IC.int
+   with Import, Convention => C, External_Name => "symlink";
 
    procedure C_Openlog
      (Ident    : IC.char_array;

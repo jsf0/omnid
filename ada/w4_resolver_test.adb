@@ -159,7 +159,7 @@ procedure W4_Resolver_Test is
             end if;
             C.Interfaces.Insert
               (Names (Pos .. (if Done then Names'Last else Comma - 1)),
-               (Dhcp => True));
+               (Dhcp => True, others => <>));
             exit when Done;
             Pos := Comma + 1;
          end;
@@ -172,14 +172,16 @@ procedure W4_Resolver_Test is
    begin
       return (Sysctl     => C.Sysctl,
               Interfaces => C.Interfaces,
-              Unbound    => (Present => True, Enabled => True));
+              Unbound    => (Present => True, Enabled => True),
+              Routing    => (Static_Routes => Cfg.Route_Maps.Empty_Map));
    end Cfg_Dhcp_Unbound;
 
    function Cfg_Unbound_Enabled return Cfg.Config_T is
    begin
       return (Sysctl     => Cfg.Knob_Maps.Empty_Map,
               Interfaces => Cfg.Iface_Maps.Empty_Map,
-              Unbound    => (Present => True, Enabled => True));
+              Unbound    => (Present => True, Enabled => True),
+              Routing    => (Static_Routes => Cfg.Route_Maps.Empty_Map));
    end Cfg_Unbound_Enabled;
 
 begin
@@ -189,9 +191,9 @@ begin
    declare
       C : Cfg.Config_T := Cfg.Empty_Config;
    begin
-      C.Interfaces.Insert ("em1", (Dhcp => True));   --  out of order
-      C.Interfaces.Insert ("em0", (Dhcp => True));
-      C.Interfaces.Insert ("lo9", (Dhcp => False));
+      C.Interfaces.Insert ("em1", (Dhcp => True, others => <>));   --  out of order
+      C.Interfaces.Insert ("em0", (Dhcp => True, others => <>));
+      C.Interfaces.Insert ("lo9", (Dhcp => False, others => <>));
       P ("g.two=" & Escape (Rs.Generate_Dhcpleased (C)));
    end;
 
@@ -209,7 +211,8 @@ begin
       C : constant Cfg.Config_T :=
         (Sysctl     => Cfg.Knob_Maps.Empty_Map,
          Interfaces => Cfg.Iface_Maps.Empty_Map,
-         Unbound    => (Present => True, Enabled => False));
+         Unbound    => (Present => True, Enabled => False),
+         Routing    => (Static_Routes => Cfg.Route_Maps.Empty_Map));
       R : constant Rs.Opt_R := Rs.Desired_Resolv (C);
    begin
       if R.Present then

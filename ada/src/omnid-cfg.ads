@@ -16,16 +16,23 @@
 --  these constructors) — the parse/TOML layer is out of the
 --  adapter lane's scope.
 with Ada.Containers.Indefinite_Ordered_Maps;
+with Ada.Containers.Indefinite_Vectors;
+with Ada.Strings.Unbounded;
 
 package Omnid.Cfg is
 
    package Knob_Maps is new Ada.Containers.Indefinite_Ordered_Maps
      (Key_Type => String, Element_Type => String);
 
-   --  model.rs's Interface (only the fields ported adapters read so
+   package Ipv4_Vector is new Ada.Containers.Indefinite_Vectors
+     (Index_Type => Positive, Element_Type => String);
+
+   --  model.rs's InterfaceCfg (the fields ported adapters read so
    --  far; grows with the iface adapter, W4.5.9)
    type Iface_T is record
-      Dhcp : Boolean;
+      Dhcp   : Boolean := False;
+      Create : Boolean := False;
+      Ips    : Ipv4_Vector.Vector;   --  the configured addresses
    end record;
 
    package Iface_Maps is new Ada.Containers.Indefinite_Ordered_Maps
@@ -37,10 +44,27 @@ package Omnid.Cfg is
       Enabled : Boolean := False;
    end record;
 
+   --  model.rs's StaticRoute { gateway, interface } (both Options)
+   type Static_Route_T is record
+      Gateway_Present   : Boolean := False;
+      Gateway           : Ada.Strings.Unbounded.Unbounded_String;
+      Interface_Present : Boolean := False;
+      Ifn              : Ada.Strings.Unbounded.Unbounded_String;
+   end record;
+
+   package Route_Maps is new Ada.Containers.Indefinite_Ordered_Maps
+     (Key_Type => String, Element_Type => Static_Route_T);
+
+   --  model.rs's Routing
+   type Routing_T is record
+      Static_Routes : Route_Maps.Map;
+   end record;
+
    type Config_T is record
       Sysctl     : Knob_Maps.Map;      --  model.rs:55 BTreeMap<String,String>
       Interfaces : Iface_Maps.Map;     --  interfaces BTreeMap<String, Interface>
       Unbound    : Unbound_Section_T;  --  Option<Unbound>
+      Routing    : Routing_T;         --  [routing] static_routes
    end record;
 
    function Empty_Config return Config_T;

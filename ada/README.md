@@ -3,10 +3,10 @@
 `src/sys.rs` (853 LOC, v1.0.4 bd1694b), `src/privsep.rs` (814
 production LOC), `src/store.rs` (340 production LOC),
 `src/watcher.rs` (124 production LOC), `src/adapters/sysctl.rs`
-(214 production LOC) and `src/adapters/resolver.rs` (323
-production LOC) ported to plain Ada: **W4.1 + W4.2 + W4.3 + W4.4 +
-W4.5.1 + W4.5.2** — the adapter lane's first two modules
-(sysctl, resolver) are done; seven adapters + the registry remain.
+(214), `src/adapters/resolver.rs` (323) and
+`src/adapters/route.rs` (350 production LOC) ported to plain
+Ada: **W4.1 + W4.2 + W4.3 + W4.4 + W4.5.1-3** — three of the
+nine adapters done; six + the registry remain.
 
 ## W4.1 — the syscall layer (`omnid-csys.ads` + `omnid-sys.ad[sb]`)
 
@@ -319,6 +319,68 @@ Fixtures under `/tmp/omnid-resolver-*` (removed at exit); the
 live resolv.conf the adapters "see" is the FIXTURE's, never
 /etc/resolv.conf; resolv_deploy records only; the daemon is
 untouched.
+
+## W4.5.3 — the route adapter (`omnid-route.ad[sb]`)
+
+route.rs function-for-function: get (the route(8) get-output
+parser — destination/gateway/interface/`if address` lines, the
+/32 host-form exact-match fall-through guard, "not in table"
+checked on stdout OR stderr, the helper-killed-by-signal arm),
+get_line (the "gw:iface:ifa" | "absent" hash form),
+union_prefixes (the sorted universe — a merge of the two sorted
+key sets equals Rust's collect+sort), validate (interface routes
+need a live IPv4 address or a declared create=true+ips
+interface), the matches logic (gateway routes compare the
+gateway; interface routes require NO gateway line + the
+interface + the `if address` equal to the interface's primary
+address — the renumbering convergence), apply (the diff-apply:
+matched skips, mismatched replace, missing adds, old-only
+deletes — the managed-subset rule), verify (with the
+Some("...")/None Debug formatting), and drift (desired/actual
+objects with serde_json sorted keys — actual orders
+gateway,if_address,interface).
+
+**Cfg grows**: the Routing section (Static_Route_T with the
+gateway/interface Option fields) + Iface_T gains Create and Ips.
+**Ops grows**: route_get (FIXTURE-BACKED — per-prefix files with
+code/stdout/stderr, so all of route(8)'s output shapes get
+deterministic coverage); route_add/route_delete RECORDING ONLY
+with scripted stub-fail arms (triggered by the gateway token or
+prefix — those configs are parse-only on the Rust side, no model
+check); iface::state is a fixture-backed STUB MODULE mounted as
+crate::adapters::iface via a top-level `pub use` re-export (an
+inline `pub mod adapters` + `#[path]` needs the src/adapters
+directory to exist; the re-export idiom avoids that).  The real
+iface adapter is W4.5.9.
+
+### Differential (`tests/run_route.sh`, on r1 as root)
+
+34 case lines: get (gateway route, iface route with the single-
+space ` if address:` line, absent on stdout, absent on stderr,
+/32 fall-through to the default route, /32 exact, signal death,
+bad exit with stderr text), union, validate (live+addressed /
+will-exist via declared create=true / no-IPv4 / does-not-exist),
+apply (matched no-op / mismatched replace / iface renumbering
+via the new primary address / absent add / removed-delete /
+removed-absent-silent / add-fail / delete-fail), verify
+(ok/mismatch/missing), and drift (matched no-entry +
+desired-present-live-absent + old-only-live-present with
+desired:null — the (None,None) case emits nothing).
+
+**Result: PASS (34 lines)**, stable across reruns; the sysctl and
+resolver regressions stay green across the Cfg growth; W4.1-4.4
+all green.  Ada reserved words bit twice more: `Interface` is
+reserved in Ada 2012 (renamed Ifn/Ifc), and `If` too (the
+route_add profile's flag).  A heredoc quoting layer
+double-escaped the oracle's route-mode newlines once (literal
+`\n` in the fixtures) — the python-escape audit of generated
+Rust is now part of the checklist.
+
+### Safety of the W4.5.3 harness on the production router
+
+Fixtures under `/tmp/omnid-route-*`; route(8) is NEVER executed
+(add/delete record only; get is fixture-fed text); the routing
+table is never modified; the daemon untouched.
 
 ## Safety of the W4.2 harness on the production router
 

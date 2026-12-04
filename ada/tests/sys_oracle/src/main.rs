@@ -30,6 +30,16 @@ pub mod ops;         // recording stub; real ops.rs is the W4.6 channel
 pub mod sysctl_adapter;   // VERBATIM adapters/sysctl.rs
 #[path = "../../../../src/adapters/resolver.rs"]
 pub mod resolver_adapter; // VERBATIM adapters/resolver.rs
+#[path = "adapter_iface_stub.rs"]
+pub mod iface_stub;   // the fixture stub (mounts at src/, not src/adapters/)
+pub mod adapters {
+    //  route.rs does `use crate::adapters::iface` — the real
+    //  iface.rs is W4.5.9; re-export the fixture stub under the
+    //  path the verbatim module expects
+    pub use crate::iface_stub as iface;
+}
+#[path = "../../../../src/adapters/route.rs"]
+pub mod route_adapter;   // VERBATIM adapters/route.rs
 
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -438,6 +448,8 @@ fn main() {
         sysctl_mode::run();
     } else if mode == "resolver" {
         resolver_mode::run();
+    } else if mode == "route" {
+        route_mode::run();
     } else {
         println!("unknown mode");
     }
@@ -688,6 +700,235 @@ mod resolver_mode {
         i.dhcp = dhcp;
         i.up = Some(true);
         i
+    }
+}
+
+mod route_mode {
+    use crate::model::Config;
+    use crate::route_adapter as rt;
+    use crate::sys;
+    use serde_json::Value;
+    use std::path::Path;
+
+    fn parse(toml: &str) -> Config {
+        //  parse-only (no model check): the failure cases carry
+        //  harness-scripted tokens model::check would reject
+        Config::parse(toml).expect("parse")
+    }
+
+    fn gw_cfg(prefixes: &[(&str, &str)]) -> Config {
+        let mut t = String::from("[routing.static]\n");
+        for (p, g) in prefixes {
+            t.push_str(&format!(
+                "\"{}\" = {{ gateway = \"{}\" }}\n", p, g));
+        }
+        parse(&t)
+    }
+
+    fn if_cfg(prefixes: &[(&str, &str)]) -> Config {
+        let mut t = String::from("[routing.static]\n");
+        for (p, i) in prefixes {
+            t.push_str(&format!(
+                "\"{}\" = {{ interface = \"{}\" }}\n", p, i));
+        }
+        parse(&t)
+    }
+
+    fn mixed(gws: &[(&str, &str)], ifs: &[(&str, &str)],
+             ifaces: &[(&str, bool, &str)]) -> Config {
+        let mut t = String::from("[routing.static]\n");
+        for (p, g) in gws {
+            t.push_str(&format!(
+                "\"{}\" = {{ gateway = \"{}\" }}\n", p, g));
+        }
+        for (p, i) in ifs {
+            t.push_str(&format!(
+                "\"{}\" = {{ interface = \"{}\" }}\n", p, i));
+        }
+        for (n, create, ips) in ifaces {
+            t.push_str(&format!(
+                "[interfaces.{}]\ncreate = {}\nips = [{}]\n",
+                n, create, ips));
+        }
+        parse(&t)
+    }
+
+    fn show_get(r: &Result<Option<(Option<String>, String,
+                                    Option<String>)>, String>)
+        -> String
+    {
+        match r {
+            Err(e) => format!("err:{}", e),
+            Ok(None) => "absent".to_string(),
+            Ok(Some((g, i, a))) => format!(
+                "present,gw={},if={},ifa={}",
+                g.as_deref().unwrap_or("-"),
+                i,
+                a.as_deref().unwrap_or("-")),
+        }
+    }
+
+    fn report(tag: &str, r: Result<(), String>) {
+        match r {
+            Ok(()) => println!("{}=ok", tag),
+            Err(e) => println!("{}=err:{}", tag, e),
+        }
+    }
+
+    pub fn run() {
+        let root = std::env::args().nth(2).expect("fixture root");
+        std::env::set_var("W4_ROUTE_ROOT", &root);
+        std::fs::create_dir_all(format!("{}/routes", root)).unwrap();
+        std::fs::create_dir_all(format!("{}/ifaces", root)).unwrap();
+
+        let seed_route = |p: &str, code: i32, out: &str, err: &str| {
+            let enc = p.replace('/', "_");
+            sys::atomic_write(
+                Path::new(&format!("{}/routes/{}.txt", root, enc)),
+                &format!("code={}\n---\n{}---{}", code, out, err),
+                0o600,
+            ).unwrap();
+        };
+        let seed_iface = |n: &str, addrs: &str| {
+            sys::atomic_write(
+                Path::new(&format!("{}/ifaces/{}.txt", root, n)),
+                addrs, 0o600,
+            ).unwrap();
+        };
+
+        //  g.* : get
+        seed_route("10.98.0.0/24", 0,
+            "   route to: 10.98.0.0\ndestination: 10.98.0.0\n       mask: 255.255.255.0\n    gateway: 127.0.1.1\n  interface: lo1\n", "");
+        println!("get.gateway={}", show_get(&rt::get("10.98.0.0/24")));
+        println!("get_line.gateway={}",
+            rt::get_line("10.98.0.0/24").unwrap());
+
+        seed_route("10.99.0.0/24", 0,
+            "   route to: 10.99.1.0\ndestination: 10.99.1.0\n       mask: 255.255.255.0\n  interface: wg0\n if address: 10.99.9.1\n   priority: 8 (static)\n      flags: <UP,DONE,STATIC>\n", "");
+        println!("get.iface={}", show_get(&rt::get("10.99.0.0/24")));
+        println!("get_line.iface={}", rt::get_line("10.99.0.0/24").unwrap());
+
+        seed_route("10.96.0.0/24", 1, "route: not in table\n", "");
+        println!("get.absent_stdout={}",
+            show_get(&rt::get("10.96.0.0/24")));
+
+        seed_route("10.95.0.0/24", 1, "", "route: not in table\n");
+        println!("get.absent_stderr={}",
+            show_get(&rt::get("10.95.0.0/24")));
+
+        seed_route("10.99.7.1/32", 0,
+            "   route to: default\ndestination: default\n    gateway: 1.2.3.4\n  interface: em0\n", "");
+        println!("get.host_fallthrough={}",
+            show_get(&rt::get("10.99.7.1/32")));
+
+        seed_route("10.99.7.2/32", 0,
+            "   route to: 10.99.7.2\ndestination: 10.99.7.2\n    gateway: 127.0.1.1\n  interface: lo1\n", "");
+        println!("get.host_exact={}",
+            show_get(&rt::get("10.99.7.2/32")));
+
+        seed_route("10.94.0.0/24", -1, "", "");
+        println!("get.signal={}", show_get(&rt::get("10.94.0.0/24")));
+
+        seed_route("10.93.0.0/24", 2, "",
+            "route: writing to routing socket: something\n");
+        println!("get.baderr={}", show_get(&rt::get("10.93.0.0/24")));
+
+        //  u.* : union_prefixes
+        {
+            let c = mixed(&[("10.98.0.0/24", "127.0.1.1"),
+                            ("10.99.7.1/32", "127.0.1.1")],
+                          &[("10.99.0.0/24", "wg0")], &[]);
+            let old = gw_cfg(&[("10.98.0.0/24", "127.0.1.1"),
+                               ("10.97.0.0/24", "127.0.1.1")]);
+            println!("u.union={}",
+                rt::union_prefixes(&c, &old).join(", "));
+        }
+
+        //  iface fixtures
+        seed_iface("wg0", "addr 10.99.9.1\n");
+        seed_iface("wg-noaddr", "");
+
+        //  v.* : validate
+        report("v.ok", rt::validate(
+            &if_cfg(&[("10.99.0.0/24", "wg0")])));
+        report("v.will_exist", rt::validate(
+            &mixed(&[], &[("10.98.1.0/24", "wg-new")],
+                   &[("wg-new", true, "\"10.99.9.9/32\"")])));
+        report("v.noaddr", rt::validate(
+            &if_cfg(&[("10.98.2.0/24", "wg-noaddr")])));
+        report("v.nosuch", rt::validate(
+            &if_cfg(&[("10.98.3.0/24", "wg-missing")])));
+
+        //  a.* : apply
+        report("a.matched", rt::apply(
+            &gw_cfg(&[("10.98.0.0/24", "127.0.1.1")]),
+            &Config::empty()));
+
+        seed_route("10.91.0.0/24", 0,
+            "destination: 10.91.0.0\n    gateway: 9.9.9.9\n  interface: lo1\n", "");
+        report("a.mismatch", rt::apply(
+            &gw_cfg(&[("10.91.0.0/24", "127.0.1.1")]),
+            &Config::empty()));
+
+        seed_route("10.90.0.0/24", 0,
+            "destination: 10.90.0.0\n  interface: wg0\n if address: 10.99.9.2\n", "");
+        report("a.iface_renumber", rt::apply(
+            &if_cfg(&[("10.90.0.0/24", "wg0")]),
+            &Config::empty()));
+
+        report("a.absent_add", rt::apply(
+            &gw_cfg(&[("10.89.0.0/24", "127.0.1.1")]),
+            &Config::empty()));
+
+        seed_route("10.88.0.0/24", 0,
+            "destination: 10.88.0.0\n    gateway: 127.0.1.1\n  interface: lo1\n", "");
+        {
+            let old = gw_cfg(&[("10.88.0.0/24", "127.0.1.1"),
+                               ("10.87.0.0/24", "127.0.1.1")]);
+            report("a.removed", rt::apply(&Config::empty(), &old));
+        }
+
+        report("a.add_fail", rt::apply(
+            &gw_cfg(&[("10.86.0.0/24", "stub-fail.gw")]),
+            &Config::empty()));
+
+        seed_route("stub-fail.0.0.0/24", 0,
+            "destination: stub\n  interface: lo1\n", "");
+        {
+            let c = gw_cfg(&[("stub-fail.0.0.0/24", "127.0.1.1")]);
+            report("a.del_fail", rt::apply(&Config::empty(), &c));
+        }
+
+        //  ver.* : verify
+        seed_route("10.85.0.0/24", 0,
+            "destination: 10.85.0.0\n    gateway: 127.0.1.1\n  interface: lo1\n", "");
+        report("ver.ok", rt::verify(
+            &gw_cfg(&[("10.85.0.0/24", "127.0.1.1")])));
+        report("ver.mismatch", rt::verify(
+            &gw_cfg(&[("10.85.0.0/24", "9.9.9.9")])));
+        report("ver.missing", rt::verify(
+            &gw_cfg(&[("10.84.0.0/24", "127.0.1.1")])));
+
+        //  d.* : drift
+        seed_route("10.82.0.0/24", 0,
+            "destination: 10.82.0.0\n  interface: lo1\n", "");
+        {
+            let c = gw_cfg(&[("10.83.0.0/24", "127.0.1.1"),
+                             ("10.85.0.0/24", "127.0.1.1")]);
+            let old = if_cfg(&[("10.82.0.0/24", "lo1")]);
+            let old = {
+                let mut o = old;
+                o.routing.static_routes.insert(
+                    "10.81.0.0/24".into(),
+                    crate::model::StaticRoute {
+                        gateway: Some("127.0.1.1".into()),
+                        interface: None,
+                    });
+                o
+            };
+            let dv: Value = rt::drift(&c, &old);
+            println!("d.drift={}", serde_json::to_string(&dv).unwrap());
+        }
     }
 }
 

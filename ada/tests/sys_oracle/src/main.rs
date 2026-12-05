@@ -44,6 +44,8 @@ pub mod route_adapter;   // VERBATIM adapters/route.rs
 pub mod unbound_adapter; // VERBATIM adapters/unbound.rs
 #[path = "../../../../src/adapters/dhcpd.rs"]
 pub mod dhcpd_adapter;   // VERBATIM adapters/dhcpd.rs
+#[path = "../../../../src/adapters/iked.rs"]
+pub mod iked_adapter;    // VERBATIM adapters/iked.rs
 
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -458,6 +460,8 @@ fn main() {
         unbound_mode::run();
     } else if mode == "dhcpd" {
         dhcpd_mode::run();
+    } else if mode == "iked" {
+        iked_mode::run();
     } else {
         println!("unknown mode");
     }
@@ -2248,5 +2252,267 @@ mod store_mode {
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&root2);
         println!("end=store");
+    }
+}
+
+
+mod iked_mode {
+    //  W4.5.6 differential: the VERBATIM src/adapters/iked.rs vs
+    //  the Ada Omnid.Iked port (ada/w4_iked_test.adb).  Seams:
+    //  running/test fixture-backed (the shared checkconf-result
+    //  script, plus the err: RPC arm); show reads the fixture
+    //  artifact; deploy/start/stop/reload RECORD ONLY (deploy
+    //  writes the fixture artifact — the live in-place install's
+    //  analog).  PSK secrets: the REAL /var/omnid/secrets paths
+    //  (the path grammar is fixed); run_iked.sh seeds them —
+    //  this mode only READS (through the verbatim resolver).
+    use crate::model::Config;
+    use crate::iked_adapter as ik;
+    use crate::sys;
+    use std::path::Path;
+
+    fn escape(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('\t', "\\t")
+         .replace('\n', "\\n")
+    }
+
+    fn report(tag: &str, r: Result<(), String>) {
+        match r {
+            Ok(()) => println!("{}=ok", tag),
+            Err(e) => println!("{}=err:{}", tag, e),
+        }
+    }
+
+    fn report_text(tag: &str, r: Result<String, String>) {
+        match r {
+            Ok(t) => println!("{}={}", tag, escape(&t)),
+            Err(e) => println!("{}=err:{}", tag, e),
+        }
+    }
+
+    fn full_cfg(enabled: bool) -> Config {
+        let c = Config::parse(
+            "[iked]\nenabled = true\n\
+             globals = [\"set couple\", \"set fragmentation\"]\n\
+             [[iked.policies]]\nname = \"site1\"\n\
+             from = \"10.99.0.0/24\"\nto = \"10.88.0.0/24\"\n\
+             peer = \"203.0.113.10\"\n\
+             [[iked.policies]]\nname = \"site2\"\nproto = \"esp\"\n\
+             from = \"lan\"\nto = \"dynamic\"\n\
+             local = \"192.0.2.1\"\n\
+             srcid = \"gw1.example.com\"\n\
+             dstid = \"gw2.example.com\"\n\
+             extra = [\"tag ipsec-site2\", \"childsa enc aes-256-gcm\"]\n").unwrap();
+        let mut c = c;
+        c.iked.as_mut().unwrap().enabled = enabled;
+        c.check().unwrap();
+        c
+    }
+
+    //  checked: parse + check() (the live daemon's model-checked
+    //  upstream path); parse-only for the path/extra error arms
+    //  (check() rejects them before the adapter ever runs)
+    fn psk_cfg(path: &str, checked: bool) -> Config {
+        let t = format!(
+            "[iked]\nenabled = false\n\
+             [[iked.policies]]\nname = \"n\"\n\
+             from = \"10.0.0.0/8\"\nto = \"10.1.0.0/8\"\n\
+             psk_file = \"{}\"\n", path);
+        let c = Config::parse(&t).unwrap();
+        if checked {
+            c.check().unwrap();
+        }
+        c
+    }
+
+    fn order_cfg() -> Config {
+        let c = Config::parse(
+            "[iked]\nenabled = false\n\
+             [[iked.policies]]\nname = \"ord\"\n\
+             from = \"any\"\nto = \"any\"\n\
+             extra = [\"tag t1\", \"config address 10.0.0.1\", \
+                      \"childsa quick\", \"iface em0\", \
+                      \"lifetime 3600\", \"tap tap0\", \
+                      \"ikesa enc aes-256\"]\n").unwrap();
+        c.check().unwrap();
+        c
+    }
+
+    fn bad_extra_cfg(clause: &str) -> Config {
+        //  parse-ONLY parity (check() rejects these): the
+        //  adapter's own unknown-position arm
+        let t = format!(
+            "[iked]\nenabled = false\n\
+             [[iked.policies]]\nname = \"x\"\n\
+             from = \"10.0.0.0/8\"\nto = \"10.1.0.0/8\"\n\
+             extra = [\"{}\"]\n", clause);
+        Config::parse(&t).unwrap()
+    }
+
+    pub fn run() {
+        let root = std::env::args().nth(2).expect("fixture root");
+        std::env::set_var("W4_SVC_ROOT", &root);
+        let art = format!("{}/iked-artifact.conf", root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let set = |p: &str, c: &str| {
+            sys::atomic_write(Path::new(p), c, 0o600).unwrap()
+        };
+        let clear = |p: &str| { let _ = std::fs::remove_file(p); };
+
+        let cc = format!("{}/checkconf-result.txt", root);
+        let svc_down = format!("{}/svc-down", root);
+        set(&cc, "ok");
+
+        //  g.* : generate
+        report_text("g.empty", ik::generate(&Config::empty()));
+        report_text("g.full", ik::generate(&full_cfg(true)));
+        report_text("g.stopped", ik::generate(&full_cfg(false)));
+        report_text("g.order", ik::generate(&order_cfg()));
+        report_text("g.psk",
+            ik::generate(&psk_cfg("/var/omnid/secrets/omnid-iked-psk", true)));
+        report_text("g.psk_odd",
+            ik::generate(&psk_cfg("/var/omnid/secrets/omnid-iked-odd", true)));
+        report_text("g.psk_nonhex",
+            ik::generate(&psk_cfg("/var/omnid/secrets/omnid-iked-nonhex", true)));
+        report_text("g.psk_toolong",
+            ik::generate(&psk_cfg("/var/omnid/secrets/omnid-iked-toolong", true)));
+        report_text("g.psk_bound",
+            ik::generate(&psk_cfg("/var/omnid/secrets/omnid-iked-bound", true)));
+        report_text("g.psk_missing",
+            ik::generate(&psk_cfg("/var/omnid/secrets/omnid-iked-missing", true)));
+        report_text("g.psk_empty",
+            ik::generate(&psk_cfg("/var/omnid/secrets/omnid-iked-empty", true)));
+        report_text("g.psk_huge",
+            ik::generate(&psk_cfg("/var/omnid/secrets/omnid-iked-huge", true)));
+        report_text("g.bad_path",
+            ik::generate(&psk_cfg("/etc/psk", false)));
+        report_text("g.bad_name",
+            ik::generate(&psk_cfg("/var/omnid/secrets/../x", false)));
+        report_text("g.trail_slash",
+            ik::generate(&psk_cfg("/var/omnid/secrets/", false)));
+        report_text("g.almost_prefix",
+            ik::generate(&psk_cfg("/var/omnid/secretsX", false)));
+        report_text("g.bad_extra",
+            ik::generate(&bad_extra_cfg("frobnicate x")));
+        report_text("g.bad_empty",
+            ik::generate(&bad_extra_cfg("")));
+        report_text("g.lead_space",
+            ik::generate(&bad_extra_cfg(" tag x")));
+
+        //  val.* : validate
+        report("val.ok", ik::validate(&full_cfg(true), Path::new(&root)));
+        report("val.unmanaged",
+            ik::validate(&Config::empty(), Path::new(&root)));
+        set(&cc, "fail:iked: line 1: syntax error");
+        report("val.fail", ik::validate(&full_cfg(true), Path::new(&root)));
+        set(&cc, "failout:stdout cfg error");
+        report("val.failout", ik::validate(&full_cfg(true), Path::new(&root)));
+        set(&cc, "err:stub refused by harness");
+        report("val.rpc", ik::validate(&full_cfg(true), Path::new(&root)));
+        set(&cc, "ok");
+        report("val.psk_fail",
+            ik::validate(&psk_cfg("/var/omnid/secrets/omnid-iked-missing", true),
+                         Path::new(&root)));
+
+        //  a.* : apply
+        set(&art, "OLD");
+        clear(&svc_down);
+        report("a.changed", ik::apply(&full_cfg(true),
+            &Config::empty(), Path::new(&art)));
+        report("a.unchanged", ik::apply(&full_cfg(true),
+            &Config::empty(), Path::new(&art)));
+        set(&svc_down, "down");
+        report("a.not_running", ik::apply(&full_cfg(true),
+            &Config::empty(), Path::new(&art)));
+        set(&art, "OLD");
+        set(&format!("{}/reload-fail", root), "x");
+        report("a.reload_fail", ik::apply(&full_cfg(true),
+            &Config::empty(), Path::new(&art)));
+        clear(&format!("{}/reload-fail", root));
+        report("a.disabled", ik::apply(&full_cfg(false),
+            &Config::empty(), Path::new(&art)));
+        report("a.teardown", ik::apply(&Config::empty(),
+            &full_cfg(true), Path::new(&art)));
+        set(&svc_down, "down");
+        report("a.teardown_silent", ik::apply(&Config::empty(),
+            &full_cfg(true), Path::new(&art)));
+        clear(&svc_down);
+        set(&svc_down, "down");
+        set(&format!("{}/start-fail", root), "x");
+        report("a.start_fail", ik::apply(&full_cfg(true),
+            &Config::empty(), Path::new(&art)));
+        clear(&format!("{}/start-fail", root));
+        clear(&svc_down);
+        set(&svc_down, "down");
+        set(&format!("{}/no-come-up", root), "x");
+        report("a.no_come_up", ik::apply(&full_cfg(true),
+            &Config::empty(), Path::new(&art)));
+        clear(&format!("{}/no-come-up", root));
+        clear(&svc_down);
+        set(&format!("{}/stop-fail", root), "x");
+        report("a.stop_fail", ik::apply(&full_cfg(false),
+            &Config::empty(), Path::new(&art)));
+        clear(&format!("{}/stop-fail", root));
+        set(&art, "OLD");
+        set(&format!("{}/deploy-fail", root), "x");
+        report("a.deploy_fail", ik::apply(&full_cfg(true),
+            &Config::empty(), Path::new(&art)));
+        clear(&format!("{}/deploy-fail", root));
+        report("a.psk_fail", ik::apply(
+            &psk_cfg("/var/omnid/secrets/omnid-iked-missing", true),
+            &Config::empty(), Path::new(&art)));
+
+        //  ver.* : verify
+        set(&art, &ik::generate(&full_cfg(true)).unwrap());
+        report("ver.ok", ik::verify(&full_cfg(true), Path::new(&art)));
+        set(&svc_down, "down");
+        report("ver.enabled_stopped",
+            ik::verify(&full_cfg(true), Path::new(&art)));
+        clear(&svc_down);
+        report("ver.disabled_running",
+            ik::verify(&full_cfg(false), Path::new(&art)));
+        set(&art, "TAMPER");
+        report("ver.artifact",
+            ik::verify(&full_cfg(true), Path::new(&art)));
+        set(&svc_down, "down");
+        report("ver.psk_fail", ik::verify(
+            &psk_cfg("/var/omnid/secrets/omnid-iked-missing", true),
+            Path::new(&art)));
+        clear(&svc_down);
+
+        //  sl.* : state_line
+        set(&art, "set couple\n");
+        println!("sl.present={}",
+            ik::state_line(Path::new(&art)).unwrap());
+        clear(&art);
+        println!("sl.none={}",
+            ik::state_line(Path::new(&art)).unwrap());
+
+        //  d.* : drift
+        let dv = ik::drift(&Config::empty(), &Config::empty(),
+            Path::new(&art));
+        println!("d.both_absent={}", serde_json::to_string(&dv).unwrap());
+        set(&svc_down, "down");
+        set(&art, &ik::generate(&full_cfg(true)).unwrap());
+        let dv = ik::drift(&full_cfg(true), &Config::empty(),
+            Path::new(&art));
+        println!("d.service={}", serde_json::to_string(&dv).unwrap());
+        set(&art, "TAMPER");
+        let dv = ik::drift(&full_cfg(true), &Config::empty(),
+            Path::new(&art));
+        println!("d.svc_artifact={}", serde_json::to_string(&dv).unwrap());
+        clear(&svc_down);
+        set(&art, &ik::generate(&full_cfg(true)).unwrap());
+        let dv = ik::drift(&full_cfg(true), &Config::empty(),
+            Path::new(&art));
+        println!("d.insync={}", serde_json::to_string(&dv).unwrap());
+        let dv = ik::drift(&Config::empty(), &full_cfg(true),
+            Path::new(&art));
+        println!("d.teardown_watch={}", serde_json::to_string(&dv).unwrap());
+        let dv = ik::drift(
+            &psk_cfg("/var/omnid/secrets/omnid-iked-missing", true),
+            &Config::empty(), Path::new(&art));
+        println!("d.psk_error={}", serde_json::to_string(&dv).unwrap());
     }
 }

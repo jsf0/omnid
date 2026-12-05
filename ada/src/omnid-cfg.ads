@@ -9,6 +9,7 @@
 --    W4.5.3 (route):    interfaces create/ips + routing
 --    W4.5.4 (unbound):  the full [unbound] section
 --    W4.5.5 (dhcpd):    the full [dhcpd] section
+--    W4.5.6 (iked):     the full [iked] section
 --  Iteration order matches model.rs exactly: BTreeMap<String, _> ->
 --  the ordered maps here iterate sorted by key; Vec<_> fields stay
 --  insertion-ordered (the harnesses build identical vectors).
@@ -95,6 +96,40 @@ package Omnid.Cfg is
    package Host_Maps is new Ada.Containers.Indefinite_Ordered_Maps
      (Key_Type => String, Element_Type => Dhcpd_Host_T);
 
+   --  model.rs's IkedPolicy ([[iked.policies]]): the fields the
+   --  adapter reads; Options flattened with Present flags; extra
+   --  stays insertion-ordered (Vec parity)
+   type Iked_Policy_T is record
+      Name            : Ada.Strings.Unbounded.Unbounded_String;
+      Proto_Present   : Boolean := False;
+      Proto           : Ada.Strings.Unbounded.Unbounded_String;
+      From_Sel        : Ada.Strings.Unbounded.Unbounded_String;
+      To_Sel          : Ada.Strings.Unbounded.Unbounded_String;
+      Local_Present   : Boolean := False;
+      Local           : Ada.Strings.Unbounded.Unbounded_String;
+      Peer_Present    : Boolean := False;
+      Peer            : Ada.Strings.Unbounded.Unbounded_String;
+      Srcid_Present   : Boolean := False;
+      Srcid           : Ada.Strings.Unbounded.Unbounded_String;
+      Dstid_Present   : Boolean := False;
+      Dstid           : Ada.Strings.Unbounded.Unbounded_String;
+      Psk_File_Present : Boolean := False;
+      Psk_File        : Ada.Strings.Unbounded.Unbounded_String;
+      Extra           : Str_Vector.Vector;
+   end record;
+
+   package Policy_Vector is new Ada.Containers.Indefinite_Vectors
+     (Index_Type => Positive, Element_Type => Iked_Policy_T);
+
+   --  model.rs's IkedCfg (Vec<IkedPolicy> -> insertion-ordered
+   --  vector, NOT a map)
+   type Iked_Section_T is record
+      Present   : Boolean := False;
+      Enabled   : Boolean := False;
+      Globals   : Str_Vector.Vector;
+      Policies  : Policy_Vector.Vector;
+   end record;
+
    --  model.rs's DhcpdCfg
    type Dhcpd_Section_T is record
       Present              : Boolean := False;
@@ -117,6 +152,7 @@ package Omnid.Cfg is
       Unbound    : Unbound_Section_T;  --  Option<Unbound>
       Routing    : Routing_T;          --  [routing] static_routes
       Dhcpd      : Dhcpd_Section_T;    --  Option<DhcpdCfg>
+      Iked       : Iked_Section_T;     --  Option<IkedCfg>
    end record;
 
    function Empty_Config return Config_T;

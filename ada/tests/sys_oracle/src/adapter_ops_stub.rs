@@ -199,10 +199,90 @@ impl StubOps {
     pub fn unbound_start(&self) -> Result<(i32, String, String), String> {
         self.svc_start("unbound", None)
     }
-    pub fn dhcpd_start(
-        &self, listen: &[String]) -> Result<(i32, String, String), String> {
+    pub fn dhcpd_start(&self, listen: &[String]) -> Result<(i32, String, String), String> {
         self.svc_start("dhcpd", Some(listen))
     }
+
+        //  iked.rs surface (fixture-backed show; deploy/start/stop/
+        //  reload RECORD ONLY — the service is never touched).  The
+        //  artifact lives at <svc_root>/iked-artifact.conf (the
+        //  parent-owned /var/omnid/artifacts/iked.conf analog);
+        //  deploy WRITES it (the live in-place install's fixture
+        //  analog) so the convergence logic sees the deployed text.
+        pub fn iked_test(
+            &self,
+            _content: &str,
+        ) -> Result<(i32, String, String), String> {
+            let p = format!("{}/checkconf-result.txt", svc_root());
+            let t = std::fs::read_to_string(&p).unwrap_or_default();
+            if let Some(d) = t.strip_prefix("err:") {
+                Err(d.to_string())
+            } else if let Some(d) = t.strip_prefix("failout:") {
+                Ok((1, d.to_string(), String::new()))
+            } else if let Some(d) = t.strip_prefix("fail:") {
+                Ok((1, String::new(), d.to_string()))
+            } else {
+                Ok((0, String::new(), String::new()))
+            }
+        }
+        pub fn iked_show(&self) -> Result<Option<String>, String> {
+            //  the live ops maps any read error to None
+            let p = format!("{}/iked-artifact.conf", svc_root());
+            Ok(std::fs::read_to_string(&p).ok())
+        }
+        pub fn iked_deploy(
+            &self,
+            content: &str,
+        ) -> Result<(i32, String, String), String> {
+            println!("a.iked_deploy");
+            let root = svc_root();
+            if std::path::Path::new(&format!("{}/deploy-fail", root)).exists() {
+                Ok((1, String::new(),
+                    "harness-scripted failure".to_string()))
+            } else {
+                let ap = format!("{}/iked-artifact.conf", root);
+                match crate::sys::atomic_write(
+                    std::path::Path::new(&ap), content, 0o600)
+                {
+                    Ok(()) => Ok((0, String::new(), String::new())),
+                    Err(e) => Ok((1, String::new(), e)),
+                }
+            }
+        }
+        pub fn iked_running(&self) -> Result<bool, String> {
+            self.svc_running()
+        }
+        pub fn iked_stop(&self) -> Result<(i32, String, String), String> {
+            self.svc_stop("iked")
+        }
+        pub fn iked_start(&self) -> Result<(i32, String, String), String> {
+            println!("a.svc_start iked");
+            let root = svc_root();
+            if std::path::Path::new(&format!("{}/start-fail", root)).exists() {
+                Ok((1, String::new(),
+                    "harness-scripted failure".to_string()))
+            } else {
+                //  the daemon came up: flip the running flag away,
+                //  unless the no-come-up arm is scripted
+                if !std::path::Path::new(
+                    &format!("{}/no-come-up", root)).exists()
+                {
+                    let _ = std::fs::remove_file(
+                        format!("{}/svc-down", root));
+                }
+                Ok((0, String::new(), String::new()))
+            }
+        }
+        pub fn iked_reload(&self) -> Result<(i32, String, String), String> {
+            println!("a.svc_reload iked");
+            let root = svc_root();
+            if std::path::Path::new(&format!("{}/reload-fail", root)).exists() {
+                Ok((1, String::new(),
+                    "harness-scripted failure".to_string()))
+            } else {
+                Ok((0, String::new(), String::new()))
+            }
+        }
 
     //  resolver.rs surface (fixture-backed, both sides identical)
     pub fn resolv_show(&self) -> Result<Option<String>, String> {

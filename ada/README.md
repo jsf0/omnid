@@ -2,10 +2,11 @@
 
 `src/sys.rs` (853 LOC, v1.0.4 bd1694b), `src/privsep.rs` (814
 production LOC), `src/store.rs` (340), `src/watcher.rs` (124) and
-five of the nine adapters — `sysctl.rs` (214), `resolver.rs` (323),
-`route.rs` (350), `unbound.rs` (416), `dhcpd.rs` (420) — ported to
-plain Ada: **W4.1 + W4.2 + W4.3 + W4.4 + W4.5.1-5** — five of the
-nine adapters done; four + the registry remain.
+six of the nine adapters — `sysctl.rs` (214), `resolver.rs` (323),
+`route.rs` (350), `unbound.rs` (416), `dhcpd.rs` (420), `iked.rs`
+(445) — ported to plain Ada: **W4.1 + W4.2 + W4.3 + W4.4 +
+W4.5.1-6** — six of the nine adapters done; three + the registry
+remain.
 
 ## W4.1 — the syscall layer (`omnid-csys.ads` + `omnid-sys.ad[sb]`)
 
@@ -472,6 +473,106 @@ Fixtures under /tmp/omnid-{unbound,dhcpd}-*; unbound-checkconf /
 dhcpd -n never execute (checkconf results are fixture flags);
 stop/start RECORD ONLY (unbound/dhcpd are never touched); the
 daemon untouched.
+
+## W4.5.6 — the iked adapter (`omnid-iked.ad[sb]`)
+
+The full src/adapters/iked.rs (445 LOC, v0.12.0) — the
+parent-owned-artifact RPC pattern, the one adapter where the
+CHILD can neither read nor write the artifact (check_secrecy:
+root-owned 0600 forever, tmp+rename unusable — a rename would
+re-own it): generate (the banner, raw globals, then one
+single-line `ikev2` policy per entry with every clause in its
+STRICT GRAMMAR POSITION — iked.conf(5)/parse.y ikev2rule:
+hosts -> peers -> ike_sas -> child_sas -> ids -> lifetimes ->
+ikeauth (psk) -> ikecfg -> iface -> filters; the `extra` clauses
+are bucketed by first token (split on SPACE, not whitespace)
+and re-ordered by the adapter), validate (`iked -n` over the
+artifact TEXT — the parent writes its own root-owned validate
+file, so the shared-shape tmpdir param is dead in Rust and
+dropped in the port), apply (the Show-RPC current-artifact read,
+the Deploy-RPC in-place install, then the convergence matrix:
+not running -> start with the 8x250ms come-up wait; running +
+artifact changed -> `ikectl reload` — NOT SIGHUP, only iked's
+privileged parent survives it — with the 300ms settle;
+disabled + running -> stop; the managed-subset teardown),
+verify, state_line (the Show-RPC read, sha256 through the
+proved core — `<none>` on any read miss), drift (the
+generate-error arm: an unreadable/invalid PSK IS drift).
+
+**resolve_iked_psk ported IN THE BODY** (the first model.rs
+secret resolver to cross): the path-fence DECISION runs the
+PROVED core in-language (Omnid.Valid.Valid_Secret_Path — the
+v1.0.2 traversal fence; the error text is rendered by the
+reference arm: the `must be under`/`bad secret name` split),
+then the guarded read (Sys.Read_Regfile — the planted-FIFO
+refusal) with read_secret_file's trim/empty/4096 rules, then
+the even-length-hex/2048-cap content rules, fail-closed at
+generate.  Error texts are reproduced byte-for-byte including
+Rust's `{:?}` Debug quoting of paths/names/clauses (the Dq
+helper) — the differential compares them directly.  `Show` is
+`Result<Option<String>>` (Present=False is None; the live ops
+maps any read error to None); `Test` takes the artifact text;
+`Deploy`/`Stop`/`Start`/`Reload` RECORD ONLY (deploy writes
+the fixture artifact — the live in-place install's analog).
+
+**Cfg grows**: the full [iked] section (enabled/globals/
+policies — a Vec, insertion-ordered, NOT a map; Iked_Policy_T
+with the Options flattened to Present flags).
+
+### Differential (`tests/run_iked.sh`)
+
+PASS — 67 lines, byte-identical (`cmp`): generate x19 (empty/
+full/stopped; the bucket REORDER case — scrambled extras
+emitted in strict grammar position; the PSK literal
+`psk 0xdeadbeefcafe1234`; odd `(7 got)` / non-hex / 2050-char
+`(2050 got)` / the 2048-char AT-BOUND accept; missing / empty /
+too-large (4098 > 4096) secrets; the path fence arms —
+`/etc/psk`, `../x`, the trailing slash, `/var/omnid/secretsX`
+— and the unknown-position arms `frobnicate` / the empty first
+token / a leading space, all with Debug-quoted text); validate
+ok/unmanaged/fail-on-stderr/fail-on-stdout/RPC-error/
+psk-fail; apply changed (reload) / unchanged / not-running
+(start) / reload-fail / disabled / teardown / teardown-silent
+/ start-fail / no-come-up (2 s) / stop-fail / deploy-fail /
+psk-fail; verify x5; state_line present (a real sha256) /
+none; drift both-absent / service / svc+artifact / insync /
+teardown-watch / psk-error (the JSON error arm).  Stable
+across reruns; all nine prior suites green.
+
+### Safety of the W4.5.6 harness on the production router
+
+Fixtures under /tmp/omnid-iked-*; `iked -n` never executes (the
+checkconf script is a fixture flag); deploy/stop/start/reload
+RECORD ONLY (iked is never touched); the PSK secrets seed the
+REAL /var/omnid/secrets with inert `omnid-iked-*` names (the
+path grammar is fixed — both sides must read the same real
+paths), never referenced by the live committed config, removed
+by the driver after the run; the daemon untouched.
+
+### Recorded notes (this port)
+
+* **Ada separates parameter specifications with `;`, not `,`**
+  (`(S : String; Lit : String)`, never `(S : String,
+  Lit : String)`) — the comma form is a hard syntax error whose
+  diagnostic lands one declaration LATER, which can misdirect
+  the debugging to a phantom toolchain quirk (a probe round was
+  spent blaming `Contains`/expression functions before the
+  real cause showed).
+* The {:?}-text port works because every reachable error arm
+  is a deterministic format over printable ASCII — the Dq
+  helper covers \\ \" \n \r \t; other control chars (Rust
+  \u{..}) are out of corpus (kinds-only, documented).
+* `Sys.Read_Regfile` is kinds-only; the Rust read_secret_file
+  propagates sys::read_regfile's Err TEXT — the Ada error arm
+  synthesizes a kind-name text instead (recorded divergence,
+  never fires with a well-formed store; not in the corpus).
+* Rust `str::trim` is Unicode; the port trims ASCII whitespace
+  (the corpus is ASCII — documented protocol limit).
+* The harness's H_Start FLIPS the running flag away (the daemon
+  came up) unless a no-come-up flag is scripted — recording
+  stubs may need fixture side-effects to give the convergence
+  matrix distinct arms; both sides implement the identical
+  seam behavior.
 
 ## Safety of the W4.2 harness on the production router
 

@@ -353,6 +353,121 @@ impl StubOps {
             }
         }
 
+        //  wg.rs surface: if_show is fixture-backed (<svc_root>/
+        //  ifaces/<name>.txt, missing = "device not found"); the
+        //  wg_key/port/peer_* calls RECORD ONLY (wg(8) and ifconfig
+        //  are never executed).  Transient tmp handoff paths are
+        //  NORMALIZED to their wg-key/wg-psk tag (the timestamp is
+        //  nondeterministic).
+        fn norm_wg_path(&self, p: &str) -> String {
+            let pre = format!("{}/wg-tmp/", svc_root());
+            if let Some(base) = p.strip_prefix(&pre) {
+                match base.rfind('-') {
+                    Some(i) => base[..i].to_string(),
+                    None => base.to_string(),
+                }
+            } else {
+                p.to_string()
+            }
+        }
+        pub fn if_show(&self, iface: &str) -> Result<(i32, String, String), String> {
+            let p = format!("{}/ifaces/{}.txt", svc_root(), iface);
+            match std::fs::read_to_string(&p) {
+                Ok(t) => Ok((0, t, String::new())),
+                Err(_) => Ok((1, String::new(),
+                    "ifconfig: device not found".to_string())),
+            }
+        }
+        pub fn wg_key(&self, iface: &str, path: &str) -> Result<(i32, String, String), String> {
+            println!("a.wg_key {} path={}", iface, self.norm_wg_path(path));
+            let root = svc_root();
+            if std::path::Path::new(&format!("{}/wg-key-fail", root)).exists() {
+                Ok((1, String::new(),
+                    "harness-scripted failure".to_string()))
+            } else {
+                Ok((0, String::new(), String::new()))
+            }
+        }
+        pub fn wg_port(&self, iface: &str, port: u16) -> Result<(i32, String, String), String> {
+            println!("a.wg_port {} {}", iface, port);
+            let root = svc_root();
+            if std::path::Path::new(&format!("{}/wg-port-fail", root)).exists() {
+                Ok((1, String::new(),
+                    "harness-scripted failure".to_string()))
+            } else {
+                Ok((0, String::new(), String::new()))
+            }
+        }
+        pub fn wg_peer_add(
+            &self,
+            iface: &str,
+            peer: &str,
+            psk_path: Option<&str>,
+            endpoint: Option<(String, u16)>,
+            aips: &[String],
+            pka: Option<u32>,
+        ) -> Result<(i32, String, String), String> {
+            print!("a.wg_peer_add {} {} psk={}", iface, peer,
+                match psk_path {
+                    Some(p) => self.norm_wg_path(p),
+                    None => "-".to_string(),
+                });
+            print!(" ep={}",
+                match &endpoint {
+                    Some((h, p)) => format!("{}:{}", h, p),
+                    None => "-".to_string(),
+                });
+            print!(" aips={}",
+                if aips.is_empty() {
+                    "-".to_string()
+                } else {
+                    aips.join(",")
+                });
+            println!(" pka={}",
+                match pka {
+                    Some(n) => n.to_string(),
+                    None => "-".to_string(),
+                });
+            let root = svc_root();
+            if std::path::Path::new(&format!("{}/peer-add-fail", root)).exists() {
+                Ok((1, String::new(),
+                    "harness-scripted failure".to_string()))
+            } else {
+                Ok((0, String::new(), String::new()))
+            }
+        }
+        pub fn wg_peer_del(&self, iface: &str, peer: &str) -> Result<(i32, String, String), String> {
+            println!("a.wg_peer_del {} {}", iface, peer);
+            let root = svc_root();
+            if std::path::Path::new(&format!("{}/peer-del-err", root)).exists() {
+                Err("stub refused by harness".to_string())
+            } else if std::path::Path::new(
+                &format!("{}/peer-del-fail", root)).exists()
+            {
+                Ok((1, String::new(),
+                    "harness-scripted failure".to_string()))
+            } else {
+                Ok((0, String::new(), String::new()))
+            }
+        }
+        pub fn wg_peer_descr(
+            &self,
+            iface: &str,
+            peer: &str,
+            descr: &str,
+        ) -> Result<(i32, String, String), String> {
+            println!("a.wg_peer_descr {} {} {}", iface, peer, descr);
+            let root = svc_root();
+            if std::path::Path::new(
+                &format!("{}/peer-descr-fail", root)).exists()
+            {
+                Ok((1, String::new(),
+                    "harness-scripted failure".to_string()))
+            } else {
+                Ok((0, String::new(), String::new()))
+            }
+        }
+
     //  resolver.rs surface (fixture-backed, both sides identical)
     pub fn resolv_show(&self) -> Result<Option<String>, String> {
         let p = format!("{}/live-resolv.conf", resolver_root());

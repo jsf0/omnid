@@ -48,6 +48,8 @@ pub mod dhcpd_adapter;   // VERBATIM adapters/dhcpd.rs
 pub mod iked_adapter;    // VERBATIM adapters/iked.rs
 #[path = "../../../../src/adapters/bgpd.rs"]
 pub mod bgpd_adapter;    // VERBATIM adapters/bgpd.rs
+#[path = "../../../../src/adapters/wg.rs"]
+pub mod wg_adapter;      // VERBATIM adapters/wg.rs
 
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -466,6 +468,8 @@ fn main() {
         iked_mode::run();
     } else if mode == "bgpd" {
         bgpd_mode::run();
+    } else if mode == "wg" {
+        wg_mode::run();
     } else {
         println!("unknown mode");
     }
@@ -2838,5 +2842,380 @@ mod bgpd_mode {
             &md5_n_cfg(&format!("{}omnid-bgpd-keymiss", sec), true),
             &Config::empty(), Path::new(&art));
         println!("d.md5_error={}", serde_json::to_string(&dv).unwrap());
+    }
+}
+
+
+mod wg_mode {
+    //  W4.5.8 differential: the VERBATIM src/adapters/wg.rs vs
+    //  the Ada Omnid.Wg port (ada/w4_wg_test.adb).  Fixtures:
+    //  ifaces/<name>.txt live states, samples/*.txt parser
+    //  inputs, live/<variant>.txt copied in per case; the
+    //  transient tmp handoffs land in <root>/wg-tmp/ and are
+    //  normalized in the recordings.  Secrets: the REAL
+    //  /var/omnid/secrets paths; run_wg.sh seeds them.
+    use crate::model::Config;
+    use crate::wg_adapter as wg;
+    use crate::crypto;
+    use std::path::{Path, PathBuf};
+
+    fn report(tag: &str, r: Result<(), String>) {
+        match r {
+            Ok(()) => println!("{}=ok", tag),
+            Err(e) => println!("{}=err:{}", tag, e),
+        }
+    }
+
+    const ALICE_PRIV: &str =
+        "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=";
+    const ALICE_PUB: &str =
+        "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=";
+    const P1: &str = "lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA=";
+    const P2: &str = "2KvZx8oJm/QE+1AoQCUeypbUoT4lEVmEHTI4I3mRkzo=";
+    const P3: &str = "3mbmp7C0bOhow5XgYvjq0kM0y6g6Cxq3ePnclVfZ4mA=";
+    const PSK_LIT: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    fn main_toml(strict: bool) -> String {
+        let mut t = String::from(
+            "[interfaces.wg0]\ncreate = true\nup = true\n\
+             [wireguard.wg0]\n\
+             private_key = \"dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=\"\n\
+             listen_port = 51820\n");
+        if strict {
+            t.push_str("strict = true\n");
+        }
+        t.push_str(&format!(
+            "[[wireguard.wg0.peers]]\npublic_key = \"{}\"\n\
+             allowed_ips = [\"10.99.2.7/32\", \"10.99.1.0/24\"]\n\
+             endpoint = \"203.0.113.10:51820\"\n\
+             preshared_key = \"{}\"\n\
+             persistent_keepalive = 25\n\
+             description = \"dc1 uplink\"\n\
+             [[wireguard.wg0.peers]]\npublic_key = \"{}\"\n\
+             allowed_ips = [\"10.88.0.0/16\"]\n",
+            P1, PSK_LIT, P2));
+        t
+    }
+
+    fn main_cfg(strict: bool) -> Config {
+        let c = Config::parse(&main_toml(strict)).unwrap();
+        c.check().unwrap();
+        c
+    }
+
+    fn cfg_over(toml_extra: &str) -> Config {
+        let t = format!("{}{}", main_toml(false), toml_extra);
+        let c = Config::parse(&t).unwrap();
+        c.check().unwrap();
+        c
+    }
+
+    fn replace_main(mut c: Config, f: impl FnOnce(&mut crate::model::WgCfg))
+        -> Config
+    {
+        f(c.wireguard.get_mut("wg0").unwrap());
+        c
+    }
+
+    fn key_file_cfg(path: &str) -> Config {
+        let c = main_cfg(false);
+        replace_main(c, |w| {
+            w.private_key = None;
+            w.private_key_file = Some(path.to_string());
+        })
+    }
+
+    pub fn run() {
+        let root = std::env::args().nth(2).expect("fixture root");
+        std::env::set_var("W4_SVC_ROOT", &root);
+        let tmpd = format!("{}/wg-tmp", root);
+        let ifd = format!("{}/ifaces", root);
+        std::fs::create_dir_all(&tmpd).unwrap();
+        std::fs::create_dir_all(&ifd).unwrap();
+        let tmp = PathBuf::from(&tmpd);
+
+        let clear = |p: &str| { let _ = std::fs::remove_file(p); };
+        let read = |p: &str| {
+            std::fs::read_to_string(p).unwrap_or_default()
+        };
+        let copy_live = |variant: &str| {
+            let src = format!("{}/live/{}.txt", root, variant);
+            let _ = std::fs::copy(&src, format!("{}/wg0.txt", ifd));
+        };
+        let list_tmp = || -> String {
+            let mut names: Vec<String> = std::fs::read_dir(&tmpd)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.file_name()
+                            .to_string_lossy().to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            if names.is_empty() {
+                "clean".to_string()
+            } else {
+                names.join(",")
+            }
+        };
+
+        //  p.* : the parser (pure, over driver-seeded samples)
+        println!("p.sample={:?}",
+            wg::parse_wg_output(&read(&format!(
+                "{}/samples/sample.txt", root))));
+        println!("p.jitter={:?}",
+            wg::parse_wg_output(&read(&format!(
+                "{}/samples/jitter.txt", root))));
+        println!("p.crlf={:?}",
+            wg::parse_wg_output(&read(&format!(
+                "{}/samples/crlf.txt", root))));
+        println!("p.dup={:?}",
+            wg::parse_wg_output(&read(&format!(
+                "{}/samples/dup.txt", root))));
+        println!("p.badpka={:?}",
+            wg::parse_wg_output(&read(&format!(
+                "{}/samples/badpka.txt", root))));
+        println!("p.empty={:?}", wg::parse_wg_output(""));
+
+        //  sl.* : state_line
+        copy_live("clean");
+        println!("sl.present={}",
+            wg::state_line("wg0").unwrap());
+        clear(&format!("{}/wg0.txt", ifd));
+        println!("sl.missing={}",
+            wg::state_line("wg0").unwrap());
+
+        //  v.* : the X25519 derivation (KAT-pinned by the driver)
+        match crypto::wg_public_from_private(ALICE_PRIV) {
+            Some(p) => println!("v.pub.alice={}", p),
+            None => println!("v.pub.alice=err"),
+        }
+        match crypto::wg_public_from_private("not base64!!") {
+            Some(p) => println!("v.pub.bad={}", p),
+            None => println!("v.pub.bad=err"),
+        }
+
+        report("val.ok", wg::validate(&main_cfg(false)));
+
+        //  a.* : apply
+        copy_live("clean");
+        report("a.clean", wg::apply(&main_cfg(false),
+            &main_cfg(false), &tmp));
+        std::fs::write(format!("{}/wg-key-999", tmpd), "leftover")
+            .unwrap();
+        report("a.sweep", wg::apply(&main_cfg(false),
+            &main_cfg(false), &tmp));
+        println!("tmp.after_sweep={}", list_tmp());
+
+        copy_live("keydiff");
+        report("a.keydiff", wg::apply(&main_cfg(false),
+            &Config::empty(), &tmp));
+
+        copy_live("keydiff");
+        report("a.keyfile", wg::apply(
+            &key_file_cfg("/var/omnid/secrets/omnid-wg-privfile"),
+            &Config::empty(), &tmp));
+
+        copy_live("portdiff");
+        report("a.portdiff", wg::apply(&main_cfg(false),
+            &Config::empty(), &tmp));
+
+        copy_live("pkachange");
+        report("a.pkachange", wg::apply(&main_cfg(false),
+            &Config::empty(), &tmp));
+        println!("tmp.after_pkachange={}", list_tmp());
+
+        copy_live("misspeer");
+        report("a.misspeer", wg::apply(&main_cfg(false),
+            &Config::empty(), &tmp));
+
+        //  a.pskfile: preshared_key_file -> the persistent path
+        let psk_file_cfg = replace_main(main_cfg(false), |w| {
+            let p = w.peers.first_mut().unwrap();
+            p.preshared_key = None;
+            p.preshared_key_file =
+                Some("/var/omnid/secrets/omnid-wg-pskfile".into());
+        });
+        copy_live("pkachange");
+        report("a.pskfile", wg::apply(&psk_file_cfg,
+            &Config::empty(), &tmp));
+
+        //  a.hostep: hostname endpoint -> re-applied EVERY time
+        let host_ep_cfg = replace_main(main_cfg(false), |w| {
+            w.peers.first_mut().unwrap().endpoint =
+                Some("upstream.example.org:51820".into());
+        });
+        copy_live("hostname");
+        report("a.hostep", wg::apply(&host_ep_cfg,
+            &Config::empty(), &tmp));
+
+        //  a.twoiface: sorted-map iteration order (wg0 then wg1)
+        let two_toml = format!("{}\
+            [interfaces.wg1]\ncreate = true\nup = true\n\
+            [wireguard.wg1]\n\
+            private_key = \"dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=\"\n\
+            listen_port = 51822\n\
+            [[wireguard.wg1.peers]]\npublic_key = \"{}\"\n\
+            allowed_ips = [\"10.88.0.0/16\"]\n",
+            main_toml(false), P2);
+        let two_cfg = {
+            let c = Config::parse(&two_toml).unwrap();
+            c.check().unwrap();
+            c
+        };
+        copy_live("keydiff");
+        std::fs::copy(format!("{}/live/noport.txt", root),
+            format!("{}/wg1.txt", ifd)).unwrap();
+        report("a.twoiface", wg::apply(&two_cfg,
+            &Config::empty(), &tmp));
+        clear(&format!("{}/wg1.txt", ifd));
+
+        copy_live("extrap");
+        report("a.extrarem", wg::apply(&main_cfg(true),
+            &Config::empty(), &tmp));
+
+        //  a.managedrem: the old config managed p3 -> removed
+        let main_p3_cfg = cfg_over(&format!(
+            "[[wireguard.wg0.peers]]\npublic_key = \"{}\"\n\
+             allowed_ips = [\"10.77.0.0/16\"]\n", P3));
+        copy_live("extrap");
+        report("a.managedrem", wg::apply(&main_cfg(false),
+            &main_p3_cfg, &tmp));
+
+        copy_live("extrap");
+        report("a.nomanagedrem", wg::apply(&main_cfg(false),
+            &Config::empty(), &tmp));
+
+        copy_live("clean");
+        report("a.teardown", wg::apply(&Config::empty(),
+            &main_cfg(false), &tmp));
+
+        clear(&format!("{}/wg0.txt", ifd));
+        report("a.teardowngone", wg::apply(&Config::empty(),
+            &main_cfg(false), &tmp));
+
+        //  a.selfpeer: the resolved self-peer guard
+        let self_toml = format!(
+            "[interfaces.wg0]\ncreate = true\nup = true\n\
+             [wireguard.wg0]\n\
+             private_key_file = \"/var/omnid/secrets/omnid-wg-privfile\"\n\
+             [[wireguard.wg0.peers]]\npublic_key = \"{}\"\n\
+             allowed_ips = [\"10.66.0.0/16\"]\n", ALICE_PUB);
+        let self_cfg = {
+            let c = Config::parse(&self_toml).unwrap();
+            c.check().unwrap();
+            c
+        };
+        copy_live("clean");
+        report("a.selfpeer", wg::apply(&self_cfg,
+            &Config::empty(), &tmp));
+
+        copy_live("keydiff");
+        std::fs::write(format!("{}/wg-key-fail", root), "x").unwrap();
+        report("a.keyfail", wg::apply(&main_cfg(false),
+            &Config::empty(), &tmp));
+        clear(&format!("{}/wg-key-fail", root));
+        println!("tmp.after_keyfail={}", list_tmp());
+
+        copy_live("keydiff");
+        std::fs::write(format!("{}/wg-key-fail", root), "x").unwrap();
+        report("a.keyfilefail", wg::apply(
+            &key_file_cfg("/var/omnid/secrets/omnid-wg-privfile"),
+            &Config::empty(), &tmp));
+        clear(&format!("{}/wg-key-fail", root));
+
+        copy_live("portdiff");
+        std::fs::write(format!("{}/wg-port-fail", root), "x").unwrap();
+        report("a.portfail", wg::apply(&main_cfg(false),
+            &Config::empty(), &tmp));
+        clear(&format!("{}/wg-port-fail", root));
+
+        copy_live("misspeer");
+        std::fs::write(format!("{}/peer-add-fail", root), "x").unwrap();
+        report("a.peeraddfail", wg::apply(&main_cfg(false),
+            &Config::empty(), &tmp));
+        clear(&format!("{}/peer-add-fail", root));
+        println!("tmp.after_peeraddfail={}", list_tmp());
+
+        copy_live("pkachange");
+        std::fs::write(format!("{}/peer-del-err", root), "x").unwrap();
+        report("a.peerdelerr", wg::apply(&main_cfg(false),
+            &Config::empty(), &tmp));
+        clear(&format!("{}/peer-del-err", root));
+
+        copy_live("pkachange");
+        std::fs::write(format!("{}/peer-descr-fail", root), "x").unwrap();
+        report("a.descrfail", wg::apply(&main_cfg(false),
+            &Config::empty(), &tmp));
+        clear(&format!("{}/peer-descr-fail", root));
+
+        //  parse-only error arms (check() rejects these)
+        let neither_cfg =
+            replace_main(main_cfg(false), |w| { w.private_key = None; });
+        copy_live("clean");
+        report("a.neither", wg::apply(&neither_cfg,
+            &Config::empty(), &tmp));
+
+        let both_cfg = {
+            let c = key_file_cfg("/var/omnid/secrets/omnid-wg-privfile");
+            replace_main(c, |w| {
+                w.private_key = Some(ALICE_PRIV.into());
+            })
+        };
+        report("a.bothkey", wg::apply(&both_cfg,
+            &Config::empty(), &tmp));
+
+        let psk_both_cfg = replace_main(main_cfg(false), |w| {
+            w.peers.first_mut().unwrap().preshared_key_file =
+                Some("/var/omnid/secrets/omnid-wg-pskfile".into());
+        });
+        report("a.pskboth", wg::apply(&psk_both_cfg,
+            &Config::empty(), &tmp));
+
+        let bad_ep_cfg = replace_main(main_cfg(false), |w| {
+            w.peers.first_mut().unwrap().endpoint =
+                Some("bad".into());
+        });
+        report("a.badep", wg::apply(&bad_ep_cfg,
+            &Config::empty(), &tmp));
+
+        report("a.secretmiss", wg::apply(
+            &key_file_cfg("/var/omnid/secrets/omnid-wg-miss"),
+            &Config::empty(), &tmp));
+
+        //  ver.* : verify
+        copy_live("clean");
+        report("ver.ok", wg::verify(&main_cfg(false)));
+        copy_live("keydiff");
+        report("ver.key", wg::verify(&main_cfg(false)));
+        copy_live("portdiff");
+        report("ver.port", wg::verify(&main_cfg(false)));
+        copy_live("noport");
+        report("ver.portnone", wg::verify(&main_cfg(false)));
+        copy_live("misspeer");
+        report("ver.misspeer", wg::verify(&main_cfg(false)));
+        copy_live("pkachange");
+        report("ver.mismatch", wg::verify(&main_cfg(false)));
+        copy_live("extrap");
+        report("ver.strict", wg::verify(&main_cfg(true)));
+        copy_live("clean");
+        report("ver.secret", wg::verify(
+            &key_file_cfg("/var/omnid/secrets/omnid-wg-miss")));
+
+        //  d.* : drift
+        copy_live("clean");
+        let dv = wg::drift(&main_cfg(false), &Config::empty());
+        println!("d.ok={}", serde_json::to_string(&dv).unwrap());
+        clear(&format!("{}/wg0.txt", ifd));
+        let dv = wg::drift(&main_cfg(false), &Config::empty());
+        println!("d.iferr={}", serde_json::to_string(&dv).unwrap());
+        copy_live("diverged");
+        let dv = wg::drift(&main_cfg(false), &Config::empty());
+        println!("d.issues={}", serde_json::to_string(&dv).unwrap());
+        copy_live("extrap");
+        let dv = wg::drift(&main_cfg(true), &Config::empty());
+        println!("d.strict={}", serde_json::to_string(&dv).unwrap());
+        let dv = wg::drift(&Config::empty(), &Config::empty());
+        println!("d.emptywg={}", serde_json::to_string(&dv).unwrap());
     }
 }

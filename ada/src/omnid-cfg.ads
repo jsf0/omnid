@@ -11,6 +11,7 @@
 --    W4.5.5 (dhcpd):    the full [dhcpd] section
 --    W4.5.6 (iked):     the full [iked] section
 --    W4.5.7 (bgpd):     the full [bgpd] section
+--    W4.5.8 (wg):       the wireguard.<name> sections
 --  Iteration order matches model.rs exactly: BTreeMap<String, _> ->
 --  the ordered maps here iterate sorted by key; Vec<_> fields stay
 --  insertion-ordered (the harnesses build identical vectors).
@@ -190,6 +191,42 @@ package Omnid.Cfg is
       Policy     : Bgpd_Policy_T;
    end record;
 
+   --  model.rs's WgPeer ([[wireguard.<name>.peers]]); Options
+   --  flattened with Present flags
+   type Wg_Peer_T is record
+      Public_Key                 : Ada.Strings.Unbounded.Unbounded_String;
+      Allowed_Ips                : Str_Vector.Vector;
+      Endpoint_Present           : Boolean := False;
+      Endpoint                   : Ada.Strings.Unbounded.Unbounded_String;
+      Preshared_Key_Present      : Boolean := False;
+      Preshared_Key              : Ada.Strings.Unbounded.Unbounded_String;
+      Preshared_Key_File_Present : Boolean := False;
+      Preshared_Key_File         : Ada.Strings.Unbounded.Unbounded_String;
+      Keepalive_Present          : Boolean := False;
+      Keepalive                  : Interfaces.Unsigned_32 := 0;
+      Description_Present        : Boolean := False;
+      Description                : Ada.Strings.Unbounded.Unbounded_String;
+   end record;
+
+   package Wg_Peer_Vector is new Ada.Containers.Indefinite_Vectors
+     (Index_Type => Positive, Element_Type => Wg_Peer_T);
+
+   --  model.rs's WgCfg ([wireguard.<name>])
+   type Wg_Section_T is record
+      Present                 : Boolean := False;
+      Private_Key_Present     : Boolean := False;
+      Private_Key             : Ada.Strings.Unbounded.Unbounded_String;
+      Private_Key_File_Present : Boolean := False;
+      Private_Key_File        : Ada.Strings.Unbounded.Unbounded_String;
+      Listen_Port_Present     : Boolean := False;
+      Listen_Port             : Interfaces.Unsigned_16 := 0;
+      Strict                  : Boolean := False;
+      Peers                   : Wg_Peer_Vector.Vector;
+   end record;
+
+   package Wg_Maps is new Ada.Containers.Indefinite_Ordered_Maps
+     (Key_Type => String, Element_Type => Wg_Section_T);
+
    type Config_T is record
       Sysctl     : Knob_Maps.Map;      --  model.rs:55 BTreeMap<String,String>
       Interfaces : Iface_Maps.Map;     --  interfaces BTreeMap<String, Interface>
@@ -198,6 +235,7 @@ package Omnid.Cfg is
       Dhcpd      : Dhcpd_Section_T;    --  Option<DhcpdCfg>
       Iked       : Iked_Section_T;     --  Option<IkedCfg>
       Bgpd       : Bgpd_Section_T;     --  Option<BgpdCfg>
+      Wireguard  : Wg_Maps.Map;        --  BTreeMap<String, WgCfg>
    end record;
 
    function Empty_Config return Config_T;

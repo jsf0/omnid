@@ -2,11 +2,11 @@
 
 `src/sys.rs` (853 LOC, v1.0.4 bd1694b), `src/privsep.rs` (814
 production LOC), `src/store.rs` (340), `src/watcher.rs` (124) and
-seven of the nine adapters — `sysctl.rs` (214), `resolver.rs` (323),
+eight of the nine adapters — `sysctl.rs` (214), `resolver.rs` (323),
 `route.rs` (350), `unbound.rs` (416), `dhcpd.rs` (420), `iked.rs`
-(445), `bgpd.rs` (585) — ported to plain Ada: **W4.1 + W4.2 +
-W4.3 + W4.4 + W4.5.1-7** — seven of the nine adapters done; two
-(wg 685, iface 858) + the registry remain.
+(445), `bgpd.rs` (585), `wg.rs` (685) — ported to plain Ada:
+**W4.1 + W4.2 + W4.3 + W4.4 + W4.5.1-8** — eight of the nine
+adapters done; one (iface 858) + the registry remain.
 
 ## W4.1 — the syscall layer (`omnid-csys.ads` + `omnid-sys.ad[sb]`)
 
@@ -672,7 +672,128 @@ daemon untouched.
   propagates, code DISCARDED (the a.reload_fail case proves the
   Ada does not fail where Rust does not).
 
+
+## W4.5.8 — the wg adapter (`omnid-wg.ad[sb]` + `omnid-wgcrypt.ad[sb]`)
+
+The full src/adapters/wg.rs (685 LOC, v0.7-v0.9) — the ONE
+non-artifact adapter: a declarative DIFF-APPLY over wg(8), with
+secrets traveling as FILE PATHS, never argv (the security-audit
+H1 fix: ifconfig's wgkey put the private key in ps(1)-visible
+argv; wg(8) reads key/PSKs from 0600 files the child writes and
+deletes the moment the RPC returns; private_key_file /
+preshared_key_file hand wg(8) the PERSISTENT secret path
+directly — no transient copy).
+
+- **parse_wg_output**: the wg portion of `ifconfig <iface>`
+  output — two-tab-indented lines peer-scoped, one-tab keywords
+  interface-level (indentation, not keyword order, decides
+  scope); the stray interface-level line under no peer context
+  ignored; tx/rx/handshake excluded; per-peer aips SORTED at
+  the end; exact `.lines()` semantics (LF, ONE trailing CR
+  stripped, no phantom trailing line); the ` (sec)` suffix
+  stripped REPEATEDLY (Rust trim_end_matches); u16/u32 parses
+  accept a leading `+`, reject anything else.
+- **state_line**: the Rust `{:?}` Debug form of the parsed
+  state, reproduced BYTE-FOR-BYTE in Ada (the Dbg_* renderers —
+  nested records, `{"key": value}` maps in key order, tuple
+  `Some(("host", port))`, escaped strings).
+- **peer_plan / peer_matches / endpoints_match**: the
+  desired-vs-live comparison; hostname-configured endpoints
+  match PRESENCE + PORT only (the kernel holds the
+  last-resolved address, which legitimately moves); IP endpoints
+  compare exactly; PSK compares PRESENCE only (write-only in
+  the kernel); aips order-insensitive (both sorted).
+- **expected_pubkey**: resolve_private_key (the shared
+  read_secret_file port — the third local copy, W4.6
+  consolidates) then X25519 — **the crypto crossed too**:
+  `omnid-wgcrypt.ad[sb]` transcribes crypto.rs limb-for-limb
+  (5x51-bit limbs, u128 accumulation via Interfaces.
+  Unsigned_128, the Montgomery ladder, branchless cswap, the
+  strict b64 decoder) and is pinned by the **RFC 7748 6.1
+  vectors asserted in the driver** (Alice's published public
+  key grepped in both transcripts).
+- **apply_one**: the diff-apply — the derived-pubkey key
+  comparison, the transient-vs-persistent file handoff, the
+  self-peer guard (the kernel silently drops a self-peer; the
+  model check covers only the embedded form — the resolved
+  value guards here), the listen port, peers added / REPLACED
+  (remove + re-add — proven semantics) / removed with the
+  MANAGED-SUBSET rule (strict or previously-committed only),
+  hostname endpoints re-applied on EVERY apply (wg(8)
+  re-resolves; the kernel never does), the wgdescr ifconfig
+  extension; **sweep_secrets** (leftover wg-key-*/wg-psk-* tmp
+  files, crash recovery).
+- The endpoint parse runs the PROVED core in-language
+  (Omnid.Model.Parse_Endpoint — the first W4 consumer; the
+  accept decision from the strict L1 grammar, the host taken
+  from the input slice before the last colon, the v1
+  semantics); endpoint_host_is_ip runs the PROVED
+  OmnIid.Net.Parse_Ipv4.  Verify's mismatch texts reproduce
+  the Rust Debug forms byte-for-byte; drift emits the issues
+  JSON (serde_json BTreeMap = alphabetical keys).
+
+### Differential (`tests/run_wg.sh`)
+
+PASS — 82 lines, byte-identical (`cmp`), stable across reruns,
+RFC 7748 KAT asserted: parser x6 (the SAMPLE, the jitter
+determinism proof, CRLF + final lone CR, the duplicated
+wgpeer entry semantics, `+25`/`x`/`zzz` number parsing,
+empty); state_line present/missing; the X25519 KAT + the
+malformed-key reject; the apply matrix x24 — clean (nothing
+recorded), the SWEEP proof (a leftover tmp file seeded and
+listed gone), keydiff (transient handoff, normalized
+recording), keyfile (persistent path recorded verbatim),
+portdiff, pkachange (replace = del+add+descr), misspeer
+(add-only), pskfile, hostep (re-applied EVERY time),
+**twoiface (the sorted-map iteration-order proof)**,
+extrarem (strict), managedrem (was-managed), nomanagedrem
+(left alone), teardown, teardowngone, selfpeer, keyfail
+(proving the tmp file is deleted even on the error path),
+keyfilefail, portfail, peeraddfail, peerdelerr, descrfail,
+the parse-only error arms (neither/both key, psk both, bad
+endpoint `{:?}`-quoted, missing secret), verify x8 (incl.
+`listen port Some(51821) != 51820` and the full params-
+mismatch Debug text), drift x5 (the error JSON, the full
+alphabetical issues object, strict, empty).  All ELEVEN prior
+suites green.
+
+### Safety of the W4.5.8 harness on the production router
+
+Fixtures under /tmp/omnid-wg-*; wg(8)/ifconfig NEVER execute
+(all seams record only); the transient key/PSK files land in
+the fixture tmp dir (0600, deleted per call — `tmp.after_*`
+lines prove it stays clean); secrets seed the REAL
+/var/omnid/secrets with inert omnid-wg-* names, removed by the
+driver after the run; the daemon untouched.
+
+### Recorded notes (this port)
+
+* The slice-shrink bug bit THREE times in one body
+  (Parse_U16/Parse_U32's `+` strip, the ` (sec)` strip): you
+  CANNOT assign a shorter slice to a fixed-bounds String
+  object — track INDICES (First/Last) and slice once into a
+  fresh constant; the crash is a runtime CONSTRAINT_ERROR far
+  from the cause ("length check failed").
+* Character-literal prefixes need counting twice:
+  `"wgdescr: "` is 9 chars (not 10 — it ate the 'd' of "dc1");
+  the diff showed it as `Some("c1 uplink")` — a LOST FIRST
+  CHARACTER in the diff output is this bug's signature.
+* Reproducing Rust `{:?}` in Ada is mechanical once probed:
+  maps render `{"k": v, ...}`, records `Name { field: value,
+  ... }`, tuples `("host", 51820)`, Options `Some(x)/None` —
+  probe the exact shape with a 5-line rustc program BEFORE
+  writing the renderer.
+* Interfaces.Unsigned_128 (GNAT 13+) carries the 51-bit-limb
+  X25519 u128 fold; Rust `<<`/`>>` map to Shift_Left/
+  Shift_Right (a `* 2**k` overflows where the Rust shift
+  discards bits — fe_from_bytes/fe_to_bytes both).
+* A 44-char wg-key corpus constant must be a VALID key for
+  model::check (43 b64 chars + one pad, 32 decoded bytes) —
+  a hand-made string that "looks" base64 fails the peer check
+  in the oracle's config build.
+
 ## Safety of the W4.2 harness on the production router
+
 
 Fixtures under `/var/omnid/tmp/w42-<pid>-*` (socket/fifo/symlink/
 conf files) are created and removed; the pfctl/bgpd execs are `-n`

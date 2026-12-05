@@ -340,8 +340,37 @@
        Ada parameter lists separate specs with `;`, not `,` — a
        comma is a syntax error whose diagnostic lands one
        declaration LATER (one probe round blamed a phantom
-       toolchain quirk).  NEXT: W4.5.7 bgpd (585), then wg (685),
-       iface (858), mod.rs registry + pf, W4.6.
+       toolchain quirk).
+   (k) **DONE (2026-12-05, W4.5.7): the bgpd adapter ported —
+       SEVEN of nine adapters done.**  bgpd.rs (585 LOC, the
+       biggest) → `omnid-bgpd.ad[sb]`: the section-ORDER render
+       (defines → typed globals → neighbors → networks → the
+       generated minimal filter → operator rules last,
+       last-match-wins), SIGHUP reload (NOT a restart; the
+       reload's nonzero pkill code is IGNORED — `let _ = ...?`,
+       verify's business), and the v0.11.1 md5 ROTATION machinery
+       (md5_clause_of — a `.lines()` scan of the neighbor block
+       for the `tcp md5sig ` clause; changed_md5_peers — the
+       old/new artifact delta, the one signal that catches a
+       secret-file rotation picked up by audit --fix; per-peer
+       `bgpctl neighbor clear`, best-effort via the REAL Syslog
+       on both sides, never fatal).  Both md5 resolvers crossed
+       in the body; the PASSWORD content decision runs the
+       PROVED core (Omnid.Valid.Valid_Md5_Password); valid_md5_
+       content ports with exact texts.  Differential on r1:
+       PASS 73/73 byte-identical (the section-order proof, the
+       md5 key/password literals, odd/non-hex/130/empty/missing
+       secret arms, the 1..=80 + printable-ASCII password arms,
+       the `_ => None` both-set arm, the five-case md5 rotation
+       matrix (A→B, removed, form change, reset-fail,
+       RPC-error) with the reload-code-IGNORED proof, the full
+       validate/apply/verify/state_line/drift matrix); all TEN
+       prior suites green.  Live hits: GNAT file naming
+       lowercases the unit (Omnid.Bgpd → omnid-bgpd.ads, not
+       -bpgd); Ada forbids `renames` of a function call (Element
+       (V,I)) — constant copies + Replace_Element.  NEXT:
+       W4.5.8 wg (685), then iface (858), mod.rs registry + pf,
+       W4.6.
 2. **Everything else durable lives in:** this file (status below),
    `spark-core/README.md` (proof + differential + linking recipes),
    `SPARK-FEASIBILITY.md` (analysis of record), continuity records
@@ -588,7 +617,7 @@ porting order (riskiest-first after the C-ABI seam exists):
 | 2 | `privsep.rs` | 1120 | **DONE (W4.2)** — `ada/src/omnid-privsep.ad[sb]`: the typed PrivReq/PrivRsp gate, all validators, `validate()`, `wlan_apply_argv`, the argv builders, `dispatch`, `stop_service`.  **Every address/prefix/hostname/wg-key decision runs in the PROVED core, called IN-LANGUAGE** (Parse_Ipv4/Parse_Addr_Prefix/Valid_Ip46/Valid_Hostname/Valid_Wg_Key — the parent's security gate is proved code).  Differential vs the VERBATIM privsep.rs (+ its real sys/crypto/model deps, feature OFF) LIVE on r1: **2 pass / 0 fail** (~140 parity lines incl. the live planted-socket/dir/symlink regfile corpus and the safe dispatch subset: pfctl -n / bgpd -n on fixtures, pgrep probes, reads) + **four asserted L1 divergences** (strict grammar rejects `+1.2.3.4` and `/024` where v1.x-liberal Rust accepts).  The mutating dispatch halves are ported+validated but not harness-executed (W6 coverage).  See `ada/README.md` |
 | 3 | `store.rs` fs ops | ~250 of 443 | **DONE (W4.3)** — `ada/src/omnid-store.ad[sb]`: the layout + `Ensure` (mode tightening), candidate/committed writes (atomic_write landed in W4.1), the v0.1 `Migrate`, history with the **v1.0.2 traversal fence** at both sites, pending/state with the LOUD-corrupt discipline, `Secret_Path` (the PROVED `Omnid.Valid.Valid_Secret_Name`, third in-language integration), and **`With_Lock`** (flock + the v0.13.3 25s deadline + backoff + the v1.0.1 panic-safety).  **On-disk format compatibility proven byte-for-byte**: the Ada JSON serializer/parser mirrors `serde_json::to_string_pretty` exactly (field order, 2-space indent, serde escapes, strict numbers, unknown fields skipped, duplicates rejected) — the differential prints the RAW index/pending/state bytes from both sides, byte-equal.  Differential vs the VERBATIM store.rs on r1: **1 pass / 0 fail** (~55 cases incl. the panic-release regression, real forked-child flock contention, the poisoned index).  Recorded: OpenBSD EWOULDBLOCK is errno 35 (NOT 11) — probe-verified.  See `ada/README.md` |
 | 4 | `watcher.rs` kqueue | 124 | **DONE (W4.4)** — `ada/src/omnid-watcher.ad[sb]`: open_ro (the v1.0.2 O_NONBLOCK + reg-file guard), add_vnode_watch (kqueue EV_ADD/EV_CLEAR + the six NOTE_* fflags, probe-extracted: NOTE_DELETE=0x1 WRITE=0x2 EXTEND=0x4 ATTRIB=0x8 RENAME=0x20 REVOKE=0x40; `struct kevent` rep-pinned), the loop (per-cycle INDEPENDENT re-arming — the v0.10.2 fix; 3s kevent timeout; 500ms settle; clean cycles silent; the v0.13.1 tick with the every-10th sweep, u32 modular wrap).  The txn/event deps are RECORDING SEAMS both sides (Rust: verbatim watcher.rs against stub modules; Ada: anonymous access-to-subprogram params — real txn.rs/event.rs are W4.5/W4.6, W4.6 wires them + a task for spawn).  Differential LIVE on r1: **4 pass / 0 fail** (armed/fifo/independence/sweep — vnode reactivity, the planted-FIFO refusal, independent arming, and the 10th-tick audit, all bucketed-gap diffed), stable across reruns; W4.1-3 regressions green.  See `ada/README.md` |
-| 5 | `adapters/*` exec halves | ~4300 (9 modules) | **W4.5.1-6 DONE** — sysctl (214) → `omnid-sysctl`, resolver (323) → `omnid-resolver`, route (350) → `omnid-route`, unbound (416) → `omnid-unbound`, dhcpd (420) → `omnid-dhcpd`, **iked (445) → `omnid-iked`**, all function-for-function with the recorded-liberty seams: **Omnid.Cfg** (the full unbound + dhcpd + iked sections now; ordered maps = BTreeMap parity, the iked policy list a Vec) and **Ops** (anonymous access params; checkconf/running fixture-backed; start/stop RECORDING ONLY; iface::state a re-exported stub until W4.5.9).  Differentials on r1: sysctl 22, resolver 29, route 34, unbound 41 (the checkconf OMIT rebuild diffed byte-for-byte, the DoT ip@853#tls rewriting, the 8x250ms come-up wait, the full convergence matrix), dhcpd 34 (netmask math /20 + /23, the shared-network grouping, host reservations, the LISTEN-CHANGED restart rule, the prefix parse through the PROVED OmnIid.Net core in-language), **iked 67** (the strictly-positional clause-bucket reordering, the psk 0x literal via resolve_iked_psk IN THE BODY — path fence through the PROVED OmnIid.Valid.Valid_Secret_Path, Rust {:?} texts reproduced byte-for-byte, odd/non-hex/2050/missing/empty/too-large secret arms, the 2048-char at-bound accept, the Show/Deploy parent-RPC seams — the child can't touch the 0600 artifact — the reload-not-SIGHUP convergence matrix, the drift error-JSON arm).  The unbound/dhcpd pair also flushed out a cross-cutting bug: every backslash-escape arm in every helper was emitting TWO backslashes (`"\\"` in Ada is 2 chars — no escapes in Ada strings) — fixed in all landed adapters.  Remaining: bgpd (585), wg (685), iface (858), mod.rs registry + pf.  See `ada/README.md` |
+| 5 | `adapters/*` exec halves | ~4300 (9 modules) | **W4.5.1-7 DONE** — sysctl (214) → `omnid-sysctl`, resolver (323) → `omnid-resolver`, route (350) → `omnid-route`, unbound (416) → `omnid-unbound`, dhcpd (420) → `omnid-dhcpd`, iked (445) → `omnid-iked`, **bgpd (585) → `omnid-bgpd`**, all function-for-function with the recorded-liberty seams: **Omnid.Cfg** (the full unbound + dhcpd + iked + bgpd sections now; ordered maps = BTreeMap parity, the iked/bgpd neighbor lists Vecs) and **Ops** (anonymous access params; checkconf/running fixture-backed; start/stop RECORDING ONLY; iface::state a re-exported stub until W4.5.9).  Differentials on r1: sysctl 22, resolver 29, route 34, unbound 41 (the checkconf OMIT rebuild diffed byte-for-byte, the DoT ip@853#tls rewriting, the 8x250ms come-up wait, the full convergence matrix), dhcpd 34 (netmask math /20 + /23, the shared-network grouping, host reservations, the LISTEN-CHANGED restart rule, the prefix parse through the PROVED OmnIid.Net core in-language), iked 67 (the strictly-positional clause-bucket reordering, the psk 0x literal via resolve_iked_psk IN THE BODY — path fence through the PROVED OmnIid.Valid.Valid_Secret_Path, Rust {:?} texts reproduced byte-for-byte, the Show/Deploy parent-RPC seams — the child can't touch the 0600 artifact — the reload-not-SIGHUP convergence matrix, the drift error-JSON arm), **bgpd 73** (the section-ORDER render — defines before AS, the generated filter before the operator rules, route-reflector both arms, the v6 neighbor; the md5 key/password literals via BOTH resolvers in the body — the password CONTENT decision in the PROVED OmnIid.Valid.Valid_Md5_Password; the five-case md5 ROTATION matrix — A→B, removed, form change, reset-fail, RPC-error — via the changed_md5_peers artifact-delta + per-peer bgpctl reset with the REAL Syslog on both sides; the reload-code-IGNORED proof; the `_ => None` both-set arm; all secret error arms + the path fence with {:?} text).  The unbound/dhcpd pair also flushed out a cross-cutting bug: every backslash-escape arm in every helper was emitting TWO backslashes (`"\\"` in Ada is 2 chars — no escapes in Ada strings) — fixed in all landed adapters.  Remaining: wg (685), iface (858), mod.rs registry + pf.  See `ada/README.md` |
 | 6 | `bin/omnidd.rs` + `bin/omnid.rs` | 1336 | Ada main replaces both |
 | 7 | TOML front end | (toml crate) | decision needed — see open questions |
 

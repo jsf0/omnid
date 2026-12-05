@@ -10,6 +10,7 @@
 --    W4.5.4 (unbound):  the full [unbound] section
 --    W4.5.5 (dhcpd):    the full [dhcpd] section
 --    W4.5.6 (iked):     the full [iked] section
+--    W4.5.7 (bgpd):     the full [bgpd] section
 --  Iteration order matches model.rs exactly: BTreeMap<String, _> ->
 --  the ordered maps here iterate sorted by key; Vec<_> fields stay
 --  insertion-ordered (the harnesses build identical vectors).
@@ -146,6 +147,49 @@ package Omnid.Cfg is
       Hosts                : Host_Maps.Map;
    end record;
 
+   --  model.rs's BgpdPolicy (the v0.11 raw policy surface)
+   type Bgpd_Policy_T is record
+      Defines : Str_Vector.Vector;
+      Rules   : Str_Vector.Vector;
+   end record;
+
+   --  model.rs's BgpdNeighbor ([[bgpd.neighbors]]); Options
+   --  flattened with Present flags; extra stays insertion-ordered
+   type Bgpd_Neighbor_T is record
+      Remote                    : Ada.Strings.Unbounded.Unbounded_String;
+      Remote_As                 : Interfaces.Unsigned_32 := 0;
+      Description_Present       : Boolean := False;
+      Description               : Ada.Strings.Unbounded.Unbounded_String;
+      Md5_Key_File_Present      : Boolean := False;
+      Md5_Key_File              : Ada.Strings.Unbounded.Unbounded_String;
+      Md5_Password_File_Present : Boolean := False;
+      Md5_Password_File         : Ada.Strings.Unbounded.Unbounded_String;
+      Multihop_Present          : Boolean := False;
+      Multihop                  : Interfaces.Unsigned_32 := 0;
+      Local_Address_Present     : Boolean := False;
+      Local_Address            : Ada.Strings.Unbounded.Unbounded_String;
+      Route_Reflector           : Boolean := False;
+      Cluster_Id_Present        : Boolean := False;
+      Cluster_Id                : Ada.Strings.Unbounded.Unbounded_String;
+      Extra                     : Str_Vector.Vector;
+   end record;
+
+   package Bgpd_Neighbor_Vector is new Ada.Containers.Indefinite_Vectors
+     (Index_Type => Positive, Element_Type => Bgpd_Neighbor_T);
+
+   --  model.rs's BgpdCfg (neighbors/networks are Vecs,
+   --  insertion-ordered)
+   type Bgpd_Section_T is record
+      Present    : Boolean := False;
+      Enabled    : Boolean := False;
+      Router_Id  : Ada.Strings.Unbounded.Unbounded_String;
+      Local_As   : Interfaces.Unsigned_32 := 0;
+      Fib_Update : Boolean := False;
+      Neighbors  : Bgpd_Neighbor_Vector.Vector;
+      Networks   : Str_Vector.Vector;
+      Policy     : Bgpd_Policy_T;
+   end record;
+
    type Config_T is record
       Sysctl     : Knob_Maps.Map;      --  model.rs:55 BTreeMap<String,String>
       Interfaces : Iface_Maps.Map;     --  interfaces BTreeMap<String, Interface>
@@ -153,6 +197,7 @@ package Omnid.Cfg is
       Routing    : Routing_T;          --  [routing] static_routes
       Dhcpd      : Dhcpd_Section_T;    --  Option<DhcpdCfg>
       Iked       : Iked_Section_T;     --  Option<IkedCfg>
+      Bgpd       : Bgpd_Section_T;     --  Option<BgpdCfg>
    end record;
 
    function Empty_Config return Config_T;

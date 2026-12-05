@@ -46,6 +46,8 @@ pub mod unbound_adapter; // VERBATIM adapters/unbound.rs
 pub mod dhcpd_adapter;   // VERBATIM adapters/dhcpd.rs
 #[path = "../../../../src/adapters/iked.rs"]
 pub mod iked_adapter;    // VERBATIM adapters/iked.rs
+#[path = "../../../../src/adapters/bgpd.rs"]
+pub mod bgpd_adapter;    // VERBATIM adapters/bgpd.rs
 
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -462,6 +464,8 @@ fn main() {
         dhcpd_mode::run();
     } else if mode == "iked" {
         iked_mode::run();
+    } else if mode == "bgpd" {
+        bgpd_mode::run();
     } else {
         println!("unknown mode");
     }
@@ -2514,5 +2518,325 @@ mod iked_mode {
             &psk_cfg("/var/omnid/secrets/omnid-iked-missing", true),
             &Config::empty(), Path::new(&art));
         println!("d.psk_error={}", serde_json::to_string(&dv).unwrap());
+    }
+}
+
+
+mod bgpd_mode {
+    //  W4.5.7 differential: the VERBATIM src/adapters/bgpd.rs vs
+    //  the Ada Omnid.Bgpd port (ada/w4_bgpd_test.adb).  Seams:
+    //  running/test fixture-backed (the shared checkconf script +
+    //  the err: RPC arm); the artifact is DIRECT file I/O (the
+    //  child-writable one); stop/start/reload/neighbor-reset
+    //  RECORD ONLY.  md5 secrets: the REAL /var/omnid/secrets
+    //  paths (the path grammar is fixed); run_bgpd.sh seeds them —
+    //  this mode only READS.  The rotation syslog goes through
+    //  the real sys::syslog on both sides (identical messages).
+    use crate::model::Config;
+    use crate::bgpd_adapter as bg;
+    use crate::sys;
+    use std::path::Path;
+
+    fn escape(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('\t', "\\t")
+         .replace('\n', "\\n")
+    }
+
+    fn report(tag: &str, r: Result<(), String>) {
+        match r {
+            Ok(()) => println!("{}=ok", tag),
+            Err(e) => println!("{}=err:{}", tag, e),
+        }
+    }
+
+    fn report_text(tag: &str, r: Result<String, String>) {
+        match r {
+            Ok(t) => println!("{}={}", tag, escape(&t)),
+            Err(e) => println!("{}=err:{}", tag, e),
+        }
+    }
+
+    fn full_cfg(enabled: bool) -> Config {
+        let c = Config::parse(
+            "[bgpd]\nenabled = true\nrouter_id = \"192.0.2.1\"\n\
+             local_as = 65000\nfib_update = false\n\
+             networks = [\"203.0.113.0/24\"]\n\
+             [[bgpd.neighbors]]\nremote = \"203.0.113.10\"\n\
+             remote_as = 65010\ndescription = \"transit A\"\n\
+             multihop = 2\nlocal_address = \"192.0.2.1\"\n\
+             [[bgpd.neighbors]]\nremote = \"198.51.100.7\"\n\
+             remote_as = 65020\n\
+             [bgpd.policy]\n\
+             defines = [\"prefix-set my-imports { 203.0.113.0/24, 198.51.100.0/24 }\", \"rtr 192.0.2.10 port 3323\"]\n\
+             rules = [\"allow from 203.0.113.10 prefix-set my-imports\", \"deny from any AS 65020*\"]\n").unwrap();
+        let mut c = c;
+        c.bgpd.as_mut().unwrap().enabled = enabled;
+        c.check().unwrap();
+        c
+    }
+
+    fn rr_cfg() -> Config {
+        let c = Config::parse(
+            "[bgpd]\nenabled = true\nrouter_id = \"192.0.2.1\"\n\
+             local_as = 65000\nfib_update = true\n\
+             [[bgpd.neighbors]]\nremote = \"203.0.113.10\"\n\
+             remote_as = 65010\nroute_reflector = true\n\
+             extra = [\"max-prefix 1000 restart 5\"]\n\
+             [[bgpd.neighbors]]\nremote = \"2001:db8::10\"\n\
+             remote_as = 65010\nextra = [\"allow from any\"]\n\
+             [[bgpd.neighbors]]\nremote = \"198.51.100.7\"\n\
+             remote_as = 65000\nlocal_address = \"192.0.2.1\"\n\
+             route_reflector = true\ncluster_id = \"192.0.2.99\"\n").unwrap();
+        c.check().unwrap();
+        c
+    }
+
+    fn md5_n_cfg(key_path: &str, checked: bool) -> Config {
+        let t = format!(
+            "[bgpd]\nenabled = true\nrouter_id = \"192.0.2.1\"\n\
+             local_as = 65000\nfib_update = true\n\
+             [[bgpd.neighbors]]\nremote = \"203.0.113.10\"\n\
+             remote_as = 65010\nmd5_key_file = \"{}\"\n", key_path);
+        let c = Config::parse(&t).unwrap();
+        if checked {
+            c.check().unwrap();
+        }
+        c
+    }
+
+    fn md5_p_cfg(pass_path: &str, checked: bool) -> Config {
+        let t = format!(
+            "[bgpd]\nenabled = true\nrouter_id = \"192.0.2.1\"\n\
+             local_as = 65000\nfib_update = true\n\
+             [[bgpd.neighbors]]\nremote = \"203.0.113.10\"\n\
+             remote_as = 65010\nmd5_password_file = \"{}\"\n", pass_path);
+        let c = Config::parse(&t).unwrap();
+        if checked {
+            c.check().unwrap();
+        }
+        c
+    }
+
+    fn no_md5_cfg() -> Config {
+        let c = Config::parse(
+            "[bgpd]\nenabled = true\nrouter_id = \"192.0.2.1\"\n\
+             local_as = 65000\nfib_update = true\n\
+             [[bgpd.neighbors]]\nremote = \"203.0.113.10\"\n\
+             remote_as = 65010\n").unwrap();
+        c.check().unwrap();
+        c
+    }
+
+    //  parse-ONLY parity (check() rejects both-set): the
+    //  adapter's `_ => None` arm
+    fn both_md5_cfg() -> Config {
+        let c = Config::parse(
+            "[bgpd]\nenabled = false\nrouter_id = \"192.0.2.1\"\n\
+             local_as = 65000\nfib_update = true\n\
+             [[bgpd.neighbors]]\nremote = \"203.0.113.10\"\n\
+             remote_as = 65010\n\
+             md5_key_file = \"/var/omnid/secrets/omnid-bgpd-key\"\n\
+             md5_password_file = \"/var/omnid/secrets/omnid-bgpd-pass\"\n").unwrap();
+        c
+    }
+
+    pub fn run() {
+        let root = std::env::args().nth(2).expect("fixture root");
+        std::env::set_var("W4_SVC_ROOT", &root);
+        let tmpd = format!("{}/tmpb", root);
+        let art = format!("{}/bgpd-artifact.conf", root);
+        std::fs::create_dir_all(&tmpd).unwrap();
+
+        let set = |p: &str, c: &str| {
+            sys::atomic_write(Path::new(p), c, 0o600).unwrap()
+        };
+        let clear = |p: &str| { let _ = std::fs::remove_file(p); };
+
+        let cc = format!("{}/checkconf-result.txt", root);
+        let svc_down = format!("{}/svc-down", root);
+        let sec = "/var/omnid/secrets/";
+        set(&cc, "ok");
+
+        //  g.* : generate
+        report_text("g.empty", bg::generate(&Config::empty()));
+        report_text("g.full", bg::generate(&full_cfg(true)));
+        report_text("g.stopped", bg::generate(&full_cfg(false)));
+        report_text("g.rr", bg::generate(&rr_cfg()));
+        report_text("g.md5key",
+            bg::generate(&md5_n_cfg(&format!("{}omnid-bgpd-key", sec), true)));
+        report_text("g.md5pass",
+            bg::generate(&md5_p_cfg(&format!("{}omnid-bgpd-pass", sec), true)));
+        report_text("g.md5pass_bad",
+            bg::generate(&md5_p_cfg(&format!("{}omnid-bgpd-pwbad", sec), true)));
+        report_text("g.md5pass_long",
+            bg::generate(&md5_p_cfg(&format!("{}omnid-bgpd-pwlong", sec), true)));
+        report_text("g.md5key_odd",
+            bg::generate(&md5_n_cfg(&format!("{}omnid-bgpd-odd", sec), true)));
+        report_text("g.md5key_nonhex",
+            bg::generate(&md5_n_cfg(&format!("{}omnid-bgpd-nonhex", sec), true)));
+        report_text("g.md5key_long",
+            bg::generate(&md5_n_cfg(&format!("{}omnid-bgpd-keylong", sec), true)));
+        report_text("g.md5key_empty",
+            bg::generate(&md5_n_cfg(&format!("{}omnid-bgpd-keyempty", sec), true)));
+        report_text("g.md5key_missing",
+            bg::generate(&md5_n_cfg(&format!("{}omnid-bgpd-keymiss", sec), true)));
+        report_text("g.both_md5", bg::generate(&both_md5_cfg()));
+        report_text("g.badpath",
+            bg::generate(&md5_n_cfg("/etc/key", false)));
+
+        //  v.md5.* : valid_md5_content (pure)
+        report("v.md5.ok", bg::valid_md5_content("deadbeefcafe0102"));
+        report("v.md5.odd", bg::valid_md5_content("ABCDE"));
+        report("v.md5.nonhex", bg::valid_md5_content("deadbeffzz"));
+        report("v.md5.empty", bg::valid_md5_content(""));
+        report("v.md5.long", bg::valid_md5_content(&"ab".repeat(65)));
+
+        //  val.* : validate
+        report("val.ok", bg::validate(&full_cfg(true),
+            Path::new(&tmpd)));
+        report("val.unmanaged", bg::validate(&Config::empty(),
+            Path::new(&tmpd)));
+        set(&cc, "fail:bgpd: line 1: syntax error");
+        report("val.fail", bg::validate(&full_cfg(true),
+            Path::new(&tmpd)));
+        set(&cc, "failout:stdout cfg error");
+        report("val.failout", bg::validate(&full_cfg(true),
+            Path::new(&tmpd)));
+        set(&cc, "err:stub refused by harness");
+        report("val.rpc", bg::validate(&full_cfg(true),
+            Path::new(&tmpd)));
+        set(&cc, "ok");
+        report("val.md5fail", bg::validate(
+            &md5_n_cfg(&format!("{}omnid-bgpd-keymiss", sec), true),
+            Path::new(&tmpd)));
+
+        //  a.* : apply
+        set(&art, "OLD");
+        clear(&svc_down);
+        report("a.changed", bg::apply(&full_cfg(true),
+            &Config::empty(), Path::new(&art)));
+        report("a.unchanged", bg::apply(&full_cfg(true),
+            &Config::empty(), Path::new(&art)));
+        set(&svc_down, "down");
+        report("a.not_running", bg::apply(&full_cfg(true),
+            &Config::empty(), Path::new(&art)));
+
+        set(&art, "OLD");
+        set(&format!("{}/reload-fail", root), "x");
+        report("a.reload_fail", bg::apply(&full_cfg(true),
+            &Config::empty(), Path::new(&art)));
+        clear(&format!("{}/reload-fail", root));
+
+        //  a.md5_rotation: old artifact carries key A, new key B
+        set(&art, &bg::generate(
+            &md5_n_cfg(&format!("{}omnid-bgpd-key", sec), true)).unwrap());
+        report("a.md5_rotation", bg::apply(
+            &md5_n_cfg(&format!("{}omnid-bgpd-key2", sec), true),
+            &Config::empty(), Path::new(&art)));
+
+        //  a.md5_removed: clause gone -> reset
+        report("a.md5_removed", bg::apply(&no_md5_cfg(),
+            &Config::empty(), Path::new(&art)));
+
+        //  a.md5_form: password form replaces the key form -> reset
+        report("a.md5_form", bg::apply(
+            &md5_p_cfg(&format!("{}omnid-bgpd-pass", sec), true),
+            &Config::empty(), Path::new(&art)));
+
+        //  a.md5_reset_fail: reset exits nonzero -> logged, ok
+        set(&art, &bg::generate(
+            &md5_p_cfg(&format!("{}omnid-bgpd-pass", sec), true)).unwrap());
+        set(&format!("{}/reset-fail", root), "x");
+        report("a.md5_reset_fail", bg::apply(
+            &md5_n_cfg(&format!("{}omnid-bgpd-key", sec), true),
+            &Config::empty(), Path::new(&art)));
+        clear(&format!("{}/reset-fail", root));
+
+        //  a.md5_reset_err: the RPC errors -> logged, ok
+        set(&format!("{}/reset-err", root), "x");
+        report("a.md5_reset_err", bg::apply(
+            &md5_n_cfg(&format!("{}omnid-bgpd-key2", sec), true),
+            &Config::empty(), Path::new(&art)));
+        clear(&format!("{}/reset-err", root));
+
+        report("a.disabled", bg::apply(&full_cfg(false),
+            &Config::empty(), Path::new(&art)));
+        report("a.teardown", bg::apply(&Config::empty(),
+            &full_cfg(true), Path::new(&art)));
+        set(&svc_down, "down");
+        report("a.teardown_silent", bg::apply(&Config::empty(),
+            &full_cfg(true), Path::new(&art)));
+        clear(&svc_down);
+        set(&svc_down, "down");
+        set(&format!("{}/start-fail", root), "x");
+        report("a.start_fail", bg::apply(&full_cfg(true),
+            &Config::empty(), Path::new(&art)));
+        clear(&format!("{}/start-fail", root));
+        clear(&svc_down);
+        set(&svc_down, "down");
+        set(&format!("{}/no-come-up", root), "x");
+        report("a.no_come_up", bg::apply(&full_cfg(true),
+            &Config::empty(), Path::new(&art)));
+        clear(&format!("{}/no-come-up", root));
+        clear(&svc_down);
+        set(&format!("{}/stop-fail", root), "x");
+        report("a.stop_fail", bg::apply(&full_cfg(false),
+            &Config::empty(), Path::new(&art)));
+        clear(&format!("{}/stop-fail", root));
+
+        //  a.md5gen_fail: generate fails before any artifact op
+        report("a.md5gen_fail", bg::apply(
+            &md5_n_cfg(&format!("{}omnid-bgpd-keymiss", sec), true),
+            &Config::empty(), Path::new(&art)));
+
+        //  ver.* : verify
+        set(&art, &bg::generate(&full_cfg(true)).unwrap());
+        report("ver.ok", bg::verify(&full_cfg(true), Path::new(&art)));
+        set(&svc_down, "down");
+        report("ver.enabled_stopped",
+            bg::verify(&full_cfg(true), Path::new(&art)));
+        clear(&svc_down);
+        report("ver.disabled_running",
+            bg::verify(&full_cfg(false), Path::new(&art)));
+        set(&art, "TAMPER");
+        report("ver.artifact",
+            bg::verify(&full_cfg(true), Path::new(&art)));
+        report("ver.md5_fail", bg::verify(
+            &md5_n_cfg(&format!("{}omnid-bgpd-keymiss", sec), true),
+            Path::new(&art)));
+
+        //  sl.* : state_line
+        set(&art, "AS 65000\n");
+        println!("sl.present={}",
+            bg::state_line(Path::new(&art)).unwrap());
+        clear(&art);
+        println!("sl.none={}",
+            bg::state_line(Path::new(&art)).unwrap());
+
+        //  d.* : drift
+        let dv = bg::drift(&Config::empty(), &Config::empty(),
+            Path::new(&art));
+        println!("d.both_absent={}", serde_json::to_string(&dv).unwrap());
+        set(&svc_down, "down");
+        set(&art, &bg::generate(&full_cfg(true)).unwrap());
+        let dv = bg::drift(&full_cfg(true), &Config::empty(),
+            Path::new(&art));
+        println!("d.service={}", serde_json::to_string(&dv).unwrap());
+        set(&art, "TAMPER");
+        let dv = bg::drift(&full_cfg(true), &Config::empty(),
+            Path::new(&art));
+        println!("d.svc_artifact={}", serde_json::to_string(&dv).unwrap());
+        clear(&svc_down);
+        set(&art, &bg::generate(&full_cfg(true)).unwrap());
+        let dv = bg::drift(&full_cfg(true), &Config::empty(),
+            Path::new(&art));
+        println!("d.insync={}", serde_json::to_string(&dv).unwrap());
+        let dv = bg::drift(&Config::empty(), &full_cfg(true),
+            Path::new(&art));
+        println!("d.teardown_watch={}", serde_json::to_string(&dv).unwrap());
+        let dv = bg::drift(
+            &md5_n_cfg(&format!("{}omnid-bgpd-keymiss", sec), true),
+            &Config::empty(), Path::new(&art));
+        println!("d.md5_error={}", serde_json::to_string(&dv).unwrap());
     }
 }

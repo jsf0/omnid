@@ -2,11 +2,11 @@
 
 `src/sys.rs` (853 LOC, v1.0.4 bd1694b), `src/privsep.rs` (814
 production LOC), `src/store.rs` (340), `src/watcher.rs` (124) and
-six of the nine adapters — `sysctl.rs` (214), `resolver.rs` (323),
+seven of the nine adapters — `sysctl.rs` (214), `resolver.rs` (323),
 `route.rs` (350), `unbound.rs` (416), `dhcpd.rs` (420), `iked.rs`
-(445) — ported to plain Ada: **W4.1 + W4.2 + W4.3 + W4.4 +
-W4.5.1-6** — six of the nine adapters done; three + the registry
-remain.
+(445), `bgpd.rs` (585) — ported to plain Ada: **W4.1 + W4.2 +
+W4.3 + W4.4 + W4.5.1-7** — seven of the nine adapters done; two
+(wg 685, iface 858) + the registry remain.
 
 ## W4.1 — the syscall layer (`omnid-csys.ads` + `omnid-sys.ad[sb]`)
 
@@ -573,6 +573,104 @@ by the driver after the run; the daemon untouched.
   stubs may need fixture side-effects to give the convergence
   matrix distinct arms; both sides implement the identical
   seam behavior.
+
+## W4.5.7 — the bgpd adapter (`omnid-bgpd.ad[sb]`)
+
+The full src/adapters/bgpd.rs (585 LOC, v0.10/v0.11) — the
+SIGHUP-reload adapter and the biggest of the nine: generate (the
+bgpd.conf render in bgpd.conf(5) SECTION ORDER — the v0.11
+operator DEFINES first (sets/macros before the filters that
+reference them), the typed globals AS/router-id/fib-update, the
+neighbor blocks (remote-as, descr, local-address, multihop,
+route-reflector with the optional cluster ID, the tcp md5sig
+clause, the raw extras), the network statements, the GENERATED
+minimal filter (announce our networks to any + accept from our
+neighbors; bgpd's default-deny is the floor), and the operator
+filter rules LAST (first-to-last, last-match-wins — operator
+rules override the generated defaults)), validate (`bgpd -n`),
+the service trio (the 8x250ms come-up wait), reload_service
+(SIGHUP — the reload's NONZERO CODE IS IGNORED, `let _ =`;
+pkill-nothing-means-daemon-died is verify's business), and the
+v0.11.1 md5 ROTATION machinery: md5_clause_of (a `.lines()`
+scan of `neighbor <addr> { ... }` blocks for the `tcp md5sig `
+clause — LF-separated, ONE trailing CR stripped, no phantom
+line for a trailing LF), changed_md5_peers (old vs new artifact
+delta — the one signal that catches BOTH a config change AND a
+secret-file rotation picked up by `audit --fix`), and apply's
+per-peer `bgpctl neighbor <peer> clear` (bgpctl(8): md5sig
+changes take effect only at session reset) — best-effort,
+failures logged via the REAL Sys.Syslog on both sides (identical
+messages; not part of the transcript), never fatal.
+
+**Both md5 resolvers crossed in the body** (model.rs
+resolve_md5_key / resolve_md5_password): the shared
+read_secret_file port (path fence in the PROVED core, error text
+by the reference arm — the iked W4.5.6 pattern, local copy until
+the W4.6 cleanup) plus the password CONTENT decision ALSO in the
+proved core (Omnid.Valid.Valid_Md5_Password — the FOURTH
+in-language W1→W4 integration of this adapter lane), error texts
+byte-for-byte ("1..=80 bytes", "printable ASCII without quotes
+or backslashes").  valid_md5_content ports with its exact texts
+too.  The artifact is DIRECT file I/O (Sys.Read_File_Or_Default
+/ Sys.Atomic_Write — the child may touch this one, unlike
+iked's parent-owned artifact); the Neighbor_Reset seam takes the
+peer name.
+
+**Cfg grows**: the full [bgpd] section (enabled/router_id/
+local_as/fib_update/neighbors — a Vec, insertion-ordered —
+networks, policy.defines/rules).
+
+### Differential (`tests/run_bgpd.sh`)
+
+PASS — 73 lines, byte-identical (`cmp`): generate x15 (the
+section-ORDER proof — defines before AS, generated filter
+before operator rules; route-reflector BOTH arms; the v6
+neighbor; the md5 key/password literals; odd / non-hex / 130-
+char (>128) / empty / missing secrets; the 1..=80 and
+printable-ASCII password arms; the `_ => None` BOTH-SET arm —
+no clause, no error, model-checked upstream; the /etc/key path
+fence with {:?} text); valid_md5_content x5 (pure); validate
+ok/unmanaged/fail-on-stderr/fail-on-stdout/RPC-error/md5-fail;
+apply x16 — changed (reload) / unchanged / not-running (start) /
+**reload_fail — the reload's nonzero code IGNORED, still ok** /
+the md5 matrix: **rotation (key A->B), removed, form change
+(key->password), reset-exits-nonzero, RPC-error — five
+reload+neighbor_reset recordings** / disabled / teardown /
+teardown-silent / start-fail / no-come-up (2 s) / stop-fail /
+md5-generate-fail; verify x5; state_line present (a real sha256)
+/ none; drift x6 (incl. the md5 error-JSON arm).  Stable across
+reruns; all TEN prior suites green.
+
+### Safety of the W4.5.7 harness on the production router
+
+Fixtures under /tmp/omnid-bgpd-*; `bgpd -n` never executes (the
+checkconf script is a fixture flag); stop/start/reload/
+neighbor-reset RECORD ONLY (bgpd is never touched); the md5
+rotation syslog lines (level 4/5) go to the real /var/log/
+messages from BOTH sides identically — a few log lines, no
+state; md5 secrets seed the REAL /var/omnid/secrets with inert
+`omnid-bgpd-*` names, removed by the driver after the run; the
+daemon untouched.
+
+### Recorded notes (this port)
+
+* GNAT unit file naming lowercases the identifier: package
+  `Omnid.Bgpd` MUST live in `omnid-bgpd.ads` (not `-bpgd` —
+  a transposed name reads as "unit not found" at the harness,
+  far from the cause).  Mind mixed-case identifiers when the
+  file name is hand-written.
+* Ada forbids `renames` of a FUNCTION CALL (`X : T renames
+  Element (V, I)` is illegal — a call result is not a nameable
+  object): use `constant ... := Element (V, I)` for read-only
+  access, or copy + Replace_Element to mutate a vector entry.
+* The real-syslog seam decision: when the verbatim adapter logs
+  side effects (syslog), the port calls the REAL Sys.Syslog too
+  — identical messages on both sides, nothing in the transcript;
+  do NOT make it a printing seam (the oracle can't print it).
+* `let _ = rpc()?` in Rust = "the RPC Err propagates, the Ok
+  value (including the exit code) is ignored" — port as: Err
+  propagates, code DISCARDED (the a.reload_fail case proves the
+  Ada does not fail where Rust does not).
 
 ## Safety of the W4.2 harness on the production router
 

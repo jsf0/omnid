@@ -284,6 +284,75 @@ impl StubOps {
             }
         }
 
+        //  bgpd.rs surface (fixture-backed running; test/stop/start/
+        //  reload/neighbor-reset RECORD ONLY — the service is never
+        //  touched; the artifact is DIRECT file I/O at
+        //  <svc_root>/bgpd-artifact.conf, the child-writable one)
+        pub fn bgpd_test(&self, _p: &str) -> Result<(i32, String, String), String> {
+            let p = format!("{}/checkconf-result.txt", svc_root());
+            let t = std::fs::read_to_string(&p).unwrap_or_default();
+            if let Some(d) = t.strip_prefix("err:") {
+                Err(d.to_string())
+            } else if let Some(d) = t.strip_prefix("failout:") {
+                Ok((1, d.to_string(), String::new()))
+            } else if let Some(d) = t.strip_prefix("fail:") {
+                Ok((1, String::new(), d.to_string()))
+            } else {
+                Ok((0, String::new(), String::new()))
+            }
+        }
+        pub fn bgpd_running(&self) -> Result<bool, String> {
+            self.svc_running()
+        }
+        pub fn bgpd_stop(&self) -> Result<(i32, String, String), String> {
+            self.svc_stop("bgpd")
+        }
+        pub fn bgpd_start(&self) -> Result<(i32, String, String), String> {
+            println!("a.svc_start bgpd");
+            let root = svc_root();
+            if std::path::Path::new(&format!("{}/start-fail", root)).exists() {
+                Ok((1, String::new(),
+                    "harness-scripted failure".to_string()))
+            } else {
+                //  the daemon came up: flip the running flag away,
+                //  unless the no-come-up arm is scripted
+                if !std::path::Path::new(
+                    &format!("{}/no-come-up", root)).exists()
+                {
+                    let _ = std::fs::remove_file(
+                        format!("{}/svc-down", root));
+                }
+                Ok((0, String::new(), String::new()))
+            }
+        }
+        pub fn bgpd_reload(&self) -> Result<(i32, String, String), String> {
+            println!("a.svc_reload bgpd");
+            let root = svc_root();
+            if std::path::Path::new(&format!("{}/reload-fail", root)).exists() {
+                Ok((1, String::new(),
+                    "harness-scripted failure".to_string()))
+            } else {
+                Ok((0, String::new(), String::new()))
+            }
+        }
+        pub fn bgpd_neighbor_reset(
+            &self,
+            peer: &str,
+        ) -> Result<(i32, String, String), String> {
+            println!("a.neighbor_reset {}", peer);
+            let root = svc_root();
+            if std::path::Path::new(&format!("{}/reset-err", root)).exists() {
+                Err("stub refused by harness".to_string())
+            } else if std::path::Path::new(
+                &format!("{}/reset-fail", root)).exists()
+            {
+                Ok((1, String::new(),
+                    "harness-scripted failure".to_string()))
+            } else {
+                Ok((0, String::new(), String::new()))
+            }
+        }
+
     //  resolver.rs surface (fixture-backed, both sides identical)
     pub fn resolv_show(&self) -> Result<Option<String>, String> {
         let p = format!("{}/live-resolv.conf", resolver_root());

@@ -372,6 +372,10 @@ impl StubOps {
         }
         pub fn if_show(&self, iface: &str) -> Result<(i32, String, String), String> {
             let p = format!("{}/ifaces/{}.txt", svc_root(), iface);
+            if self.hidden(iface).exists() {
+                return Ok((1, String::new(),
+                    "ifconfig: device not found".to_string()));
+            }
             match std::fs::read_to_string(&p) {
                 Ok(t) => Ok((0, t, String::new())),
                 Err(_) => Ok((1, String::new(),
@@ -492,4 +496,106 @@ impl StubOps {
             Ok((0, String::new(), String::new()))
         }
     }
+
+    //  iface.rs surface (W4.5.9): if_show is fixture-backed as
+    //  before, plus a VISIBILITY FLAG — "<root>/ifaces/<name>.HIDDEN"
+    //  makes an existing fixture read as "device not found" so the
+    //  create-when-missing flow has a distinct first-read arm; the
+    //  RECORDING if_create DELETES the flag (the fixture becomes
+    //  visible — the exact side-effect shape both sides implement).
+    //  The mutators RECORD ONLY (ifconfig is never executed); each
+    //  has a scripted-failure flag file "<root>/if-<op>-fail".
+    //  The Ada side's harness callbacks behave identically.
+    fn hidden(&self, iface: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(format!(
+            "{}/ifaces/{}.HIDDEN", svc_root(), iface))
+    }
+    fn fail_flag(&self, op: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(format!(
+            "{}/if-{}-fail", svc_root(), op))
+    }
+    fn fail(&self, op: &str) -> Option<String> {
+        if self.fail_flag(op).exists() {
+            Some("harness-scripted failure".to_string())
+        } else {
+            None
+        }
+    }
+    fn run_rc(&self, op: &str) -> Result<(i32, String, String), String> {
+        match self.fail(op) {
+            Some(e) => Ok((1, String::new(), e)),
+            None => Ok((0, String::new(), String::new())),
+        }
+    }
+    pub fn if_create(&self, iface: &str) -> Result<(i32, String, String), String> {
+        println!("a.if_create {}", iface);
+        let _ = std::fs::remove_file(self.hidden(iface));
+        self.run_rc("create")
+    }
+    pub fn if_destroy(&self, iface: &str) -> Result<(i32, String, String), String> {
+        println!("a.if_destroy {}", iface);
+        self.run_rc("destroy")
+    }
+    pub fn if_up(&self, iface: &str) -> Result<(i32, String, String), String> {
+        println!("a.if_up {}", iface);
+        self.run_rc("up")
+    }
+    pub fn if_down(&self, iface: &str) -> Result<(i32, String, String), String> {
+        println!("a.if_down {}", iface);
+        self.run_rc("down")
+    }
+    pub fn if_alias(
+        &self,
+        iface: &str,
+        addr: &str,
+        prefix: u8,
+    ) -> Result<(i32, String, String), String> {
+        println!("a.if_alias {} {} {}", iface, addr, prefix);
+        self.run_rc("alias")
+    }
+    pub fn if_del_addr(
+        &self,
+        iface: &str,
+        addr: &str,
+    ) -> Result<(i32, String, String), String> {
+        println!("a.if_del_addr {} {}", iface, addr);
+        self.run_rc("deladdr")
+    }
+    pub fn if_mtu(&self, iface: &str, mtu: u32) -> Result<(i32, String, String), String> {
+        println!("a.if_mtu {} {}", iface, mtu);
+        self.run_rc("mtu")
+    }
+    pub fn if_desc(
+        &self,
+        iface: &str,
+        desc: &str,
+    ) -> Result<(i32, String, String), String> {
+        println!("a.if_desc {} {}", iface, desc);
+        self.run_rc("desc")
+    }
+    pub fn if_autoconf(
+        &self,
+        iface: &str,
+        on: bool,
+    ) -> Result<(i32, String, String), String> {
+        println!("a.if_autoconf {} {}", iface, if on { 1 } else { 0 });
+        self.run_rc("autoconf")
+    }
+    pub fn if_wlan_apply(
+        &self,
+        iface: &str,
+        path: &str,
+    ) -> Result<(i32, String, String), String> {
+        //  the path is per-side fixture state — print it
+        //  ROOT-RELATIVE (the Ada harness strips its root the
+        //  same way; the transcripts must not carry roots)
+        let root = svc_root();
+        let rel = match path.strip_prefix(&root) {
+            Some(r) => r.to_string(),
+            None => path.to_string(),
+        };
+        println!("a.wlan_apply {} {}", iface, rel);
+        self.run_rc("wlanapply")
+    }
 }
+

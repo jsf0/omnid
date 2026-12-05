@@ -2,6 +2,15 @@
 
 ## PICKUP — start here in a new session (update this block first)
 
+**W4.5.9 iface LANDED (2026-12-04, HEAD):** all NINE adapters are
+now ported.  src/adapters/iface.rs (858 LOC) -> ada/src/
+omnid-iface.ad[sb]; differential vs the verbatim Rust live on r1:
+PASS 129/129, byte-identical, stable across reruns; ALL 12 prior
+suites green at HEAD (sys 4, privsep 2+4div, store 1, watcher 4,
+sysctl 22, resolver 29, route 34, unbound 41, dhcpd 34, iked 67,
+bgpd 73, wg 82).  NEXT: W4.5.10 registry + pf (the last shell
+halves), then the W4.6 wiring.
+
 1. **v1.1.0 IS DEPLOYED LIVE ON r1 (2026-12-02) — fully committed.**
    The `spark-core` feature is DEFAULT-ON: the RUNNING daemon executes
    redact_secrets + the rollback bounds inside the GNATprove-proved

@@ -35,12 +35,37 @@ package Omnid.Cfg is
    --  vectors through it)
    package Ipv4_Vector renames Str_Vector;
 
+   --  model.rs's WirelessCfg ([interfaces.<name>.wireless]); Options
+   --  flattened with Present flags (W4.5.9)
+   type Wireless_Cfg_T is record
+      Nwid                : Ada.Strings.Unbounded.Unbounded_String;
+      Wpakey_Present      : Boolean := False;
+      Wpakey              : Ada.Strings.Unbounded.Unbounded_String;
+      Wpakey_File_Present : Boolean := False;
+      Wpakey_File         : Ada.Strings.Unbounded.Unbounded_String;
+      Chan                : Interfaces.Unsigned_16 := 0;
+      Mode_Present        : Boolean := False;
+      Mode                : Ada.Strings.Unbounded.Unbounded_String;
+      Hostap              : Boolean := False;
+   end record;
+
    --  model.rs's InterfaceCfg (the fields ported adapters read so
-   --  far; grows with the iface adapter, W4.5.9)
+   --  far; W4.5.9 grows it to the full surface iface.rs consumes)
    type Iface_T is record
       Dhcp   : Boolean := False;
       Create : Boolean := False;
       Ips    : Str_Vector.Vector;   --  the configured addresses
+      Description_Present : Boolean := False;
+      Description         : Ada.Strings.Unbounded.Unbounded_String;
+      Mtu_Present : Boolean := False;
+      Mtu         : Interfaces.Unsigned_32 := 0;
+      --  model.rs up: Option<bool> (None = do not touch link state)
+      Up_Present : Boolean := False;
+      Up         : Boolean := False;
+      Strict     : Boolean := False;
+      --  Wireless (ieee80211) parameters ([interfaces.<name>.wireless])
+      Wireless_Present : Boolean := False;
+      Wireless         : Wireless_Cfg_T;
    end record;
 
    package Iface_Maps is new Ada.Containers.Indefinite_Ordered_Maps

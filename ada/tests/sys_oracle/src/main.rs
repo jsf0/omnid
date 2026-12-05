@@ -50,6 +50,9 @@ pub mod iked_adapter;    // VERBATIM adapters/iked.rs
 pub mod bgpd_adapter;    // VERBATIM adapters/bgpd.rs
 #[path = "../../../../src/adapters/wg.rs"]
 pub mod wg_adapter;      // VERBATIM adapters/wg.rs
+#[path = "../../../../src/adapters/iface.rs"]
+pub mod iface_adapter;   // VERBATIM adapters/iface.rs (W4.5.9; the
+                          // route suite keeps adapter_iface_stub.rs)
 
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -470,6 +473,8 @@ fn main() {
         bgpd_mode::run();
     } else if mode == "wg" {
         wg_mode::run();
+    } else if mode == "iface" {
+        iface_mode::run();
     } else {
         println!("unknown mode");
     }
@@ -3217,5 +3222,450 @@ mod wg_mode {
         println!("d.strict={}", serde_json::to_string(&dv).unwrap());
         let dv = wg::drift(&Config::empty(), &Config::empty());
         println!("d.emptywg={}", serde_json::to_string(&dv).unwrap());
+    }
+}
+
+mod iface_mode {
+    //  W4.5.9 — the iface differential (oracle side): the VERBATIM
+    //  src/adapters/iface.rs driven over seeded fixtures.  The Ada
+    //  harness (ada/w4_iface_test.adb) implements the IDENTICAL
+    //  case protocol — same seeds, same calls, same print formats.
+    //  Recorded liberty: parse_addr_prefix's plen '+'/leading-zero
+    //  forms (u8::from_str accepts them; the PROVED core's grammar
+    //  does not) are outside the corpus — a documented protocol
+    //  limit, the dhcpd/route precedent.
+    use crate::iface_adapter as ifc;
+    use crate::model::{resolve_wireless, Config, InterfaceCfg, WirelessCfg};
+    use crate::sys;
+    use std::path::{Path, PathBuf};
+
+    fn read(p: &Path) -> String {
+        std::fs::read_to_string(p).unwrap_or_default()
+    }
+
+    fn write(p: &Path, t: &str) {
+        std::fs::write(p, t).unwrap();
+    }
+
+    fn report(tag: &str, r: Result<(), String>) {
+        match r {
+            Ok(()) => println!("{}=ok", tag),
+            Err(e) => println!("{}=err:{}", tag, e),
+        }
+    }
+
+    fn icfg(addrs: &[&str]) -> InterfaceCfg {
+        let mut i = InterfaceCfg::default();
+        i.ips = addrs.iter().map(|s| s.to_string()).collect();
+        i
+    }
+
+    fn wcfg(
+        nwid: &str,
+        wpakey: Option<&str>,
+        wpakey_file: Option<&str>,
+        chan: u16,
+        mode: Option<&str>,
+        hostap: bool,
+    ) -> WirelessCfg {
+        WirelessCfg {
+            nwid: nwid.to_string(),
+            wpakey: wpakey.map(|s| s.to_string()),
+            wpakey_file: wpakey_file.map(|s| s.to_string()),
+            chan,
+            mode: mode.map(|s| s.to_string()),
+            hostap,
+        }
+    }
+
+    fn cfg_of(entries: Vec<(&str, InterfaceCfg)>) -> Config {
+        let mut c = Config::empty();
+        for (n, i) in entries {
+            c.interfaces.insert(n.to_string(), i);
+        }
+        c
+    }
+
+    pub fn run() {
+        let r: PathBuf = std::env::args().nth(2).expect("fixture root").into();
+        let art = r.join("artifacts");
+        std::fs::create_dir_all(&art).unwrap();
+        let sam = r.join("samples");
+        let ifd = r.join("ifaces");
+
+        let seed = |name: &str, text: &str| {
+            write(&ifd.join(format!("{}.txt", name)), text)
+        };
+        let hide = |name: &str| {
+            write(&ifd.join(format!("{}.HIDDEN", name)), "")
+        };
+        let unhide = |name: &str| {
+            let _ = std::fs::remove_file(ifd.join(format!("{}.HIDDEN", name)));
+        };
+        let flag = |op: &str| write(&r.join(format!("if-{}-fail", op)), "");
+        let unflag = |op: &str| {
+            let _ = std::fs::remove_file(r.join(format!("if-{}-fail", op)));
+        };
+        let art_path = |name: &str| art.join(format!("hostname.{}", name));
+        let art_del = |name: &str| {
+            let _ = std::fs::remove_file(art_path(name));
+        };
+        let artcat = |case: &str, name: &str| {
+            println!(
+                "a.{}.art={:?}",
+                case,
+                sys::read_file_or_default(&art_path(name))
+            );
+        };
+
+        //  ---- p.* : parse_ifconfig_output over the sample corpus
+        for case in [
+            "sample", "vio", "wlan", "nwidq", "nesc", "nwidqopen",
+            "nwidchan", "nwidcut", "ptp", "hostile", "crlf",
+            "noncontig", "zeromask", "mediaonly", "medianoval",
+            "chandrop", "mtuzero", "mtuover", "mtunone", "descempty",
+            "uponly", "wlan2",
+        ] {
+            println!(
+                "p.{}={:?}",
+                case,
+                ifc::parse_ifconfig_output(&read(
+                    &sam.join(format!("{}.txt", case))))
+            );
+        }
+        println!("p.empty={:?}", ifc::parse_ifconfig_output(""));
+
+        //  ---- h.* : state_line (hash_line + the artifact suffix)
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tinet 10.0.0.1 netmask 0xffffff00\n\tinet 10.0.0.2 netmask 0xffffff00\n");
+        seed("ax0", "ax0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST,AUTOCONF4> mtu 1500\n\tinet 45.1.2.3 netmask 0xfffffe00\n\tinet 45.9.8.7 netmask 0xfffffe00\n");
+        seed("ath0", "athn0: flags=8943<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tmedia: IEEE802.11 autoselect mode 11n hostap\n\tieee80211: nwid AP chan 6 wpakey\n");
+        art_del("em0");
+        println!("h.static={}", ifc::state_line("em0", &art).unwrap());
+        println!("h.auto={}", ifc::state_line("ax0", &art).unwrap());
+        println!("h.wlan={}", ifc::state_line("ath0", &art).unwrap());
+        write(&art_path("em0"), "inet 10.0.0.5/24\n");
+        println!("h.art={}", ifc::state_line("em0", &art).unwrap());
+        println!("h.miss={}", ifc::state_line("em8", &art).unwrap());
+        art_del("em0");
+
+        //  ---- g.* : generate_hostname (resolved configs only)
+        let gfull = wcfg("AP", Some("VeryLongPassword"), None, 6, Some("11n"), true);
+        println!("g.full={:?}", ifc::generate_hostname(&gfull));
+        let gplain = wcfg("x", Some("12345678"), None, 1, None, false);
+        println!("g.plain={:?}", ifc::generate_hostname(&gplain));
+        let gunres = wcfg("x", None, None, 1, None, false);
+        println!("g.unres={:?}", ifc::generate_hostname(&gunres));
+
+        //  ---- s.* : resolve_wireless (the secret resolver)
+        println!("s.literal={:?}", resolve_wireless(&gfull));
+        let sfile = wcfg("AP", None, Some("/var/omnid/secrets/omnid-if-wpakey"), 6, None, false);
+        println!("s.file={:?}", resolve_wireless(&sfile));
+        let sboth = wcfg("AP", Some("a1234567"), Some("/var/omnid/secrets/omnid-if-wpakey"), 6, None, false);
+        println!("s.both={:?}", resolve_wireless(&sboth));
+        let sneither = wcfg("AP", None, None, 6, None, false);
+        println!("s.neither={:?}", resolve_wireless(&sneither));
+        let sshort = wcfg("AP", None, Some("/var/omnid/secrets/omnid-if-short"), 6, None, false);
+        println!("s.short={:?}", resolve_wireless(&sshort));
+        let slong = wcfg("AP", None, Some("/var/omnid/secrets/omnid-if-long"), 6, None, false);
+        println!("s.long={:?}", resolve_wireless(&slong));
+        let sspace = wcfg("AP", None, Some("/var/omnid/secrets/omnid-if-space"), 6, None, false);
+        println!("s.space={:?}", resolve_wireless(&sspace));
+        let smiss = wcfg("AP", None, Some("/var/omnid/secrets/omnid-if-miss"), 6, None, false);
+        println!("s.miss={:?}", resolve_wireless(&smiss));
+        let sbad = wcfg("AP", None, Some("/etc/passwd"), 6, None, false);
+        println!("s.badpath={:?}", resolve_wireless(&sbad));
+
+        //  ---- val.* : validate (em9 is fixture-backed + HIDDEN)
+        report("val.ok", ifc::validate(&cfg_of(vec![("em0", icfg(&["192.168.1.1/24"]))])));
+        report("val.nocreate", ifc::validate(&cfg_of(vec![("em9", icfg(&["10.9.0.1/32"]))])));
+        let mut c9 = cfg_of(vec![("em9", icfg(&["10.9.0.1/32"]))]);
+        c9.interfaces.get_mut("em9").unwrap().create = true;
+        report("val.create", ifc::validate(&c9));
+
+        //  ---- a.* : apply (the diff-apply matrix)
+        let hdr = "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n";
+        let downhdr = "em0: flags=8802<BROADCAST,SIMPLEX,MULTICAST> mtu 1500\n";
+
+        seed("em0", hdr);
+        art_del("em0");
+        report("a.add", ifc::apply(
+            &cfg_of(vec![("em0", icfg(&["192.168.1.1/24"]))]),
+            &Config::empty(), &art));
+
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tinet 192.168.1.1 netmask 0xffffff00\n");
+        report("a.nochange", ifc::apply(
+            &cfg_of(vec![("em0", icfg(&["192.168.1.1/24"]))]),
+            &Config::empty(), &art));
+
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tinet 10.0.0.1 netmask 0xffffff00\n\tinet 192.168.1.1 netmask 0xffffff00\n");
+        report("a.rem", ifc::apply(
+            &cfg_of(vec![("em0", icfg(&["192.168.1.1/24"]))]),
+            &cfg_of(vec![("em0", icfg(&["10.0.0.1/24"]))]), &art));
+
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tinet 192.168.1.1 netmask 0xffffff00\n\tinet 10.9.9.9 netmask 0xffffff00\n");
+        let mut cstrict = cfg_of(vec![("em0", icfg(&["192.168.1.1/24"]))]);
+        cstrict.interfaces.get_mut("em0").unwrap().strict = true;
+        report("a.strict", ifc::apply(&cstrict, &Config::empty(), &art));
+        report("a.keep", ifc::apply(
+            &cfg_of(vec![("em0", icfg(&["192.168.1.1/24"]))]),
+            &Config::empty(), &art));
+
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tinet 192.168.1.1 netmask 0xfffffe00\n");
+        report("a.readd", ifc::apply(
+            &cfg_of(vec![("em0", icfg(&["192.168.1.1/24"]))]),
+            &Config::empty(), &art));
+
+        hide("em9");
+        let mut ccreate = cfg_of(vec![("em9", icfg(&["10.9.0.1/32"]))]);
+        ccreate.interfaces.get_mut("em9").unwrap().create = true;
+        report("a.create", ifc::apply(&ccreate, &Config::empty(), &art));
+
+        hide("em9");
+        flag("create");
+        report("a.createfail", ifc::apply(&ccreate, &Config::empty(), &art));
+        unflag("create");
+
+        report("a.nocreate", ifc::apply(
+            &cfg_of(vec![("em8", icfg(&["10.8.0.1/32"]))]),
+            &Config::empty(), &art));
+
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tinet 10.0.0.1 netmask 0xffffff00\n");
+        flag("deladdr");
+        report("a.delfail", ifc::apply(
+            &cfg_of(vec![("em0", icfg(&[]))]),
+            &cfg_of(vec![("em0", icfg(&["10.0.0.1/24"]))]), &art));
+        unflag("deladdr");
+
+        seed("em0", hdr);
+        flag("alias");
+        report("a.addfail", ifc::apply(
+            &cfg_of(vec![("em0", icfg(&["192.168.1.1/24"]))]),
+            &Config::empty(), &art));
+        unflag("alias");
+
+        seed("em0", hdr);
+        let mut cmtu = cfg_of(vec![("em0", icfg(&[]))]);
+        cmtu.interfaces.get_mut("em0").unwrap().mtu = Some(8000);
+        report("a.mtu", ifc::apply(&cmtu, &Config::empty(), &art));
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 8000\n");
+        report("a.mtusame", ifc::apply(&cmtu, &Config::empty(), &art));
+
+        seed("em0", hdr);
+        let mut cdesc = cfg_of(vec![("em0", icfg(&[]))]);
+        cdesc.interfaces.get_mut("em0").unwrap().description = Some("edge link".to_string());
+        report("a.desc", ifc::apply(&cdesc, &Config::empty(), &art));
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tdescription: edge link\n");
+        report("a.descsame", ifc::apply(&cdesc, &Config::empty(), &art));
+
+        seed("em0", downhdr);
+        let mut cup = cfg_of(vec![("em0", icfg(&[]))]);
+        cup.interfaces.get_mut("em0").unwrap().up = Some(true);
+        report("a.up", ifc::apply(&cup, &Config::empty(), &art));
+        seed("em0", hdr);
+        let mut cdown = cfg_of(vec![("em0", icfg(&[]))]);
+        cdown.interfaces.get_mut("em0").unwrap().up = Some(false);
+        report("a.down", ifc::apply(&cdown, &Config::empty(), &art));
+        seed("em0", hdr);
+        report("a.upnone", ifc::apply(
+            &cfg_of(vec![("em0", icfg(&[]))]), &Config::empty(), &art));
+        seed("em0", hdr);
+        report("a.upok", ifc::apply(&cup, &Config::empty(), &art));
+
+        seed("em0", hdr);
+        let mut cdhcp = cfg_of(vec![("em0", icfg(&[]))]);
+        cdhcp.interfaces.get_mut("em0").unwrap().dhcp = true;
+        report("a.dhcparm", ifc::apply(&cdhcp, &Config::empty(), &art));
+
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST,AUTOCONF4> mtu 1500\n");
+        report("a.dhcpdis", ifc::apply(
+            &cfg_of(vec![("em0", icfg(&[]))]),
+            &cfg_of(vec![("em0", {
+                let mut i = icfg(&[]); i.dhcp = true; i
+            })]), &art));
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST,AUTOCONF4> mtu 1500\n");
+        report("a.dhcpkeep", ifc::apply(
+            &cfg_of(vec![("em0", icfg(&[]))]), &Config::empty(), &art));
+
+        //  wireless block
+        let mut iwl = icfg(&[]);
+        iwl.wireless = Some(wcfg("AP", Some("12345678"), None, 6, None, false));
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tieee80211: nwid other chan 1 wpakey\n");
+        art_del("em0");
+        report("a.wlanapply", ifc::apply(
+            &cfg_of(vec![("em0", iwl.clone())]), &Config::empty(), &art));
+        artcat("wlanapply", "em0");
+
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tieee80211: nwid AP chan 6 wpakey\n");
+        let wok = wcfg("AP", Some("12345678"), None, 6, None, false);
+        write(&art_path("em0"),
+              &ifc::generate_hostname(&resolve_wireless(&wok).unwrap()).unwrap());
+        report("a.wlansame", ifc::apply(
+            &cfg_of(vec![("em0", iwl.clone())]), &Config::empty(), &art));
+        artcat("wlansame", "em0");
+
+        seed("em0", hdr);
+        art_del("em0");
+        report("a.wlannonradio", ifc::apply(
+            &cfg_of(vec![("em0", iwl.clone())]), &Config::empty(), &art));
+        artcat("wlannonradio", "em0");
+
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tieee80211: nwid other chan 1 wpakey\n");
+        art_del("em0");
+        flag("wlanapply");
+        report("a.wlanfail", ifc::apply(
+            &cfg_of(vec![("em0", iwl.clone())]), &Config::empty(), &art));
+        unflag("wlanapply");
+
+        let mut ioldwl = icfg(&[]);
+        ioldwl.wireless = Some(wcfg("AP", Some("12345678"), None, 6, None, false));
+        seed("em0", hdr);
+        write(&art_path("em0"), "stale bytes\n");
+        report("a.wlanteardown", ifc::apply(
+            &cfg_of(vec![("em0", icfg(&[]))]),
+            &cfg_of(vec![("em0", ioldwl.clone())]), &art));
+        artcat("wlanteardown", "em0");
+
+        //  leaving-config block
+        seed("lo9", "lo9: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 32768\n");
+        let mut iold9 = icfg(&["10.1.0.1/32"]);
+        iold9.create = true;
+        report("a.leavecreate", ifc::apply(
+            &Config::empty(), &cfg_of(vec![("lo9", iold9)]), &art));
+
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST,AUTOCONF4> mtu 1500\n\tinet 10.0.0.1 netmask 0xffffff00\n");
+        let mut ioldkeep = icfg(&["10.0.0.1/24"]);
+        ioldkeep.dhcp = true;
+        report("a.leavekeep", ifc::apply(
+            &Config::empty(), &cfg_of(vec![("em0", ioldkeep)]), &art));
+
+        report("a.leavegone", ifc::apply(
+            &Config::empty(), &cfg_of(vec![("em7", icfg(&["10.7.0.1/32"]))]), &art));
+
+        seed("em0", hdr);
+        write(&art_path("em0"), "stale bytes\n");
+        report("a.leavewlan", ifc::apply(
+            &Config::empty(), &cfg_of(vec![("em0", ioldwl.clone())]), &art));
+        artcat("leavewlan", "em0");
+
+        seed("em0", hdr);
+        seed("eth5", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n");
+        report("a.order", ifc::apply(
+            &cfg_of(vec![("eth5", icfg(&["10.0.0.2/24"])), ("em0", icfg(&["10.0.0.1/24"]))]),
+            &Config::empty(), &art));
+
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tinet 10.0.0.1 netmask 0xffffff00\n");
+        seed("eth5", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tinet 10.0.0.2 netmask 0xffffff00\n");
+        report("a.leaveorder", ifc::apply(
+            &Config::empty(),
+            &cfg_of(vec![("eth5", icfg(&["10.0.0.2/24"])), ("em0", icfg(&["10.0.0.1/24"]))]),
+            &art));
+
+        //  ---- v.* : verify
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tinet 192.168.1.1 netmask 0xffffff00\n");
+        report("v.ok", ifc::verify(&cfg_of(vec![("em0", icfg(&["192.168.1.1/24"]))]), &art));
+
+        seed("em0", hdr);
+        report("v.missaddr", ifc::verify(
+            &cfg_of(vec![("em0", icfg(&["192.168.1.1/24"]))]), &art));
+
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tinet 192.168.1.1 netmask 0xffffff00\n\tinet 10.9.9.9 netmask 0xffffff00\n");
+        let mut vstrict = cfg_of(vec![("em0", icfg(&["192.168.1.1/24"]))]);
+        vstrict.interfaces.get_mut("em0").unwrap().strict = true;
+        report("v.strict", ifc::verify(&vstrict, &art));
+
+        seed("em0", hdr);
+        report("v.mtu", ifc::verify(&cmtu, &art));
+
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tdescription: old text\n");
+        report("v.desc", ifc::verify(&cdesc, &art));
+
+        seed("em0", downhdr);
+        report("v.linkup", ifc::verify(&cup, &art));
+
+        seed("em0", hdr);
+        report("v.linkdown", ifc::verify(&cdown, &art));
+
+        seed("em0", hdr);
+        report("v.dhcp", ifc::verify(&cdhcp, &art));
+
+        let mut vwl = icfg(&[]);
+        vwl.wireless = Some(wcfg("AP", Some("12345678"), None, 6, Some("11n"), true));
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tieee80211: nwid AP chan 6 wpakey\n");
+        write(&art_path("em0"), "wrong artifact\n");
+        report("v.wlanart", ifc::verify(&cfg_of(vec![("em0", vwl.clone())]), &art));
+
+        write(&art_path("em0"),
+              &ifc::generate_hostname(&resolve_wireless(&vwl.wireless.clone().unwrap()).unwrap()).unwrap());
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tieee80211: nwid other chan 1 wpakey\n");
+        report("v.wlanstate", ifc::verify(&cfg_of(vec![("em0", vwl.clone())]), &art));
+
+        report("v.gone", ifc::verify(&cfg_of(vec![("em8", icfg(&["10.8.0.1/32"]))]), &art));
+
+        let mut vfile = icfg(&[]);
+        vfile.wireless = Some(wcfg("AP", None, Some("/var/omnid/secrets/omnid-if-miss"), 6, None, false));
+        seed("em0", hdr);
+        art_del("em0");
+        report("v.wlanfile", ifc::verify(&cfg_of(vec![("em0", vfile.clone())]), &art));
+
+        //  ---- d.* : drift
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tinet 192.168.1.1 netmask 0xffffff00\n");
+        println!("d.ok={}", serde_json::to_string(&ifc::drift(
+            &cfg_of(vec![("em0", icfg(&["192.168.1.1/24"]))]),
+            &Config::empty(), &art)).unwrap());
+
+        println!("d.iferr={}", serde_json::to_string(&ifc::drift(
+            &cfg_of(vec![("em8", icfg(&["10.8.0.1/32"]))]),
+            &Config::empty(), &art)).unwrap());
+
+        seed("em0", hdr);
+        println!("d.missaddr={}", serde_json::to_string(&ifc::drift(
+            &cfg_of(vec![("em0", icfg(&["192.168.1.1/24", "10.0.0.1/24"]))]),
+            &Config::empty(), &art)).unwrap());
+
+        println!("d.mtumismatch={}", serde_json::to_string(&ifc::drift(
+            &cmtu, &Config::empty(), &art)).unwrap());
+
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tdescription: old text\n");
+        println!("d.desco={}", serde_json::to_string(&ifc::drift(
+            &cdesc, &Config::empty(), &art)).unwrap());
+
+        seed("em0", hdr);
+        println!("d.combo={}", serde_json::to_string(&ifc::drift(
+            &cfg_of(vec![("em0", {
+                let mut i = icfg(&["192.168.1.1/24", "10.0.0.1/24"]);
+                i.mtu = Some(8000);
+                i
+            })]), &Config::empty(), &art)).unwrap());
+
+        println!("d.dhcp={}", serde_json::to_string(&ifc::drift(
+            &cdhcp, &Config::empty(), &art)).unwrap());
+
+        let dwl = cfg_of(vec![("em0", vwl.clone())]);
+        write(&art_path("em0"), "wrong artifact\n");
+        println!("d.wlandrift={}", serde_json::to_string(&ifc::drift(
+            &dwl, &Config::empty(), &art)).unwrap());
+
+        write(&art_path("em0"),
+              &ifc::generate_hostname(&resolve_wireless(&vwl.wireless.clone().unwrap()).unwrap()).unwrap());
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tieee80211: nwid other chan 1 wpakey\n");
+        println!("d.wlanstate={}", serde_json::to_string(&ifc::drift(
+            &dwl, &Config::empty(), &art)).unwrap());
+
+        println!("d.wlansecret={}", serde_json::to_string(&ifc::drift(
+            &cfg_of(vec![("em0", vfile.clone())]),
+            &Config::empty(), &art)).unwrap());
+
+        let dold = cfg_of(vec![("em0", ioldwl.clone())]);
+        write(&art_path("em0"), "stale bytes\n");
+        println!("d.torn={}", serde_json::to_string(&ifc::drift(
+            &cfg_of(vec![("em0", icfg(&[]))]), &dold, &art)).unwrap());
+
+        seed("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tieee80211: nwid AP chan 6 wpakey\n");
+        write(&art_path("em0"),
+              &ifc::generate_hostname(&resolve_wireless(&vwl.wireless.clone().unwrap()).unwrap()).unwrap());
+        println!("d.cleanart={}", serde_json::to_string(&ifc::drift(
+            &dwl, &Config::empty(), &art)).unwrap());
+
+        unhide("em9");
     }
 }

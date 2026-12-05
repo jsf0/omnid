@@ -341,7 +341,8 @@ procedure W4_Route_Test is
          end loop;
       end if;
       R.Interfaces.Insert (Name,
-        (Dhcp => False, Create => Create, Ips => V));
+        (Dhcp => False, Create => Create, Ips => V,
+         others => <>));   --  W4.5.9 grew Iface_T; defaults = old
       return R;
    end Add_Iface;
 

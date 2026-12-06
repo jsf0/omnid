@@ -2,7 +2,46 @@
 
 ## PICKUP — start here in a new session (update this block first)
 
-**W4.6.1 event + diff LANDED (2026-12-06, HEAD):** first slice of the
+**W4.7a TOML front-end DECISION + RENDER LANDED (2026-12-06):** the
+open question 1 DECISION is recorded below (§8): option (a) — a
+hand-written, differential-pinned TOML front end in plain Ada,
+unproven, trust boundary at the already-proved semantic layer.
+First half landed: **the render direction** — `ada/src/omnid-toml.
+ad[sb]`, `Render/Normalize (Cfg.Config_T)`, reproducing toml
+0.8.23's `to_string_pretty` BYTE FOR BYTE over Cfg.Config_T.
+Differential LIVE on r1: `ada/tests/run_toml.sh` → PASS 1022
+lines (34 corpus cases: rescue/empty/maximal/nosections/
+singletons, 24 quoting-tree strings, 7 quoted-key tables, the
+escapes batch; all 16 OTHER suites green at HEAD).  The corpus is
+RECORD-built on both sides (oracle mode "toml" in sys_oracle/
+src/toml_mode.rs, harness ada/w4_toml_test.adb) — no parsing
+involved.  Probe-pinned format rules are documented in the
+omnid-toml.adb header (string-quoting decision tree incl. the
+leading-LF multiline form, tab-raw-in-literal/tab-escaped-in-basic,
+''' for triple-dq+apostrophe content, empty-Vec-of-structs as
+`peers = []` vs empty-maps as bare table headers, 4-space multiline
+arrays with trailing commas, struct-declaration order, Options
+omitted via *_Present flags, blank line between blocks never
+trailing).  DEVELOPMENT SHORTCUT (reusable): the TOML differential
+is PURE TEXT — developed on the host GNAT 13 against a Linux probe
+crate mounting the verbatim model.rs (stubs for sys::read_regfile/
+privsep validators), then confirmed on r1; sys_oracle itself does
+NOT build on Linux (watcher.rs kqueue).  KNOWN GAPS for W4.7b (the
+parse direction, next): (1) Cfg.Dhcpd lease fields are U32 but
+model.rs has u64 — widen or record the limit when parse lands;
+(2) Cfg.Empty_Config does NOT seed the serde management defaults
+(ports=[22], nets=[0.0.0.0/0, ::/0]) that model.rs Config::empty()
+carries — the toml harness seeds them locally (Empty_Defaults);
+when parse lands, the DEFAULT layer belongs there; (3) the u64
+lease/float/datetime error texts and the full TOML 1.0 value
+grammar recognizer (dates, hex, multiline, mixed arrays) are
+probe-pinned in scratch but NOT yet implemented — the parse
+corpus + error-format parity is the W4.7b work.  NEXT: **W4.7b
+Omnid.Toml.Parse** (text → Cfg with byte-parity error texts),
+then txn.rs (W4.6.2), then the two daemon mains, then the
+live-deploy verification.
+
+**W4.6.1 event + diff LANDED (2026-12-06):** first slice of the
 W4.6 wiring.  src/diff.rs -> ada/src/omnid-diff.ad[sb] (the LCS
 unified diff, deletion-first tie-break `dp[i+1][j] >= dp[i][j+1]`
 ported exactly; RECORDED DIVERGENCE: fixed (Max_Lines+1)^2 DP
@@ -792,11 +831,54 @@ makes the swap incremental.
 
 ## 8. Open questions (decide before the dependent workstream)
 
-1. **TOML front end (blocks W4.7):** (a) unproven Ada TOML parser (hand
-   or ported) with the validator proved, vs (b) write a proven
-   TOML-subset parser in SPARK (Silver is cheap now that Redact
-   established the string-handling idioms; Gold = formalizing the TOML
-   ABNF). Lean (a) first, (b) if the parser misbehaves in practice.
+1. **TOML front end (blocks W4.7):** **DECIDED (2026-12-06): option
+   (a) — a hand-written, differential-pinned TOML front end in plain
+   Ada inside the W4 shell (`ada/src/omnid-toml.ad[sb]`),
+   unproven, with the trust boundary at the ALREADY-PROVED semantic
+   layer (model::check / the nine Omnid.Valid validators, which run
+   in-language since v1.2.0).  Evidence (live probes of toml 0.8.23
+   = toml_edit 0.22.27, the exact Cargo.lock versions):
+   - The consumed surface is two functions: `Config::parse` (=
+     `toml::from_str`) and `Config::normalized` / rescue_blob (=
+     `toml::to_string_pretty` on a Config).  serde silently DROPS
+     unknown keys (no deny_unknown_fields), so the parse direction
+     must accept the FULL TOML 1.0 value grammar (dates, floats,
+     hex/oct/bin ints, multiline strings, mixed arrays — all
+     probe-accepted) and map only the ~90 known fields.
+   - A SPARK Gold of that grammar would formalize the TOML ABNF —
+     a multi-month project whose only payoff over the differential
+     would be for inputs that ALREADY fail the proved validators.
+     Today's Rust daemon trusts an unproven toml crate for exactly
+     this; v2.0 keeps the identical trust boundary (front end
+     unproven, semantics proved).
+   - Byte-parity is pinned by differential: both directions are
+     PURE TEXT (no syscalls), so the differential runs on the host
+     GNAT as well as r1.  The error Display format ("TOML parse
+     error at line L, column C / snippet / caret / message") is
+     fully mechanical and probe-pinned for every class the corpus
+     exercises (duplicate keys per context, wrong-type-on-known-
+     field incl. serde's "invalid type: integer \`5\`, expected a
+     boolean" wording and u16/u32/u64 range messages, escape
+     errors, unterminated constructs, trailing garbage).
+   - The render direction (to_string_pretty) rules are
+     probe-pinned: struct fields in declaration order, scalars
+     before sub-tables; BTreeMap keys sorted; empty tables still
+     emitted; Option=None omitted, *_Present flags drive this;
+     arrays inline when 0-1 elements, multiline with 4-space indent
+     + trailing comma when >1; array-of-tables as [[wireguard.
+     <n>.peers]] etc.; string quoting tree: control chars (incl.
+     tab!) force basic with \t/\uXXXX (UPPERCASE hex) escapes,
+     newline content forces multiline basic with the leading-LF
+     form, both-quote-kinds content goes single-line """..."""
+     (or leading-LF when a newline is also present), quote-only
+     content goes literal '...', plain/apostrophe-only goes
+     basic "..." — keys use the same tree (bare [A-Za-z0-9_-]+
+     non-empty).
+   Escape hatch kept open: if the parser misbehaves in practice,
+   (b) (SPARK Silver subset parser) remains the recorded fallback;
+   the parser is written SPARK-friendly (scanner state, no
+   aliasing) so a Silver graduation would not be a rewrite.
+
 2. **Control interface protocol (blocks W5):** fixed text grammar vs
    JSON. Lean text (less to prove, friendlier for `omnid log` parsing).
 3. **TLS on the interface:** defer unless remote-TCP-without-ssh is a

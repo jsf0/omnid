@@ -495,6 +495,8 @@ fn main() {
         registry_mode::run();
     } else if mode == "event" {
         event_mode::run();
+    } else if mode == "toml" {
+        toml_mode::run();
     } else {
         println!("unknown mode");
     }
@@ -3978,6 +3980,8 @@ mod registry_mode {
         println!("r.prune={:?}", left);
     }
 }
+
+mod toml_mode;   // W4.7a — the TOML render differential (toml_mode.rs)
 
 mod event_mode {
     //  W4.6.1 — the event + diff differential (oracle side): the

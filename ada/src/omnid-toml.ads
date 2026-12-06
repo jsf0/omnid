@@ -1,0 +1,30 @@
+--  Omnid.Toml — the W4.7a TOML front end (RENDER direction).
+--
+--  DECIDED 2026-12-06 (SPARK-PORT-PLAN.md open question 1): a
+--  hand-written, differential-pinned TOML front end in plain Ada
+--  (unproven shell), trust boundary at the PROVED semantic layer
+--  (model::check / Omnid.Valid).  This half reproduces toml 0.8.23's
+--  to_string_pretty (toml_edit 0.22.27's pretty encoder) BYTE FOR
+--  BYTE over Cfg.Config_T — the Config::normalized() / rescue_blob
+--  parity that txn.rs's diff, deploy and audit paths require.
+--
+--  Every format rule below was probe-pinned against the verbatim
+--  Rust oracle (ada/tests/sys_oracle, mode "toml"); the corpus in
+--  w4_toml_test.adb re-derives the same cases and the differential
+--  (run_toml.sh) keeps them byte-identical.
+--
+--  The parse direction (toml::from_str parity incl. error texts) is
+--  W4.7b and lands in this same package.
+with Omnid.Cfg;
+
+package Omnid.Toml is
+
+   --  model.rs Config::normalized(): toml::to_string_pretty on the
+   --  config record.  Deterministic: struct fields in declaration
+   --  order, maps sorted (BTreeMap parity), Options omitted.
+   function Render (C : Cfg.Config_T) return String;
+
+   --  naming parity with model.rs (normalized())
+   function Normalize (C : Cfg.Config_T) return String renames Render;
+
+end Omnid.Toml;

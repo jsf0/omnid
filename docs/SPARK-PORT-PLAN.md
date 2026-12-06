@@ -2,17 +2,37 @@
 
 ## PICKUP — start here in a new session (update this block first)
 
-**W4.5.10 pf + registry IN FLIGHT (2026-12-05, this session):**
-porting src/pf.rs (183 LOC, the fourth adapter) to ada/src/
-omnid-pf.ad[sb] + w4_pf_test.adb + run_pf.sh, and src/adapters/
-mod.rs (255 LOC, the registry/composition) to ada/src/
-omnid-registry.ad[sb] + w4_registry_test.adb + run_registry.sh.
-Oracle: pf.rs mounted VERBATIM top-level; mod.rs mounted VERBATIM
-via #[path] as `crate::registry` (its pub-mod children resolve
-against the real src/adapters/ — adapters' internal
-crate::adapters::iface keeps the established STUB).  Cfg grows
-Management + Firewall.  Root scrub: run_registry.sh sed-replaces
-both roots (the resolver precedent) for any raw-path prints.
+**W4.5.10a pf LANDED (2026-12-05, HEAD acf368c):** src/pf.rs
+(183 LOC) -> ada/src/omnid-pf.ad[sb]; differential on r1: PASS
+24/24; all 13 prior suites green.  Cfg grew Management +
+Firewall.  **REMAINING: the mod.rs REGISTRY (255 LOC) — the
+composition.**  Design (worked out, ready to execute): oracle
+mounts mod.rs VERBATIM via `#[path = "../../../../src/adapters/
+mod.rs"] pub mod registry;` — its pub-mod children then resolve
+against the REAL src/adapters/ (the adapters' internal
+crate::adapters::iface keeps the established stub, so the
+Ada-side Iface_State seam keeps the W4_ROUTE_ROOT "addr " shape);
+mount pf.rs top-level (DONE).  Ada: ada/src/omnid-registry.ad[sb]
+— Store_Paths_T record (11 paths, mod.rs:241) + an Ops_Bundle
+record of ~25 anonymous-access seams threaded to every adapter
+(Sysctl Show/Set; iface's 11; wg's 6 incl. Tmp; route Rg/Ra/Rd/
+Iface_State; resolver Show/Running/Deploy; unbound + dhcpd
+Test/Running/Stop/Start; bgpd Test/Running/Stop/Start/Reload/
+Neighbor_Reset; iked Test/Running/Show/Deploy/Stop/Start/Reload;
+pf Validate/Load/Rules/Info) — functions Apply (the dependency
+order: sysctl, iface, wg, route, pf, dhcpd, unbound, bgpd, iked,
+resolver), Validate (all validators + pf generate+validate, txn
+id "validate00"), Verify, Prune_Txn_Archives (real dir ops; the
+pf-/dhcpd-/unbound- t<hex>.conf shape vs decoys), Universe
+(union+sort of ifaces/wgs/prefixes), Hash_Universe_Preimage
+("pf={}" line + if/wg/rt lines + the six singleton state lines),
+Combined_Hash, Drift_Report (json! of the 9 adapters — serde
+SORTED keys).  Driver run_registry.sh: sed-replace both roots
+(the resolver precedent) since a.deploy prints a raw path.
+Harness: w4_registry_test.adb with per-package callbacks reusing
+the prior harness shapes; registry_mode in main.rs drives
+apply/applyerr (short-circuit order proof)/validate/verify/
+universe/hashpre/hash/drift/prune over fixture-backed state.
 
 **W4.5.9 iface LANDED (2026-12-04, HEAD):** all NINE adapters are
 now ported.  src/adapters/iface.rs (858 LOC) -> ada/src/

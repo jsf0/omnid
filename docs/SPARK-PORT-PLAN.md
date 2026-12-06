@@ -2,6 +2,35 @@
 
 ## PICKUP — start here in a new session (update this block first)
 
+**W4.6.1 event + diff LANDED (2026-12-06, HEAD):** first slice of the
+W4.6 wiring.  src/diff.rs -> ada/src/omnid-diff.ad[sb] (the LCS
+unified diff, deletion-first tie-break `dp[i+1][j] >= dp[i][j+1]`
+ported exactly; RECORDED DIVERGENCE: fixed (Max_Lines+1)^2 DP
+table, Max_Lines = 256 — inputs over 256 lines rejected vs the
+unbounded Rust).  src/event.rs (338 LOC) -> ada/src/omnid-event.
+ad[sb]: Sev (as_str/syslog_level/from_name total + the From_Name_Ok
+Option probe), emit (sorted-key JSONL data,ev,msg,sev,ts via
+append_rotated, then the "EV=<token> <msg> [k=v ...]" syslog
+mirror with compact_data; unwritable log never fails the commit —
+complain once per process), append_rotated (mkdir parent, the
+.(keep-1)->.keep shift then base->.1 at 1 MiB keep 5), compact_data
+(k=v; strings raw, others by JSON literal; empty/null dropped;
+spaces quoted), tail (last N newest last, min-sev filter,
+raw/rendered, absent/non-regular reads EMPTY — v1.0.2), rfc3339
+(Hinnant civil_from_days).  The log path via OMNID_EVENT_LOG at
+elaboration + Set_Log_Path for the harness; ts masked IN-MODE
+(identical both sides).  Differential on r1: PASS parity [event]
+(39 lines — rfc KATs, sev matrix, six emit variants, the syslog
+mirror grep of /var/log/messages, the rotation shift with sizes
++first-lines, the six-case tail matrix, seven diff cases), stable
+across reruns; ALL SIXTEEN suites green at HEAD.  HARNESS PITFALL
+(general Ada, now a skill lesson): a cursor initialized from a
+FUNCTION-RESULT temporary (`C : Cursor := First (F (X))`) iterates
+a container finalized before the body runs — empty on GNAT 16;
+hoist `Sv : constant V := F (X);` first.  NEXT: the **TOML front
+end decision** (row 7 / open questions below) unblocks txn.rs,
+then the two daemon mains, then the live-deploy verification.
+
 **W4.5.10 LANDED COMPLETE (2026-12-06, HEAD):** the W4 SHELL IS
 DONE — all ten adapters + the registry.  W4.5.10b: src/adapters/
 mod.rs (255 LOC, the composition) -> ada/src/omnid-registry.ad[sb]

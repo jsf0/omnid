@@ -62,6 +62,11 @@ pub mod registry;        // VERBATIM adapters/mod.rs (W4.5.10b — the
                           // against the REAL src/adapters/, and their
                           // internal crate::adapters::iface keeps the
                           // established fixture stub)
+#[path = "../../../../src/event.rs"]
+pub mod event_adapter;   // VERBATIM event.rs (W4.6.1 — the 3am log;
+                          // "event" is the watcher suite's stub)
+#[path = "../../../../src/diff.rs"]
+pub mod diff;            // VERBATIM diff.rs (W4.6.1 — the LCS diff)
 
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -488,6 +493,8 @@ fn main() {
         pf_mode::run();
     } else if mode == "registry" {
         registry_mode::run();
+    } else if mode == "event" {
+        event_mode::run();
     } else {
         println!("unknown mode");
     }
@@ -3969,5 +3976,152 @@ mod registry_mode {
             .collect();
         left.sort();
         println!("r.prune={:?}", left);
+    }
+}
+
+mod event_mode {
+    //  W4.6.1 — the event + diff differential (oracle side): the
+    //  VERBATIM src/event.rs and src/diff.rs over per-side
+    //  fixture logs (OMNID_EVENT_LOG).  The ts values are masked
+    //  IN-MODE (identical masking both sides); the syslog mirror
+    //  case greps /var/log/messages (the sys-suite precedent).
+    use crate::diff;
+    use crate::event_adapter as event;
+    use crate::event_adapter::Sev;
+    use serde_json::json;
+    use std::path::{Path, PathBuf};
+
+    fn root() -> PathBuf {
+        std::env::args().nth(2).expect("fixture root").into()
+    }
+
+    fn write(p: &Path, t: &str) {
+        std::fs::write(p, t).unwrap();
+    }
+
+    fn mask(line: &str) -> String {
+        match line.find("\"ts\":\"") {
+            None => line.to_string(),
+            Some(i) => {
+                let rest = &line[i + 6..];
+                match rest.find('"') {
+                    Some(j) => format!("{}TS{}", &line[..i + 6], &rest[j..]),
+                    None => line.to_string(),
+                }
+            }
+        }
+    }
+
+    fn dump(tag: &str, path: &Path) {
+        for line in std::fs::read_to_string(path).unwrap_or_default().lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            println!("{}.log={}", tag, mask(line));
+        }
+    }
+
+    pub fn run() {
+        let r = root();
+        let logdir = r.join("log");
+        std::fs::create_dir_all(&logdir).unwrap();
+        let evlog = logdir.join("events.jsonl");
+
+        //  ---- rfc.* : the published known answers
+        println!("rfc.k0={}", event::rfc3339(0));
+        println!("rfc.k1={}", event::rfc3339(1794281090));
+        println!("rfc.k2={}", event::rfc3339(1709208000));
+        println!("rfc.k3={}", event::rfc3339(1735689600));
+
+        //  ---- sev.* : the matrix
+        println!("sev.debug={}/{}", Sev::Debug.as_str(), Sev::Debug.syslog_level());
+        println!("sev.info={}/{}", Sev::Info.as_str(), Sev::Info.syslog_level());
+        println!("sev.note={}/{}", Sev::Note.as_str(), Sev::Note.syslog_level());
+        println!("sev.warn={}/{}", Sev::Warn.as_str(), Sev::Warn.syslog_level());
+        println!("sev.err={}/{}", Sev::Err.as_str(), Sev::Err.syslog_level());
+        println!("sev.crit={}/{}", Sev::Crit.as_str(), Sev::Crit.syslog_level());
+        println!("sev.bogus={}",
+            match Sev::from_name("bogus") {
+                Some(_) => "some",
+                None => "none",
+            });
+
+        //  ---- e.* : emit variants (compact_data coverage)
+        event::emit(Sev::Note, "W46TEST1", "str val case", json!({"key": "val"}));
+        event::emit(Sev::Info, "W46TEST2", "num case", json!({"seq": 7}));
+        event::emit(Sev::Warn, "W46TEST3", "null and empty", json!({"a": null, "b": "", "c": "x"}));
+        event::emit(Sev::Err, "W46TEST4", "spaces quoted", json!({"k": "a b", "d": 12}));
+        event::emit(Sev::Crit, "W46TEST5", "empty object", json!({}));
+        event::emit(Sev::Debug, "W46TEST6", "not an object", json!([1, 2]));
+        dump("e", &evlog);
+
+        //  ---- e.syslog : the mirror line reaches the system log
+        event::emit(Sev::Note, "W46TEST7", "mirror ok", json!({"seq": 9}));
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let found = std::fs::read_to_string("/var/log/messages")
+            .map(|m| m.contains("EV=W46TEST7 mirror ok seq=9"))
+            .unwrap_or(false);
+        println!("e.syslog={}", if found { "yes" } else { "no" });
+
+        //  ---- rot.* : the 1 MiB rotation, keep 5
+        for f in ["events.jsonl", "events.jsonl.1", "events.jsonl.2",
+                  "events.jsonl.3", "events.jsonl.4", "events.jsonl.5"] {
+            let _ = std::fs::remove_file(logdir.join(f));
+        }
+        let pad = "x".repeat(1000);
+        let mut big = String::new();
+        for i in 0..1100 {
+            big.push_str(&format!("{{\"seq\":{},\"pad\":\"{}\"}}\n", i, pad));
+        }
+        write(&evlog, &big);
+        write(&logdir.join("events.jsonl.1"), "{\"old\":1}\n");
+        write(&logdir.join("events.jsonl.2"), "{\"old\":2}\n");
+        event::emit(Sev::Info, "W46ROT", "rotation", json!({"n": 1}));
+        let mut names: Vec<String> = std::fs::read_dir(&logdir)
+            .unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        for n in &names {
+            let p = logdir.join(n);
+            let sz = std::fs::metadata(&p).unwrap().len();
+            println!("rot.file={} size={}", n, sz);
+        }
+        for gen in ["events.jsonl.1", "events.jsonl.2", "events.jsonl.3"] {
+            let first = std::fs::read_to_string(logdir.join(gen))
+                .unwrap_or_default().lines().next()
+                .unwrap_or("").to_string();
+            println!("rot.{}.first={}", gen, first);
+        }
+        dump("rot.live", &evlog);
+
+        //  ---- t.* : tail over a seeded log
+        let tp = logdir.join("tail.jsonl");
+        std::env::set_var("OMNID_EVENT_LOG", &tp);
+        write(&tp, concat!(
+            "{\"data\":{\"seq\":1},\"ev\":\"A\",\"msg\":\"first\",\"sev\":\"note\",\"ts\":\"2026-01-01T00:00:00Z\"}\n",
+            "{\"data\":{},\"ev\":\"B\",\"msg\":\"second\",\"sev\":\"info\",\"ts\":\"2026-01-01T00:00:01Z\"}\n",
+            "{\"ts\": \"t\", \"sev\": \"note\"\n",
+            "\n",
+            "{\"data\":{\"k\":\"v v\",\"n\":null},\"ev\":\"C\",\"msg\":\"third\",\"sev\":\"warn\",\"ts\":\"2026-01-01T00:00:02Z\"}\n",
+            "{\"data\":{\"x\":\"\"},\"ev\":\"D\",\"msg\":\"fourth\",\"sev\":\"crit\",\"ts\":\"2026-01-01T00:00:03Z\"}\n",
+        ));
+        println!("t.all={:?}", event::tail(10, None, false).unwrap());
+        println!("t.warn={:?}", event::tail(10, Some(Sev::Warn), false).unwrap());
+        println!("t.raw={:?}", event::tail(10, None, true).unwrap());
+        println!("t.two={:?}", event::tail(2, None, false).unwrap());
+        println!("t.zero={:?}", event::tail(0, None, false).unwrap());
+        std::env::set_var("OMNID_EVENT_LOG", logdir.join("missing.jsonl"));
+        println!("t.absent={:?}", event::tail(10, None, false).unwrap());
+        std::env::set_var("OMNID_EVENT_LOG", &evlog);
+
+        //  ---- dif.* : the LCS diff
+        println!("dif.remadd={:?}", diff::unified("a\nb\nc\n", "a\nc\nd\n"));
+        println!("dif.same={:?}", diff::unified("x\n", "x\n"));
+        println!("dif.aempty={:?}", diff::unified("", "a\nb\n"));
+        println!("dif.bempty={:?}", diff::unified("a\nb\n", ""));
+        println!("dif.tie={:?}", diff::unified("a\nx\nb\n", "a\ny\nb\n"));
+        println!("dif.crlf={:?}", diff::unified("a\r\nb\r\n", "a\r\nc\r\n"));
+        println!("dif.multi={:?}", diff::unified("l1\nl2\nl3\nl4\nl5\n", "l1\nl9\nl3\nl4\nl5\n"));
     }
 }

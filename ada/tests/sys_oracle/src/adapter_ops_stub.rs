@@ -366,6 +366,18 @@ impl StubOps {
                     Some(i) => base[..i].to_string(),
                     None => base.to_string(),
                 }
+            } else if let Some(slash) = p.rfind('/') {
+                //  a wg-key-*/wg-psk-* transient anywhere under the
+                //  fixtures (the registry passes its own tmp dir) —
+                //  strip the nondeterministic -<ms> suffix
+                let base = &p[slash + 1..];
+                if base.starts_with("wg-key-")
+                    || base.starts_with("wg-psk-")
+                {
+                    let cut = base.rfind('-').unwrap_or(base.len());
+                    return format!("{}/{}", &p[..slash], &base[..cut]);
+                }
+                p.to_string()
             } else {
                 p.to_string()
             }

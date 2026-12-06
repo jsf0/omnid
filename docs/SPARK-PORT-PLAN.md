@@ -2,37 +2,24 @@
 
 ## PICKUP — start here in a new session (update this block first)
 
-**W4.5.10a pf LANDED (2026-12-05, HEAD acf368c):** src/pf.rs
-(183 LOC) -> ada/src/omnid-pf.ad[sb]; differential on r1: PASS
-24/24; all 13 prior suites green.  Cfg grew Management +
-Firewall.  **REMAINING: the mod.rs REGISTRY (255 LOC) — the
-composition.**  Design (worked out, ready to execute): oracle
-mounts mod.rs VERBATIM via `#[path = "../../../../src/adapters/
-mod.rs"] pub mod registry;` — its pub-mod children then resolve
-against the REAL src/adapters/ (the adapters' internal
-crate::adapters::iface keeps the established stub, so the
-Ada-side Iface_State seam keeps the W4_ROUTE_ROOT "addr " shape);
-mount pf.rs top-level (DONE).  Ada: ada/src/omnid-registry.ad[sb]
-— Store_Paths_T record (11 paths, mod.rs:241) + an Ops_Bundle
-record of ~25 anonymous-access seams threaded to every adapter
-(Sysctl Show/Set; iface's 11; wg's 6 incl. Tmp; route Rg/Ra/Rd/
-Iface_State; resolver Show/Running/Deploy; unbound + dhcpd
-Test/Running/Stop/Start; bgpd Test/Running/Stop/Start/Reload/
-Neighbor_Reset; iked Test/Running/Show/Deploy/Stop/Start/Reload;
-pf Validate/Load/Rules/Info) — functions Apply (the dependency
-order: sysctl, iface, wg, route, pf, dhcpd, unbound, bgpd, iked,
-resolver), Validate (all validators + pf generate+validate, txn
-id "validate00"), Verify, Prune_Txn_Archives (real dir ops; the
-pf-/dhcpd-/unbound- t<hex>.conf shape vs decoys), Universe
-(union+sort of ifaces/wgs/prefixes), Hash_Universe_Preimage
-("pf={}" line + if/wg/rt lines + the six singleton state lines),
-Combined_Hash, Drift_Report (json! of the 9 adapters — serde
-SORTED keys).  Driver run_registry.sh: sed-replace both roots
-(the resolver precedent) since a.deploy prints a raw path.
-Harness: w4_registry_test.adb with per-package callbacks reusing
-the prior harness shapes; registry_mode in main.rs drives
-apply/applyerr (short-circuit order proof)/validate/verify/
-universe/hashpre/hash/drift/prune over fixture-backed state.
+**W4.5.10 LANDED COMPLETE (2026-12-06, HEAD):** the W4 SHELL IS
+DONE — all ten adapters + the registry.  W4.5.10b: src/adapters/
+mod.rs (255 LOC, the composition) -> ada/src/omnid-registry.ad[sb]
+— Apply (the dependency order: sysctl, iface, wg, route, pf,
+dhcpd, unbound, bgpd, iked, resolver), Prune_Txn_Archives,
+Validate (all-or-nothing, pf txn id "validate00"), Verify,
+Universe (union+sort), Hash_Universe_Preimage / Combined_Hash
+(the PROVED Sha256_Hex), Drift_Report (serde SORTED keys: bgpd,
+dhcpd, IKED, interfaces, ... — "iked" < "interfaces").  The seams
+thread through an Ops_Bundle record of ~50 anonymous-access
+fields.  Differential on r1: PASS 31/31 (the dependency-order
+proof, the pf-mid-sequence short-circuit, the empty-config
+verify, the full preimage, the combined JSON, the audit-M10
+prune with decoys), stable across reruns; ALL FOURTEEN prior
+suites green at HEAD.  NEXT: **W4.6 wiring** — the Ada main
+(privsep/store/watcher/txn/event glue, the PrivOps
+implementations behind the Ops_Bundle), then the live-deploy
+verification of the composed shell on r1.
 
 **W4.5.9 iface LANDED (2026-12-04, HEAD):** all NINE adapters are
 now ported.  src/adapters/iface.rs (858 LOC) -> ada/src/

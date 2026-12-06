@@ -56,6 +56,12 @@ pub mod iface_adapter;   // VERBATIM adapters/iface.rs (W4.5.9; the
 #[path = "../../../../src/pf.rs"]
 pub mod pf;              // VERBATIM pf.rs (W4.5.10 — the fourth
                           // adapter, the v0.1 reference)
+#[path = "../../../../src/adapters/mod.rs"]
+pub mod registry;        // VERBATIM adapters/mod.rs (W4.5.10b — the
+                          // composition; its pub-mod children resolve
+                          // against the REAL src/adapters/, and their
+                          // internal crate::adapters::iface keeps the
+                          // established fixture stub)
 
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -480,6 +486,8 @@ fn main() {
         iface_mode::run();
     } else if mode == "pf" {
         pf_mode::run();
+    } else if mode == "registry" {
+        registry_mode::run();
     } else {
         println!("unknown mode");
     }
@@ -3788,5 +3796,178 @@ mod pf_mode {
         report("ver.srfail", pf::verify("dead0000beef"));
         unflag(&r, "pf-rules-fail");
         unflag(&r, "pf-rules.txt");
+    }
+}
+
+mod registry_mode {
+    //  W4.5.10b — the registry differential (oracle side): the
+    //  VERBATIM src/adapters/mod.rs (mounted as crate::registry,
+    //  children = the real adapters) over seeded fixtures.  The
+    //  dependency order of the recorded RPC calls IS the proof.
+    //  The Ada harness (ada/w4_registry_test.adb) implements the
+    //  IDENTICAL protocol.  The sysctl knob is read via the REAL
+    //  sysctl(8) both sides (the sysctl-suite precedent; the
+    //  mutating half records only, so the live value is stable
+    //  across both runs).
+    use crate::model::Config;
+    use crate::registry as reg;
+    use std::path::{Path, PathBuf};
+
+    fn root() -> PathBuf {
+        std::env::args().nth(2).expect("fixture root").into()
+    }
+
+    fn report(tag: &str, r: Result<(), String>) {
+        match r {
+            Ok(()) => println!("{}=ok", tag),
+            Err(e) => println!("{}=err:{}", tag, e),
+        }
+    }
+
+    fn write(p: &Path, t: &str) {
+        std::fs::write(p, t).unwrap();
+    }
+
+    fn flag(root: &Path, name: &str) {
+        write(&root.join(name), "");
+    }
+
+    fn unflag(root: &Path, name: &str) {
+        let _ = std::fs::remove_file(root.join(name));
+    }
+
+    fn composite_toml() -> String {
+        let mut t = String::new();
+        t.push_str("[sysctl]\n\"net.inet.ip.forwarding\" = \"1\"\n");
+        t.push_str("[interfaces.em0]\nips = [\"192.168.1.1/24\"]\nup = true\n");
+        t.push_str("[interfaces.wg0]\ncreate = true\nup = true\n");
+        t.push_str("[wireguard.wg0]\nprivate_key = \"dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=\"\nlisten_port = 51820\n");
+        t.push_str("[[wireguard.wg0.peers]]\npublic_key = \"lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA=\"\nallowed_ips = [\"10.99.1.0/24\"]\nendpoint = \"203.0.113.10:51820\"\n");
+        t.push_str("[firewall]\nrules = [\"block all\"]\n");
+        t.push_str("[routing.static]\n\"10.99.0.0/24\" = { gateway = \"10.99.7.2\" }\n");
+        t
+    }
+
+    fn composite() -> Config {
+        let c = Config::parse(&composite_toml()).unwrap();
+        c.check().unwrap();
+        c
+    }
+
+    fn old_toml() -> String {
+        let mut t = String::new();
+        t.push_str("[interfaces.lo9]\nips = [\"10.9.0.1/32\"]\nup = true\n");
+        t.push_str("[interfaces.wg0]\ncreate = true\nup = true\n");
+        t.push_str("[wireguard.wg0]\nprivate_key = \"dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=\"\nlisten_port = 51820\n");
+        t.push_str("[routing.static]\n\"10.88.0.0/16\" = { gateway = \"10.88.7.2\" }\n");
+        t
+    }
+
+    fn old_cfg() -> Config {
+        let c = Config::parse(&old_toml()).unwrap();
+        c.check().unwrap();
+        c
+    }
+
+    fn store_paths(r: &Path) -> reg::StorePaths {
+        let art = r.join("artifacts");
+        reg::StorePaths {
+            artifacts: art.clone(),
+            boot_artifact: art.join("pf-boot.conf"),
+            dhcpd_boot_artifact: art.join("dhcpd.conf"),
+            unbound_boot_artifact: art.join("unbound.conf"),
+            bgpd_boot_artifact: art.join("bgpd.conf"),
+            iked_boot_artifact: art.join("iked.conf"),
+            sysctl_boot_artifact: art.join("sysctl.boot"),
+            dhcpleased_artifact: art.join("dhcpleased.conf"),
+            resolv_artifact: art.join("resolv.conf"),
+            resolv_seed: r.join("resolv-seed"),
+            tmp: r.join("tmp"),
+        }
+    }
+
+    fn seed_ifaces(r: &Path) {
+        let ifd = r.join("ifaces");
+        std::fs::create_dir_all(&ifd).unwrap();
+        write(&ifd.join("em0.txt"),
+            "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n");
+        write(&ifd.join("wg0.txt"),
+            "wg0: flags=8082<BROADCAST,NOARP,MULTICAST> mtu 1420\n");
+        write(&ifd.join("wg0.HIDDEN"), "");
+    }
+
+    pub fn run() {
+        let r = root();
+        std::fs::create_dir_all(r.join("artifacts")).unwrap();
+        std::fs::create_dir_all(r.join("tmp")).unwrap();
+        std::fs::create_dir_all(r.join("routes")).unwrap();
+        let sp = store_paths(&r);
+        let cfg = composite();
+        let old = old_cfg();
+
+        //  ---- r.universe : the union+sort over (cfg, old)
+        let (i, w, p) = reg::universe(&cfg, &old);
+        println!("r.universe=({:?}, {:?}, {:?})", i, w, p);
+
+        //  ---- r.apply : the dependency-ordered composite
+        seed_ifaces(&r);
+        report("r.apply", reg::apply(&cfg, &Config::empty(),
+                                     "txn0123", &sp));
+
+        //  ---- r.applyerr : pf fails mid-sequence — everything
+        //  before it recorded, nothing after
+        seed_ifaces(&r);
+        flag(&r, "pf-load-fail");
+        report("r.applyerr", reg::apply(&cfg, &Config::empty(),
+                                        "txn0123", &sp));
+        unflag(&r, "pf-load-fail");
+
+        //  ---- r.validate / r.validateerr
+        seed_ifaces(&r);
+        report("r.validate", reg::validate(&cfg, &sp.tmp));
+        flag(&r, "pf-validate-fail");
+        report("r.validateerr", reg::validate(&cfg, &sp.tmp));
+        unflag(&r, "pf-validate-fail");
+
+        //  ---- r.verifyempty : an empty config verifies clean
+        write(&r.join("pf-info.txt"), "Status: Enabled\n");
+        write(&r.join("pf-rules.txt"),
+            "pass quick from <omnid_m_empty00> to <omnid_m_empty00>\n");
+        report("r.verifyempty", reg::verify(&Config::empty(),
+                                            "empty00", &sp));
+
+        //  ---- r.verifyerr : the composite with em0 missing its
+        //  address — the iface verify fails first
+        seed_ifaces(&r);
+        report("r.verifyerr", reg::verify(&cfg, "txn0123", &sp));
+
+        //  ---- r.hashpre / r.hash : over the (cfg, old) universe
+        seed_ifaces(&r);
+        println!("r.hashpre={:?}",
+            reg::hash_universe_preimage(&i, &w, &p, &sp));
+        println!("r.hash={:?}",
+            reg::combined_hash_universe(&i, &w, &p, &sp));
+
+        //  ---- r.drift : the combined JSON report
+        seed_ifaces(&r);
+        println!("r.drift={}",
+            serde_json::to_string(&reg::drift_report(&cfg, &old, &sp)).unwrap());
+
+        //  ---- r.prune : the audit-M10 archive sweep
+        let art = &sp.artifacts;
+        write(&art.join("pf-t00dead.conf"), "x\n");
+        write(&art.join("dhcpd-tff.conf"), "x\n");
+        write(&art.join("unbound-t1234567890abcdef.conf"), "x\n");
+        write(&art.join("pf-tX.conf"), "x\n");
+        write(&art.join("pf-t0.conf"), "x\n");
+        write(&art.join("pf-boot.conf"), "x\n");
+        write(&art.join("unbound-t2G.conf"), "x\n");
+        reg::prune_txn_archives(art);
+        let mut left: Vec<String> = std::fs::read_dir(art)
+            .unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        left.sort();
+        println!("r.prune={:?}", left);
     }
 }

@@ -53,6 +53,9 @@ pub mod wg_adapter;      // VERBATIM adapters/wg.rs
 #[path = "../../../../src/adapters/iface.rs"]
 pub mod iface_adapter;   // VERBATIM adapters/iface.rs (W4.5.9; the
                           // route suite keeps adapter_iface_stub.rs)
+#[path = "../../../../src/pf.rs"]
+pub mod pf;              // VERBATIM pf.rs (W4.5.10 — the fourth
+                          // adapter, the v0.1 reference)
 
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -475,6 +478,8 @@ fn main() {
         wg_mode::run();
     } else if mode == "iface" {
         iface_mode::run();
+    } else if mode == "pf" {
+        pf_mode::run();
     } else {
         println!("unknown mode");
     }
@@ -3667,5 +3672,121 @@ mod iface_mode {
             &dwl, &Config::empty(), &art)).unwrap());
 
         unhide("em9");
+    }
+}
+
+mod pf_mode {
+    //  W4.5.10 — the pf differential (oracle side): the VERBATIM
+    //  src/pf.rs over seeded fixtures (pfctl never executes; the
+    //  pf_validate/pf_load seams record, pf_rules/pf_info are
+    //  fixture-backed).  The Ada harness (ada/w4_pf_test.adb)
+    //  implements the IDENTICAL protocol.
+    use crate::model::Config;
+    use crate::pf;
+    use std::path::PathBuf;
+
+    fn root() -> PathBuf {
+        std::env::args().nth(2).expect("fixture root").into()
+    }
+
+    fn report(tag: &str, r: Result<(), String>) {
+        match r {
+            Ok(()) => println!("{}=ok", tag),
+            Err(e) => println!("{}=err:{}", tag, e),
+        }
+    }
+
+    fn write(p: &std::path::Path, t: &str) {
+        std::fs::write(p, t).unwrap();
+    }
+
+    fn flag(root: &std::path::Path, name: &str) {
+        write(&root.join(name), "");
+    }
+
+    fn unflag(root: &std::path::Path, name: &str) {
+        let _ = std::fs::remove_file(root.join(name));
+    }
+
+    pub fn run() {
+        let r = root();
+        let tmp = r.join("tmp");
+        let art = r.join("artifacts");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&art).unwrap();
+        let boot = art.join("pf-boot.conf");
+
+        //  ---- g.* : generate (Config::parse builds the model)
+        let c_rules = Config::parse(
+            "[firewall]\nrules = [\"block all\", \"pass out quick on egress\"]\n",
+        ).unwrap();
+        println!("g.rules={:?}", pf::generate(&c_rules, "dead0000beef"));
+        let c_tables = Config::parse(
+            "[firewall]\nrules = [\"block all\"]\n[firewall.tables]\nmartians = [\"10.0.0.0/8\", \"192.168.0.0/16\"]\nrfc1918 = [\"192.168.0.0/16\"]\n",
+        ).unwrap();
+        println!("g.tables={:?}", pf::generate(&c_tables, "ab12"));
+        let c_mgmt = Config::parse(
+            "[management]\nports = [22, 2222]\nnets = [\"10.0.0.0/8\", \"192.168.0.0/16\"]\n",
+        ).unwrap();
+        println!("g.mgmt={:?}", pf::generate(&c_mgmt, "cd34"));
+        let c_one = Config::parse(
+            "[management]\nports = [443]\nnets = [\"10.1.0.0/16\"]\n",
+        ).unwrap();
+        println!("g.one={:?}", pf::generate(&c_one, "ef56"));
+        let c_np = Config::parse(
+            "[management]\nprotect = false\n",
+        ).unwrap();
+        println!("g.noprotect={:?}", pf::generate(&c_np, "0078"));
+        let c_def = Config::parse("").unwrap();
+        println!("g.defaults={:?}", pf::generate(&c_def, "default00"));
+
+        //  ---- v.* : validate (pfctl -n through the seam)
+        let text = pf::generate(&c_rules, "dead0000beef");
+        report("v.ok", pf::validate(&text, &tmp));
+        flag(&r, "pf-validate-fail");
+        report("v.reject", pf::validate(&text, &tmp));
+        unflag(&r, "pf-validate-fail");
+
+        //  ---- sh.* : state_hash (the marker filter + the PROVED
+        //  sha underneath)
+        write(&r.join("pf-rules.txt"),
+            "pass quick from <omnid_m_dead0000beef> to <omnid_m_dead0000beef>\nblock drop out on egress\npass in quick proto tcp\n");
+        println!("sh.ok={}", pf::state_hash().unwrap());
+        flag(&r, "pf-rules-fail");
+        println!("sh.fail={:?}", pf::state_hash());
+        unflag(&r, "pf-rules-fail");
+
+        //  ---- e.* : is_enabled
+        write(&r.join("pf-info.txt"),
+            "Status: Enabled\nSince: 2026-12-05 00:00:00\n");
+        println!("e.on={}", pf::is_enabled().unwrap());
+        write(&r.join("pf-info.txt"), "Status: Disabled\n");
+        println!("e.off={}", pf::is_enabled().unwrap());
+        flag(&r, "pf-info-fail");
+        println!("e.fail={:?}", pf::is_enabled());
+        unflag(&r, "pf-info-fail");
+
+        //  ---- a.* : apply (atomic artifact + the pf_load seam)
+        report("a.ok", pf::apply_cfg(&c_rules, "dead0000beef", &boot));
+        println!("a.ok.art={:?}",
+            std::fs::read_to_string(&boot).unwrap_or_default());
+        flag(&r, "pf-load-fail");
+        report("a.fail", pf::apply_cfg(&c_rules, "dead0000beef", &boot));
+        unflag(&r, "pf-load-fail");
+
+        //  ---- ver.* : verify (enabled + the marker live)
+        write(&r.join("pf-info.txt"), "Status: Enabled\n");
+        write(&r.join("pf-rules.txt"),
+            "block drop out on egress\npass quick from <omnid_m_dead0000beef> to <omnid_m_dead0000beef>\n");
+        report("ver.ok", pf::verify("dead0000beef"));
+        write(&r.join("pf-info.txt"), "Status: Disabled\n");
+        report("ver.disabled", pf::verify("dead0000beef"));
+        write(&r.join("pf-info.txt"), "Status: Enabled\n");
+        write(&r.join("pf-rules.txt"), "block drop all\n");
+        report("ver.nomarker", pf::verify("dead0000beef"));
+        flag(&r, "pf-rules-fail");
+        report("ver.srfail", pf::verify("dead0000beef"));
+        unflag(&r, "pf-rules-fail");
+        unflag(&r, "pf-rules.txt");
     }
 }

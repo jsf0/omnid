@@ -2,6 +2,18 @@
 
 ## PICKUP — start here in a new session (update this block first)
 
+**W4.5.10 pf + registry IN FLIGHT (2026-12-05, this session):**
+porting src/pf.rs (183 LOC, the fourth adapter) to ada/src/
+omnid-pf.ad[sb] + w4_pf_test.adb + run_pf.sh, and src/adapters/
+mod.rs (255 LOC, the registry/composition) to ada/src/
+omnid-registry.ad[sb] + w4_registry_test.adb + run_registry.sh.
+Oracle: pf.rs mounted VERBATIM top-level; mod.rs mounted VERBATIM
+via #[path] as `crate::registry` (its pub-mod children resolve
+against the real src/adapters/ — adapters' internal
+crate::adapters::iface keeps the established STUB).  Cfg grows
+Management + Firewall.  Root scrub: run_registry.sh sed-replaces
+both roots (the resolver precedent) for any raw-path prints.
+
 **W4.5.9 iface LANDED (2026-12-04, HEAD):** all NINE adapters are
 now ported.  src/adapters/iface.rs (858 LOC) -> ada/src/
 omnid-iface.ad[sb]; differential vs the verbatim Rust live on r1:

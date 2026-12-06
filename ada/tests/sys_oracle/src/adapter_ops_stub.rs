@@ -596,6 +596,64 @@ impl StubOps {
         };
         println!("a.wlan_apply {} {}", iface, rel);
         self.run_rc("wlanapply")
-    }
-}
+        }
+
+        //  pf.rs surface (W4.5.10): pf_validate / pf_load RECORD
+        //  with ROOT-RELATIVE paths (per-side fixture state must
+        //  not reach the transcripts); pf_rules / pf_info are
+        //  fixture-backed (<root>/pf-rules.txt, <root>/pf-info.txt;
+        //  missing pf-rules.txt = the empty ruleset, missing
+        //  pf-info.txt = "Status: Disabled").  The Ada side's
+        //  harness callbacks behave identically.
+        fn rel_path(&self, p: &str) -> String {
+        match p.strip_prefix(&svc_root()) {
+            Some(r) => r.to_string(),
+            None => p.to_string(),
+        }
+        }
+        pub fn pf_validate(&self, path: &str) -> Result<(i32, String, String), String> {
+        println!("a.pf_validate {}", self.rel_path(path));
+        if std::path::Path::new(
+            &format!("{}/pf-validate-fail", svc_root())).exists()
+        {
+            Ok((1, String::new(),
+                "harness-scripted rejection".to_string()))
+        } else {
+            Ok((0, String::new(), String::new()))
+        }
+        }
+        pub fn pf_load(&self, path: &str) -> Result<(i32, String, String), String> {
+        println!("a.pf_load {}", self.rel_path(path));
+        if std::path::Path::new(
+            &format!("{}/pf-load-fail", svc_root())).exists()
+        {
+            Ok((1, String::new(),
+                "harness-scripted failure".to_string()))
+        } else {
+            Ok((0, String::new(), String::new()))
+        }
+        }
+        pub fn pf_rules(&self) -> Result<(i32, String, String), String> {
+        if std::path::Path::new(
+            &format!("{}/pf-rules-fail", svc_root())).exists()
+        {
+            return Ok((1, String::new(),
+                "harness-scripted failure".to_string()));
+        }
+        let p = format!("{}/pf-rules.txt", svc_root());
+        Ok((0, std::fs::read_to_string(&p).unwrap_or_default(),
+            String::new()))
+        }
+        pub fn pf_info(&self) -> Result<(i32, String, String), String> {
+        if std::path::Path::new(
+            &format!("{}/pf-info-fail", svc_root())).exists()
+        {
+            return Ok((1, String::new(),
+                "harness-scripted failure".to_string()));
+        }
+        let p = format!("{}/pf-info.txt", svc_root());
+        Ok((0, std::fs::read_to_string(&p).unwrap_or_default(),
+            String::new()))
+        }
+        }
 

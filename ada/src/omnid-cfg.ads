@@ -35,6 +35,30 @@ package Omnid.Cfg is
    --  vectors through it)
    package Ipv4_Vector renames Str_Vector;
 
+   --  model.rs's Management ([management]); serde defaults:
+   --  protect = true, ports = [22], nets = ["0.0.0.0/0", "::/0"]
+   --  (the harness constructs them explicitly for parity cases)
+   use type Interfaces.Unsigned_16;
+   package U16_Vector is new Ada.Containers.Indefinite_Vectors
+     (Index_Type => Positive, Element_Type => Interfaces.Unsigned_16);
+
+   type Management_T is record
+      Protect : Boolean := True;
+      Ports   : U16_Vector.Vector;
+      Nets    : Str_Vector.Vector;
+   end record;
+
+   --  model.rs's Firewall ([firewall]): operator pf rules and
+   --  extra tables; tables sorted (BTreeMap parity)
+   use type Str_Vector.Vector;
+   package Table_Maps is new Ada.Containers.Indefinite_Ordered_Maps
+     (Key_Type => String, Element_Type => Str_Vector.Vector);
+
+   type Firewall_T is record
+      Rules  : Str_Vector.Vector;
+      Tables : Table_Maps.Map;
+   end record;
+
    --  model.rs's WirelessCfg ([interfaces.<name>.wireless]); Options
    --  flattened with Present flags (W4.5.9)
    type Wireless_Cfg_T is record
@@ -253,6 +277,8 @@ package Omnid.Cfg is
      (Key_Type => String, Element_Type => Wg_Section_T);
 
    type Config_T is record
+      Management : Management_T;       --  model.rs:12 (default: protect)
+      Firewall   : Firewall_T;         --  model.rs:14
       Sysctl     : Knob_Maps.Map;      --  model.rs:55 BTreeMap<String,String>
       Interfaces : Iface_Maps.Map;     --  interfaces BTreeMap<String, Interface>
       Unbound    : Unbound_Section_T;  --  Option<Unbound>

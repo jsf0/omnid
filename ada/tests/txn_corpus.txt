@@ -1,0 +1,950 @@
+### the omnid W4.6.2 parse_cfg corpus (Config::parse + check)
+### read by BOTH sides: the oracle's txn mode and the Ada harness.
+### One case per "### <label>" line; the config text follows until
+### a line that is exactly "@@@".  The harness prints
+###     t.chk.<label>=ok        parse+check accepted
+###     t.chk.<label>=err:<flat err text>   (LF flattened to \n)
+### Every check() error arm is covered, plus parse-error shapes
+### and the empty string (the mandatory case).
+
+### c00.empty
+
+@@@
+### c01.parse-bare-key
+bare = 1
+@@@
+### c02.parse-bad-table-header
+[interfaces em0]
+up = true
+@@@
+### c03.parse-dupe-key
+[firewall]
+rules = ["block all"]
+rules = ["pass all"]
+@@@
+### c04.parse-string-as-int
+[firewall]
+rules = 5
+@@@
+### c05.table-bad-name-charset
+[firewall]
+rules = ["block all"]
+[firewall.tables."a b"]
+addrs = ["1.2.3.4"]
+@@@
+### c06.table-no-addresses
+[firewall]
+rules = ["block all"]
+[firewall.tables.martians]
+addrs = []
+@@@
+### c07.table-bad-entry
+[firewall]
+rules = ["block all"]
+[firewall.tables.martians]
+addrs = ["1.2.3.4; rm -rf /"]
+@@@
+### c08.mgmt-protect-no-ports
+[management]
+protect = true
+ports = []
+@@@
+### c09.mgmt-bad-net
+[management]
+nets = ["10.0.0.0/8; pass"]
+@@@
+### c10.iface-bad-name
+[interfaces.EM0]
+up = true
+@@@
+### c11.iface-bad-desc
+[interfaces.em0]
+description = "-leading-dash"
+@@@
+### c12.iface-dhcp-with-ips
+[interfaces.em0]
+dhcp = true
+ips = ["192.168.1.1/24"]
+@@@
+### c13.iface-wireless-bad-nwid
+[interfaces.em0]
+up = true
+[interfaces.em0.wireless]
+nwid = "has space"
+wpakey = "EightChars!"
+chan = 6
+@@@
+### c14.iface-wireless-bad-wpakey
+[interfaces.em0]
+up = true
+[interfaces.em0.wireless]
+nwid = "oknet"
+wpakey = "short"
+chan = 6
+@@@
+### c15.iface-wireless-bad-wpakey-file
+[interfaces.em0]
+up = true
+[interfaces.em0.wireless]
+nwid = "oknet"
+wpakey_file = "/etc/wpa.key"
+chan = 6
+@@@
+### c16.iface-wireless-both-keys
+[interfaces.em0]
+up = true
+[interfaces.em0.wireless]
+nwid = "oknet"
+wpakey = "EightChars!"
+wpakey_file = "/var/omnid/secrets/wpa"
+chan = 6
+@@@
+### c17.iface-wireless-chan0
+[interfaces.em0]
+up = true
+[interfaces.em0.wireless]
+nwid = "oknet"
+wpakey = "EightChars!"
+chan = 0
+@@@
+### c18.iface-wireless-bad-mode
+[interfaces.em0]
+up = true
+[interfaces.em0.wireless]
+nwid = "oknet"
+wpakey = "EightChars!"
+chan = 6
+mode = "bad mode"
+@@@
+### c19.iface-bad-address
+[interfaces.em0]
+ips = ["192.168.1.999/24"]
+@@@
+### c20.route-bad-prefix
+[routing.static]
+"10.0.0.0/99" = { gateway = "10.0.0.1" }
+@@@
+### c21.route-bad-gateway
+[routing.static]
+"10.0.0.0/8" = { gateway = "not-an-ip" }
+@@@
+### c22.route-bad-iface-name
+[routing.static]
+"10.0.0.0/8" = { interface = "EM0" }
+@@@
+### c23.route-neither
+[routing.static]
+"10.0.0.0/8" = {}
+@@@
+### c24.wg-bad-iface-name
+[interfaces.wg9]
+create = true
+up = true
+[wireguard.wgnine]
+private_key = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+@@@
+### c25.wg-no-iface-section
+[wireguard.wg0]
+private_key = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+@@@
+### c26.wg-bad-private-key
+[interfaces.wg0]
+create = true
+up = true
+[wireguard.wg0]
+private_key = "not-a-valid-key-value-at-all+aaaa=="
+@@@
+### c27.wg-private-key-file-bad-path
+[interfaces.wg0]
+create = true
+up = true
+[wireguard.wg0]
+private_key_file = "/etc/wg0.key"
+@@@
+### c28.wg-both-keys
+[interfaces.wg0]
+create = true
+up = true
+[wireguard.wg0]
+private_key = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+private_key_file = "/var/omnid/secrets/wg0"
+@@@
+### c29.wg-self-peer
+[interfaces.wg0]
+create = true
+up = true
+[wireguard.wg0]
+private_key = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+
+[[wireguard.wg0.peers]]
+public_key = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo="
+allowed_ips = ["10.99.1.0/24"]
+@@@
+### c30.wg-listen-port-0
+[interfaces.wg0]
+create = true
+up = true
+[wireguard.wg0]
+private_key = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+listen_port = 0
+@@@
+### c31.wg-peer-bad-key
+[interfaces.wg0]
+create = true
+up = true
+[wireguard.wg0]
+private_key = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+
+[[wireguard.wg0.peers]]
+public_key = "bad-peer-key=="
+allowed_ips = ["10.99.1.0/24"]
+@@@
+### c32.wg-peer-dup-key
+[interfaces.wg0]
+create = true
+up = true
+[wireguard.wg0]
+private_key = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+
+[[wireguard.wg0.peers]]
+public_key = "lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA="
+allowed_ips = ["10.99.1.0/24"]
+
+[[wireguard.wg0.peers]]
+public_key = "lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA="
+allowed_ips = ["10.99.2.0/24"]
+@@@
+### c33.wg-peer-no-allowed
+[interfaces.wg0]
+create = true
+up = true
+[wireguard.wg0]
+private_key = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+
+[[wireguard.wg0.peers]]
+public_key = "lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA="
+allowed_ips = []
+@@@
+### c34.wg-peer-bad-allowed
+[interfaces.wg0]
+create = true
+up = true
+[wireguard.wg0]
+private_key = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+
+[[wireguard.wg0.peers]]
+public_key = "lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA="
+allowed_ips = ["10.99.1.0/44"]
+@@@
+### c35.wg-peer-bad-endpoint
+[interfaces.wg0]
+create = true
+up = true
+[wireguard.wg0]
+private_key = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+
+[[wireguard.wg0.peers]]
+public_key = "lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA="
+allowed_ips = ["10.99.1.0/24"]
+endpoint = "1.2.3.4:notaport"
+@@@
+### c36.wg-peer-bad-psk
+[interfaces.wg0]
+create = true
+up = true
+[wireguard.wg0]
+private_key = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+
+[[wireguard.wg0.peers]]
+public_key = "lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA="
+allowed_ips = ["10.99.1.0/24"]
+preshared_key = "short="
+@@@
+### c37.wg-peer-psk-file-bad-path
+[interfaces.wg0]
+create = true
+up = true
+[wireguard.wg0]
+private_key = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+
+[[wireguard.wg0.peers]]
+public_key = "lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA="
+allowed_ips = ["10.99.1.0/24"]
+preshared_key_file = "/var/omnid/secrets/../evil"
+@@@
+### c38.wg-peer-psk-both
+[interfaces.wg0]
+create = true
+up = true
+[wireguard.wg0]
+private_key = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+
+[[wireguard.wg0.peers]]
+public_key = "lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA="
+allowed_ips = ["10.99.1.0/24"]
+preshared_key = "lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA="
+preshared_key_file = "/var/omnid/secrets/psk"
+@@@
+### c39.wg-peer-keepalive-0
+[interfaces.wg0]
+create = true
+up = true
+[wireguard.wg0]
+private_key = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+
+[[wireguard.wg0.peers]]
+public_key = "lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA="
+allowed_ips = ["10.99.1.0/24"]
+persistent_keepalive = 0
+@@@
+### c40.wg-peer-keepalive-3601
+[interfaces.wg0]
+create = true
+up = true
+[wireguard.wg0]
+private_key = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+
+[[wireguard.wg0.peers]]
+public_key = "lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA="
+allowed_ips = ["10.99.1.0/24"]
+persistent_keepalive = 3601
+@@@
+### c41.wg-peer-bad-desc
+[interfaces.wg0]
+create = true
+up = true
+[wireguard.wg0]
+private_key = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+
+[[wireguard.wg0.peers]]
+public_key = "lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA="
+allowed_ips = ["10.99.1.0/24"]
+description = "-leading"
+@@@
+### c42.wg-ok
+[interfaces.wg0]
+create = true
+up = true
+[wireguard.wg0]
+private_key = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+listen_port = 51820
+
+[[wireguard.wg0.peers]]
+public_key = "lIv1tv67jUMiN6PpleDqUEVZkZ+ObJ7kVcyDtGEE1wA="
+allowed_ips = ["10.99.1.0/24"]
+endpoint = "203.0.113.10:51820"
+persistent_keepalive = 25
+description = "upstream peer"
+@@@
+### c43.bgpd-bad-router-id
+[bgpd]
+router_id = "not-an-ip"
+local_as = 65001
+@@@
+### c44.bgpd-local-as-0
+[bgpd]
+router_id = "192.0.2.1"
+local_as = 0
+@@@
+### c45.bgpd-bad-remote
+[bgpd]
+router_id = "192.0.2.1"
+local_as = 65001
+
+[[bgpd.neighbors]]
+remote = "not-an-address"
+remote_as = 65002
+@@@
+### c46.bgpd-remote-as-0
+[bgpd]
+router_id = "192.0.2.1"
+local_as = 65001
+
+[[bgpd.neighbors]]
+remote = "192.0.2.2"
+remote_as = 0
+@@@
+### c47.bgpd-dup-neighbor
+[bgpd]
+router_id = "192.0.2.1"
+local_as = 65001
+
+[[bgpd.neighbors]]
+remote = "192.0.2.2"
+remote_as = 65002
+
+[[bgpd.neighbors]]
+remote = "192.0.2.2"
+remote_as = 65003
+@@@
+### c48.bgpd-bad-desc
+[bgpd]
+router_id = "192.0.2.1"
+local_as = 65001
+
+[[bgpd.neighbors]]
+remote = "192.0.2.2"
+remote_as = 65002
+description = "has \"quotes\""
+@@@
+### c49.bgpd-md5-both
+[bgpd]
+router_id = "192.0.2.1"
+local_as = 65001
+
+[[bgpd.neighbors]]
+remote = "192.0.2.2"
+remote_as = 65002
+md5_key_file = "/var/omnid/secrets/n1"
+md5_password_file = "/var/omnid/secrets/n2"
+@@@
+### c50.bgpd-md5-file-bad-path
+[bgpd]
+router_id = "192.0.2.1"
+local_as = 65001
+
+[[bgpd.neighbors]]
+remote = "192.0.2.2"
+remote_as = 65002
+md5_key_file = "/etc/md5.key"
+@@@
+### c51.bgpd-multihop-256
+[bgpd]
+router_id = "192.0.2.1"
+local_as = 65001
+
+[[bgpd.neighbors]]
+remote = "192.0.2.2"
+remote_as = 65002
+multihop = 256
+@@@
+### c52.bgpd-bad-local-address
+[bgpd]
+router_id = "192.0.2.1"
+local_as = 65001
+
+[[bgpd.neighbors]]
+remote = "192.0.2.2"
+remote_as = 65002
+local_address = "192.0.2."
+@@@
+### c53.bgpd-bad-cluster-id
+[bgpd]
+router_id = "192.0.2.1"
+local_as = 65001
+
+[[bgpd.neighbors]]
+remote = "192.0.2.2"
+remote_as = 65002
+cluster_id = "not-an-ip"
+route_reflector = true
+@@@
+### c54.bgpd-cluster-without-rr
+[bgpd]
+router_id = "192.0.2.1"
+local_as = 65001
+
+[[bgpd.neighbors]]
+remote = "192.0.2.2"
+remote_as = 65002
+cluster_id = "192.0.2.9"
+@@@
+### c55.bgpd-nbr-extra-owned
+[bgpd]
+router_id = "192.0.2.1"
+local_as = 65001
+
+[[bgpd.neighbors]]
+remote = "192.0.2.2"
+remote_as = 65002
+extra = ["remote-as 65099"]
+@@@
+### c56.bgpd-nbr-extra-md5sig
+[bgpd]
+router_id = "192.0.2.1"
+local_as = 65001
+
+[[bgpd.neighbors]]
+remote = "192.0.2.2"
+remote_as = 65002
+extra = ["tcp md5sig key deadbeef"]
+@@@
+### c57.bgpd-bad-network
+[bgpd]
+router_id = "192.0.2.1"
+local_as = 65001
+networks = ["10.99.0.0/99"]
+@@@
+### c58.bgpd-define-owned
+[bgpd]
+router_id = "192.0.2.1"
+local_as = 65001
+policy = { defines = ["AS 65099"] }
+@@@
+### c59.bgpd-define-bad-lexeme
+[bgpd]
+router_id = "192.0.2.1"
+local_as = 65001
+policy = { defines = ["# comment line"] }
+@@@
+### c60.bgpd-rule-bad-action
+[bgpd]
+router_id = "192.0.2.1"
+local_as = 65001
+policy = { rules = ["reject all"] }
+@@@
+### c61.bgpd-ok
+[bgpd]
+router_id = "192.0.2.1"
+local_as = 65001
+
+[[bgpd.neighbors]]
+remote = "192.0.2.2"
+remote_as = 65002
+description = "upstream"
+
+[[bgpd.neighbors]]
+remote = "2001:db8::2"
+remote_as = 65004
+route_reflector = true
+cluster_id = "192.0.2.9"
+extra = ["announce IPv6 unicast"]
+[bgpd.policy]
+defines = ["rde med compare"]
+rules = ["allow from any to any"]
+@@@
+### c62.iked-global-banned
+[iked]
+enabled = true
+globals = ["user admin password123"]
+policies = []
+@@@
+### c63.iked-global-bad-lexeme
+[iked]
+enabled = true
+globals = ["-dash-leading"]
+policies = []
+@@@
+### c64.iked-policy-bad-name
+[iked]
+enabled = true
+globals = []
+
+[[iked.policies]]
+name = "has \"quote\""
+from = "192.0.2.0/24"
+to = "any"
+@@@
+### c65.iked-policy-dup-name
+[iked]
+enabled = true
+globals = []
+
+[[iked.policies]]
+name = "tunnel"
+from = "192.0.2.0/24"
+to = "any"
+
+[[iked.policies]]
+name = "tunnel"
+from = "10.0.0.0/8"
+to = "any"
+@@@
+### c66.iked-policy-bad-proto
+[iked]
+enabled = true
+globals = []
+
+[[iked.policies]]
+name = "tunnel"
+from = "192.0.2.0/24"
+to = "any"
+proto = "espionage"
+@@@
+### c67.iked-policy-bad-from
+[iked]
+enabled = true
+globals = []
+
+[[iked.policies]]
+name = "tunnel"
+from = "-leading-dash"
+to = "any"
+@@@
+### c68.iked-policy-bad-to
+[iked]
+enabled = true
+globals = []
+
+[[iked.policies]]
+name = "tunnel"
+from = "192.0.2.0/24"
+to = ""
+@@@
+### c69.iked-policy-bad-local
+[iked]
+enabled = true
+globals = []
+
+[[iked.policies]]
+name = "tunnel"
+from = "192.0.2.0/24"
+to = "any"
+local = "has space"
+@@@
+### c70.iked-policy-bad-peer
+[iked]
+enabled = true
+globals = []
+
+[[iked.policies]]
+name = "tunnel"
+from = "192.0.2.0/24"
+to = "any"
+peer = "bad!char"
+@@@
+### c71.iked-policy-bad-srcid
+[iked]
+enabled = true
+globals = []
+
+[[iked.policies]]
+name = "tunnel"
+from = "192.0.2.0/24"
+to = "any"
+srcid = "-dash"
+@@@
+### c72.iked-policy-bad-dstid
+[iked]
+enabled = true
+globals = []
+
+[[iked.policies]]
+name = "tunnel"
+from = "192.0.2.0/24"
+to = "any"
+dstid = "-dash"
+@@@
+### c73.iked-policy-bad-psk-file
+[iked]
+enabled = true
+globals = []
+
+[[iked.policies]]
+name = "tunnel"
+from = "192.0.2.0/24"
+to = "any"
+psk_file = "/etc/iked.psk"
+@@@
+### c74.iked-policy-extra-unknown
+[iked]
+enabled = true
+globals = []
+
+[[iked.policies]]
+name = "tunnel"
+from = "192.0.2.0/24"
+to = "any"
+extra = ["unescapable clause here"]
+@@@
+### c75.iked-ok
+[iked]
+enabled = true
+globals = ["set enforcenat false"]
+
+[[iked.policies]]
+name = "tunnel"
+from = "192.0.2.0/24"
+to = "any"
+local = "192.0.2.1"
+peer = "192.0.2.2"
+proto = "esp"
+extra = ["tag vpn"]
+@@@
+### c76.dhcpd-enabled-no-listen
+[dhcpd]
+enabled = true
+listen = []
+@@@
+### c77.dhcpd-bad-listen
+[dhcpd]
+enabled = true
+listen = ["EM0"]
+@@@
+### c78.dhcpd-bad-domain
+[dhcpd]
+enabled = true
+listen = ["em0"]
+domain = "has space"
+
+[dhcpd.subnets."192.168.1.0/24"]
+range = ["192.168.1.10", "192.168.1.20"]
+@@@
+### c79.dhcpd-bad-dns
+[dhcpd]
+enabled = true
+listen = ["em0"]
+dns = ["not-an-ip"]
+
+[dhcpd.subnets."192.168.1.0/24"]
+range = ["192.168.1.10", "192.168.1.20"]
+@@@
+### c80.dhcpd-bad-lease-times
+[dhcpd]
+enabled = true
+listen = ["em0"]
+default_lease_time = 5
+max_lease_time = 100
+
+[dhcpd.subnets."192.168.1.0/24"]
+range = ["192.168.1.10", "192.168.1.20"]
+@@@
+### c81.dhcpd-bad-prefix
+[dhcpd]
+enabled = true
+listen = ["em0"]
+
+[dhcpd.subnets."192.168.1.0/99"]
+range = ["192.168.1.10", "192.168.1.20"]
+@@@
+### c82.dhcpd-bad-shared-name
+[dhcpd]
+enabled = true
+listen = ["em0"]
+
+[dhcpd.subnets."192.168.1.0/24"]
+shared_network = "-leading"
+range = ["192.168.1.10", "192.168.1.20"]
+@@@
+### c83.dhcpd-router-outside
+[dhcpd]
+enabled = true
+listen = ["em0"]
+
+[dhcpd.subnets."192.168.1.0/24"]
+router = "10.9.9.1"
+range = ["192.168.1.10", "192.168.1.20"]
+@@@
+### c84.dhcpd-range-one-addr
+[dhcpd]
+enabled = true
+listen = ["em0"]
+
+[dhcpd.subnets."192.168.1.0/24"]
+range = ["192.168.1.10"]
+@@@
+### c85.dhcpd-range-outside
+[dhcpd]
+enabled = true
+listen = ["em0"]
+
+[dhcpd.subnets."192.168.1.0/24"]
+range = ["192.168.1.10", "10.9.9.9"]
+@@@
+### c86.dhcpd-range-bad-addr
+[dhcpd]
+enabled = true
+listen = ["em0"]
+
+[dhcpd.subnets."192.168.1.0/24"]
+range = ["192.168.1.10", "not-an-ip"]
+@@@
+### c87.dhcpd-host-bad-name
+[dhcpd]
+enabled = true
+listen = ["em0"]
+
+[dhcpd.subnets."192.168.1.0/24"]
+range = ["192.168.1.10", "192.168.1.20"]
+
+[dhcpd.hosts."bad name!"]
+mac = "aa:bb:cc:dd:ee:ff"
+address = "192.168.1.50"
+@@@
+### c88.dhcpd-host-bad-mac
+[dhcpd]
+enabled = true
+listen = ["em0"]
+
+[dhcpd.subnets."192.168.1.0/24"]
+range = ["192.168.1.10", "192.168.1.20"]
+
+[dhcpd.hosts.printer]
+mac = "aa:bb:cc:dd:ee"
+address = "192.168.1.50"
+@@@
+### c89.dhcpd-host-dup-mac
+[dhcpd]
+enabled = true
+listen = ["em0"]
+
+[dhcpd.subnets."192.168.1.0/24"]
+range = ["192.168.1.10", "192.168.1.20"]
+
+[dhcpd.hosts.one]
+mac = "AA:BB:CC:DD:EE:FF"
+address = "192.168.1.50"
+
+[dhcpd.hosts.two]
+mac = "aa:bb:cc:dd:ee:ff"
+address = "192.168.1.51"
+@@@
+### c90.dhcpd-host-dup-addr
+[dhcpd]
+enabled = true
+listen = ["em0"]
+
+[dhcpd.subnets."192.168.1.0/24"]
+range = ["192.168.1.10", "192.168.1.20"]
+
+[dhcpd.hosts.one]
+mac = "AA:BB:CC:DD:EE:FF"
+address = "192.168.1.50"
+
+[dhcpd.hosts.two]
+mac = "aa:bb:cc:dd:ee:00"
+address = "192.168.1.50"
+@@@
+### c91.dhcpd-host-outside
+[dhcpd]
+enabled = true
+listen = ["em0"]
+
+[dhcpd.subnets."192.168.1.0/24"]
+range = ["192.168.1.10", "192.168.1.20"]
+
+[dhcpd.hosts.one]
+mac = "AA:BB:CC:DD:EE:FF"
+address = "10.9.9.50"
+@@@
+### c92.dhcpd-host-bad-addr
+[dhcpd]
+enabled = true
+listen = ["em0"]
+
+[dhcpd.subnets."192.168.1.0/24"]
+range = ["192.168.1.10", "192.168.1.20"]
+
+[dhcpd.hosts.one]
+mac = "AA:BB:CC:DD:EE:FF"
+address = "not-an-ip"
+@@@
+### c93.dhcpd-enabled-no-subnets
+[dhcpd]
+enabled = true
+listen = ["em0"]
+@@@
+### c94.unbound-enabled-no-forwarders
+[unbound]
+enabled = true
+@@@
+### c95.unbound-bad-listen
+[unbound]
+enabled = true
+forwarders = ["1.1.1.1"]
+listen = ["EM0"]
+@@@
+### c96.unbound-listen-lo
+[unbound]
+enabled = true
+forwarders = ["1.1.1.1"]
+listen = ["lo"]
+@@@
+### c97.unbound-bad-access
+[unbound]
+enabled = true
+forwarders = ["1.1.1.1"]
+access = ["10.0.0.0/99"]
+@@@
+### c98.unbound-bad-forwarder
+[unbound]
+enabled = true
+forwarders = ["not-an-ip"]
+@@@
+### c99.unbound-bad-tls-name
+[unbound]
+enabled = true
+forwarders = ["1.1.1.1#-bad-host-"]
+@@@
+### ca0.unbound-tls-no-name
+[unbound]
+enabled = true
+tls_upstream = true
+forwarders = ["1.1.1.1"]
+@@@
+### ca1.unbound-bad-fqdn-empty-label
+[unbound]
+enabled = true
+forwarders = ["1.1.1.1"]
+
+[unbound.records]
+"bad..name" = "192.0.2.1"
+@@@
+### ca2.unbound-bad-fqdn-leading-dot
+[unbound]
+enabled = true
+forwarders = ["1.1.1.1"]
+
+[unbound.records]
+".leading" = "192.0.2.1"
+@@@
+### ca3.unbound-bad-fqdn-one-label
+[unbound]
+enabled = true
+forwarders = ["1.1.1.1"]
+
+[unbound.records]
+"localhost" = "192.0.2.1"
+@@@
+### ca4.unbound-bad-fqdn-charset
+[unbound]
+enabled = true
+forwarders = ["1.1.1.1"]
+
+[unbound.records]
+"bad!name.example" = "192.0.2.1"
+@@@
+### ca5.unbound-bad-record-addr
+[unbound]
+enabled = true
+forwarders = ["1.1.1.1"]
+
+[unbound.records]
+"www.example" = "not-an-ip"
+@@@
+### ca6.sysctl-bad-name-no-dot
+[sysctl]
+"nodot" = "1"
+@@@
+### ca7.sysctl-bad-name-charset
+[sysctl]
+"net.inet.ip.FORWARDING" = "1"
+@@@
+### ca8.sysctl-bad-value-eq
+[sysctl]
+"net.inet.ip.forwarding" = "1=1"
+@@@
+### ca9.sysctl-bad-value-dash
+[sysctl]
+"net.inet.ip.forwarding" = "-d"
+@@@
+### cb0.sysctl-bad-value-space
+[sysctl]
+"net.inet.ip.forwarding" = "a b"
+@@@
+### cb1.sysctl-ok
+[sysctl]
+"net.inet.ip.forwarding" = "1"
+"net.inet.ip.redirect" = "0"
+@@@
+### cb2.composite-ok
+[sysctl]
+"net.inet.ip.forwarding" = "1"
+[interfaces.em0]
+ips = ["192.168.1.1/24"]
+up = true
+[firewall]
+rules = ["block all"]
+[routing.static]
+"10.99.0.0/24" = { gateway = "10.99.7.2" }
+@@@

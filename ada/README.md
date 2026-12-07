@@ -875,3 +875,73 @@ Everything lives under `/tmp/omnid-store-*` (removed at exit); the
 flock tests fork children that hold a /tmp lock for 1 second; the
 lock path exercised is the FIXTURE's, never `/var/omnid/lock`; the
 daemon is untouched (verified after every run).
+
+## W4.6.2 — the transaction state machine (`omnid-txn.ad[sb]` + `Cfg.Check`)
+
+`src/txn.rs` (1284 production LOC) and the missing semantic layer
+behind its `parse_cfg` — `model.rs Config::check()` (1177-1770, the
+W4.7-decided trust boundary) — ported to plain Ada.  With this the
+W4 shell owns the whole commit/revert machinery in-language:
+
+| Unit | Role |
+|---|---|
+| `omnid-cfg.ad[sb]` (+`Check`) | the full `check()` transcription (~60 error arms, byte-identical texts, exact iteration order).  The DECISIONS run the proved/port validators in-language: `Net.Parse_Ipv4/Parse_Addr_Prefix/Valid_Ip46`, `Valid.Valid_Wg_Key/Valid_Hostname/Valid_Secret_Path/Valid_Wg_Iface_Name/Valid_Pf_Table_Entry/Valid_Pf_Net`, `Model.Parse_Mac/Parse_Endpoint`, `Privsep.Valid_Desc/Valid_Sysctl_*`, `Wgcrypt.Wg_Public_From_Private` (the self-peer reject). |
+| `omnid-jsonx.ad[sb]` | the serde_json VALUE MODEL (W4.6.2 addition): sorted-key objects (BTreeMap parity), `To_Compact` = `to_string`, `To_Pretty` = `to_string_pretty` (2-space indent, `{}`/`[]` collapse), and a strict `Parse` (used to embed the registry drift report as a nested value).  Every txn API returns these documents. |
+| `omnid-txn.ad[sb]` | `run_deploy` (parse → validate → snapshot → WAL → apply → verify → record), the revert ladder (target → rescue, verified), commit (+commit-confirm), confirm, rollback (pending + N arms, the v1.0.1 u64 bounds), expiry_revert (v1.0.2 terminal ladder), crash_recovery (v0.13.3 regular-files-only), check/diff/status/history/audit/repair_if_drift/quarantine_canonical/load, `Redact_Secrets` = the PROVED `Omnid.Redact` core. |
+
+### Differential (`tests/run_txn.sh`)
+
+A SECOND oracle bin (`sys_oracle/src/bin/txn_oracle.rs`): the main
+oracle's `crate::event` is the watcher's recording stub, but the
+verbatim txn.rs needs the REAL event.rs — so the txn differential
+gets its own crate root (sys/crypto/model/privsep/store/event/diff/
+pf/adapters/txn all verbatim; ops = `txn_ops_stub.rs`, the
+adapter_ops_stub fork whose **pf_load simulates the kernel load**:
+the loaded artifact's marker rules become the live ruleset — with
+time-derived txn ids, verify() could never pass otherwise, exactly
+like a real `pfctl -f`).
+
+The corpus: the 113-case shared `txn_corpus.txt` (every check()
+error arm + parse shapes + the empty string; one file, read by
+both sides), the redact corpora (parity + the asserted v2.0 L3
+divergences), and the full pipeline over a real store fixture —
+empty-store matrix, commit/confirm/expiry (the verified revert +
+the v1.0.2 hostile-pending terminal ladder), rollback (incl.
+`n = u64::MAX`), crash recovery (leftover WAL + the planted
+`*.json` directory), audit/audit --fix (file, running, and iface
+drift), repair_if_drift (pf/unbound/dhcpd/none), quarantine
+stash+restore, and the masked event-log tail.  Time-derived values
+masked IN-MODE (identical algorithm both sides: ts, deadlines,
+durations, txn ids, quarantine stash names, want_sha — the
+regenerated pf artifact embeds the txn id); the per-side fixture
+roots are sed-scrubbed in the driver.
+
+**Result: PASS, 928 lines, stable across reruns.**
+
+### Recorded divergences and notes
+
+* **`parse_endpoint` accepts `"+5"`** in the retained Rust
+  reference (`u16::from_str`), the PROVED core rejects it — the
+  v2.0 live-proven L1 divergence (skill precedent).  The `+5`
+  endpoint is OUT of the shared corpus (documented protocol
+  limit); the live-rejected golden remains in spark-core.
+* **`omnid audit` (no --fix) omits `iked_drift`** from its JSON —
+  a reference quirk (txn.rs:868-874; the fix arm and `status`
+  both have it, and any_drift still counts it).  The port
+  mirrors the oracle exactly; flagged for an upstream followup.
+* **Textless store error arms**: corrupt pending/state/history
+  surfaces as fixed texts ("pending corrupt", "history index
+  corrupt") — the W4.3 store API carries Kinds, not texts; the
+  corpus never plants corrupt files (the store suite owns that
+  class).
+* **The unbound commit case** fails at verify on r1 by design of
+  the LIVE box: the resolver verify reads the real
+  /etc/resolv.conf, which does not lead with a local unbound —
+  the oracle and the port agree on it (deterministic per-boot;
+  the APPLY_FAIL → auto-revert → `action: none` sequence is part
+  of the pinned transcript).
+* Jsonx documents are access-backed; `Free_Json` releases them
+  (used by the harness; the W4.6 mains must call it per RPC).
+* `c35`'s original `endpoint = "1.2.3.4:+5"` moved to the
+  recorded-divergence class above; the shared corpus uses
+  `notaport` (both reject).

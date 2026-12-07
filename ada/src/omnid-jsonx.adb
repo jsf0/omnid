@@ -1,8 +1,7 @@
 with Ada.Strings.Unbounded;
+with Interfaces;
 
 package body Omnid.Jsonx is
-
-   package US renames Ada.Strings.Unbounded;
 
    function Jstr (S : String) return String is
       Acc : US.Unbounded_String;
@@ -14,7 +13,8 @@ package body Omnid.Jsonx is
          begin
             case C is
                when '"' =>
-                  US.Append (Acc, "\""");   --  backslash + quote
+                  US.Append (Acc, '\');
+                  US.Append (Acc, '"');   --  backslash + quote
                when ASCII.SO =>
                   US.Append (Acc, "\b");
                when ASCII.FF =>
@@ -46,5 +46,603 @@ package body Omnid.Jsonx is
    begin
       return (1 => Hex (V / 16 + 1), 2 => Hex (V mod 16 + 1));
    end Hex2;
+
+   ----------------------------------------------------------------
+   --  the value model: constructors
+   ----------------------------------------------------------------
+   function Jnullv return Json_Value is
+     (Kind => J_Null);
+
+   function Jboolv (B : Boolean) return Json_Value is
+     (Kind => J_Bool, B => B);
+
+   function Jintv (N : Interfaces.Unsigned_64) return Json_Value is
+     (Kind => J_Int, N => N);
+
+   function Jstrv (S : String) return Json_Value is
+     (Kind => J_Str, S => US.To_Unbounded_String (S));
+
+   function Jfloat_Img (Img : String) return Json_Value is
+     (Kind => J_Float, Img => US.To_Unbounded_String (Img));
+
+   function Jarrv return Json_Value is
+     (Kind => J_Arr, A => <>);
+
+   function Jobjv return Json_Value is
+     (Kind => J_Obj, O => <>);
+
+   procedure Append (A : in out Json_Value; V : Json_Value) is
+      Ref : constant Json_Ref := new Json_Value'(V);
+   begin
+      if A.Kind = J_Arr then
+         Json_Vectors.Append (A.A, Ref);
+      end if;
+   end Append;
+
+   procedure Set (O : in out Json_Value; Key : String;
+                 V : Json_Value) is
+      Ref : constant Json_Ref := new Json_Value'(V);
+   begin
+      if O.Kind = J_Obj then
+         Json_Object_Maps.Include (O.O, Key, Ref);
+      end if;
+   end Set;
+
+   ----------------------------------------------------------------
+   --  renderers
+   ----------------------------------------------------------------
+   --  a member's flat text (compact form); strings through Jstr
+   function Compact_One (V : Json_Value) return String;
+
+   function U64_Img (N : Interfaces.Unsigned_64) return String is
+      use type Interfaces.Unsigned_64;
+      Buf : String (1 .. 24);
+      Pos : Natural := 0;
+      X   : Interfaces.Unsigned_64 := N;
+   begin
+      if X = 0 then
+         return "0";
+      end if;
+      while X > 0 loop
+         Pos := Pos + 1;
+         Buf (Pos) :=
+           Character'Val (48 + Natural (X mod 10));
+         X := X / 10;
+      end loop;
+      return Buf (1 .. Pos);
+   end U64_Img;
+
+   function Rev (S : String) return String is
+      R : String (S'Range);
+   begin
+      for I in S'Range loop
+         R (S'Last - (I - S'First)) := S (I);
+      end loop;
+      return R;
+   end Rev;
+
+   function Compact_One (V : Json_Value) return String is
+      Acc  : US.Unbounded_String;
+      C, N : Json_Object_Maps.Cursor;
+      use type Json_Object_Maps.Cursor;
+      I    : Natural := 0;
+      VC   : Json_Vectors.Cursor;
+      use type Json_Vectors.Cursor;
+   begin
+      case V.Kind is
+         when J_Null =>
+            return "null";
+         when J_Bool =>
+            if V.B then
+               return "true";
+            else
+               return "false";
+            end if;
+         when J_Int =>
+            return Rev (U64_Img (V.N));
+         when J_Float =>
+            return US.To_String (V.Img);
+         when J_Str =>
+            return Jstr (US.To_String (V.S));
+         when J_Arr =>
+            US.Append (Acc, "[");
+            VC := Json_Vectors.First (V.A);
+            while VC /= Json_Vectors.No_Element loop
+               US.Append (Acc,
+                 Compact_One (Json_Vectors.Element (VC).all));
+               if Json_Vectors.Has_Element
+                    (Json_Vectors.Next (VC))
+               then
+                  US.Append (Acc, ",");
+               end if;
+               VC := Json_Vectors.Next (VC);
+            end loop;
+            US.Append (Acc, "]");
+            return US.To_String (Acc);
+         when J_Obj =>
+            US.Append (Acc, "{");
+            C := Json_Object_Maps.First (V.O);
+            while C /= Json_Object_Maps.No_Element loop
+               N := Json_Object_Maps.Next (C);
+               I := I + 1;
+               US.Append (Acc,
+                 Jstr (Json_Object_Maps.Key (C)) & ":"
+                 & Compact_One
+                     (Json_Object_Maps.Element (C).all));
+               if N /= Json_Object_Maps.No_Element then
+                  US.Append (Acc, ",");
+               end if;
+               C := N;
+            end loop;
+            US.Append (Acc, "}");
+            return US.To_String (Acc);
+      end case;
+   end Compact_One;
+
+   function To_Compact (V : Json_Value) return String is
+   begin
+      return Compact_One (V);
+   end To_Compact;
+
+   --  pretty: 2-space indent, one member per line; empty
+   --  containers collapse ({}/[]) exactly like serde_json
+   procedure Pretty_One (V : Json_Value; Ind : Natural;
+                         Acc : in out US.Unbounded_String);
+
+   procedure Indent (Acc : in out US.Unbounded_String;
+                     N : Natural) is
+   begin
+      for I in 1 .. N loop
+         US.Append (Acc, "  ");
+      end loop;
+   end Indent;
+
+   procedure Pretty_One (V : Json_Value; Ind : Natural;
+                         Acc : in out US.Unbounded_String) is
+      C, N : Json_Object_Maps.Cursor;
+      use type Json_Object_Maps.Cursor;
+      VC, VN : Json_Vectors.Cursor;
+      use type Json_Vectors.Cursor;
+   begin
+      case V.Kind is
+         when J_Null | J_Bool | J_Int | J_Float | J_Str =>
+            US.Append (Acc, Compact_One (V));
+         when J_Arr =>
+            if Json_Vectors.Is_Empty (V.A) then
+               US.Append (Acc, "[]");
+               return;
+            end if;
+            US.Append (Acc, "[");
+            VC := Json_Vectors.First (V.A);
+            while VC /= Json_Vectors.No_Element loop
+               VN := Json_Vectors.Next (VC);
+               US.Append (Acc, ASCII.LF);
+               Indent (Acc, Ind + 1);
+               Pretty_One (Json_Vectors.Element (VC).all,
+                           Ind + 1, Acc);
+               if VN /= Json_Vectors.No_Element then
+                  US.Append (Acc, ",");
+               end if;
+               VC := VN;
+            end loop;
+            US.Append (Acc, ASCII.LF);
+            Indent (Acc, Ind);
+            US.Append (Acc, "]");
+         when J_Obj =>
+            if Json_Object_Maps.Is_Empty (V.O) then
+               US.Append (Acc, "{}");
+               return;
+            end if;
+            US.Append (Acc, "{");
+            C := Json_Object_Maps.First (V.O);
+            while C /= Json_Object_Maps.No_Element loop
+               N := Json_Object_Maps.Next (C);
+               US.Append (Acc, ASCII.LF);
+               Indent (Acc, Ind + 1);
+               US.Append (Acc, Jstr (Json_Object_Maps.Key (C)));
+               US.Append (Acc, ": ");
+               Pretty_One (Json_Object_Maps.Element (C).all,
+                           Ind + 1, Acc);
+               if N /= Json_Object_Maps.No_Element then
+                  US.Append (Acc, ",");
+               end if;
+               C := N;
+            end loop;
+            US.Append (Acc, ASCII.LF);
+            Indent (Acc, Ind);
+            US.Append (Acc, "}");
+      end case;
+   end Pretty_One;
+
+   function To_Pretty (V : Json_Value) return String is
+      Acc : US.Unbounded_String;
+   begin
+      Pretty_One (V, 0, Acc);
+      return US.To_String (Acc);
+   end To_Pretty;
+
+   ----------------------------------------------------------------
+   --  Parse
+   ----------------------------------------------------------------
+   type P_State is record
+      S   : US.Unbounded_String;   --  the text
+      Pos : Natural := 0;           --  cursor (1-based index)
+      Bad : Boolean := False;
+   end record;
+
+   procedure Skip_WS (P : in out P_State) is
+      T : constant String := US.To_String (P.S);
+   begin
+      while P.Pos < T'Last
+        and then (T (P.Pos + 1) = ' '
+                  or else T (P.Pos + 1) = ASCII.HT
+                  or else T (P.Pos + 1) = ASCII.LF
+                  or else T (P.Pos + 1) = ASCII.CR)
+      loop
+         P.Pos := P.Pos + 1;
+      end loop;
+   end Skip_WS;
+
+   function Parse_One (P : in out P_State) return Json_Value;
+
+   function Hex4 (P : in out P_State) return Natural is
+      T : constant String := US.To_String (P.S);
+      V : Natural := 0;
+   begin
+      if P.Pos + 4 > T'Last then
+         P.Bad := True;
+         return 0;
+      end if;
+      for I in 1 .. 4 loop
+         declare
+            C : constant Character := T (P.Pos + I);
+            D : Natural;
+         begin
+            case C is
+               when '0' .. '9' =>
+                  D := Character'Pos (C) - 48;
+               when 'a' .. 'f' =>
+                  D := Character'Pos (C) - 87;
+               when 'A' .. 'F' =>
+                  D := Character'Pos (C) - 55;
+               when others =>
+                  P.Bad := True;
+                  return 0;
+            end case;
+            V := V * 16 + D;
+         end;
+      end loop;
+      P.Pos := P.Pos + 4;
+      return V;
+   end Hex4;
+
+   function Parse_String_Body (P : in out P_State)
+     return US.Unbounded_String is
+      T : constant String := US.To_String (P.S);
+      Acc : US.Unbounded_String;
+   begin
+      --  cursor sits BEFORE the opening quote; advance INSIDE
+      P.Pos := P.Pos + 2;
+      while P.Pos <= T'Last loop
+         declare
+            C : constant Character := T (P.Pos);
+         begin
+            if C = '"' then
+               return Acc;
+            elsif C = '\' then
+               if P.Pos >= T'Last then
+                  P.Bad := True;
+                  return Acc;
+               end if;
+               declare
+                  E : constant Character := T (P.Pos + 1);
+               begin
+                  case E is
+                     when '"' =>
+                        US.Append (Acc, '"');
+                     when '\' =>
+                        US.Append (Acc, '\');
+                     when '/' =>
+                        US.Append (Acc, '/');
+                     when 'b' =>
+                        US.Append (Acc, ASCII.BS);
+                     when 'f' =>
+                        US.Append (Acc, ASCII.FF);
+                     when 'n' =>
+                        US.Append (Acc, ASCII.LF);
+                     when 'r' =>
+                        US.Append (Acc, ASCII.CR);
+                     when 't' =>
+                        US.Append (Acc, ASCII.HT);
+                     when 'u' =>
+                        P.Pos := P.Pos + 1;
+                        declare
+                           V : constant Natural := Hex4 (P);
+                        begin
+                           if P.Bad then
+                              return Acc;
+                           end if;
+                           --  the shell emits BMP chars only via
+                           --  \u00xx control escapes; raw UTF-8
+                           --  everywhere else.  Encode <= 0x7F
+                           --  directly; else re-encode UTF-8.
+                           if V <= 16#7F# then
+                              US.Append (Acc,
+                                Character'Val (V));
+                           elsif V <= 16#7FF# then
+                              US.Append (Acc, Character'Val
+                                (16#C0# + V / 64));
+                              US.Append (Acc, Character'Val
+                                (16#80# + (V mod 64)));
+                           else
+                              US.Append (Acc, Character'Val
+                                (16#E0# + V / 4096));
+                              US.Append (Acc, Character'Val
+                                (16#80#
+                                 + ((V / 64) mod 64)));
+                              US.Append (Acc, Character'Val
+                                (16#80# + (V mod 64)));
+                           end if;
+                        end;
+                     when others =>
+                        P.Bad := True;
+                        return Acc;
+                  end case;
+                  P.Pos := P.Pos + 1;
+               end;
+            else
+               US.Append (Acc, C);
+            end if;
+         end;
+         P.Pos := P.Pos + 1;
+      end loop;
+      P.Bad := True;
+      return Acc;
+   end Parse_String_Body;
+
+   function Parse_Number (P : in out P_State)
+     return Json_Value is
+      use type Interfaces.Unsigned_64;
+      T  : constant String := US.To_String (P.S);
+      S0 : constant Natural := P.Pos + 1;
+      S1 : Natural;
+      Is_Int : Boolean := True;
+   begin
+      P.Pos := P.Pos + 1;
+      while P.Pos < T'Last loop
+         declare
+            C : constant Character := T (P.Pos + 1);
+         begin
+            exit when C = ',' or else C = '}' or else C = ']'
+              or else C = ' ' or else C = ASCII.LF
+              or else C = ASCII.CR or else C = ASCII.HT;
+            if C = '.' or else C = 'e' or else C = 'E'
+              or else C = '-' or else C = '+'
+            then
+               Is_Int := False;
+            elsif C not in '0' .. '9' then
+               P.Bad := True;
+               return Jnullv;
+            end if;
+         end;
+         P.Pos := P.Pos + 1;
+      end loop;
+      S1 := P.Pos;
+      if S1 > T'Last then
+         S1 := T'Last;
+      end if;
+      declare
+         Txt_N : constant String := T (S0 .. S1);
+      begin
+         if Is_Int then
+            declare
+               V : Interfaces.Unsigned_64 := 0;
+            begin
+               for I in Txt_N'Range loop
+                  if Txt_N (I) in '0' .. '9' then
+                     V := V * 10;
+                     V := V
+                       + Interfaces.Unsigned_64
+                           (Character'Pos (Txt_N (I)) - 48);
+                  end if;
+               end loop;
+               return Jintv (V);
+            end;
+         end if;
+         return Jfloat_Img (Txt_N);
+      end;
+   end Parse_Number;
+
+   function Parse_One (P : in out P_State) return Json_Value is
+      T : constant String := US.To_String (P.S);
+   begin
+      Skip_WS (P);
+      if P.Pos >= T'Last then
+         P.Bad := True;
+         return Jnullv;
+      end if;
+      declare
+         C : constant Character := T (P.Pos + 1);
+      begin
+         if C = '{' then
+            P.Pos := P.Pos + 1;
+            declare
+               O : Json_Value := Jobjv;
+            begin
+               Skip_WS (P);
+               if P.Pos < T'Last
+                 and then T (P.Pos + 1) = '}'
+               then
+                  P.Pos := P.Pos + 1;
+                  return O;
+               end if;
+               loop
+                  Skip_WS (P);
+                  if P.Pos >= T'Last
+                    or else T (P.Pos + 1) /= '"'
+                  then
+                     P.Bad := True;
+                     return Jnullv;
+                  end if;
+                  declare
+                     K : constant US.Unbounded_String :=
+                       Parse_String_Body (P);
+                     V : Json_Value;
+                  begin
+                     Skip_WS (P);
+                     if P.Pos >= T'Last
+                       or else T (P.Pos + 1) /= ':'
+                     then
+                        P.Bad := True;
+                        return Jnullv;
+                     end if;
+                     P.Pos := P.Pos + 1;
+                     V := Parse_One (P);
+                     if P.Bad then
+                        return Jnullv;
+                     end if;
+                     Set (O, US.To_String (K), V);
+                  end;
+                  Skip_WS (P);
+                  if P.Pos >= T'Last then
+                     P.Bad := True;
+                     return Jnullv;
+                  end if;
+                  if T (P.Pos + 1) = ',' then
+                     P.Pos := P.Pos + 1;
+                  elsif T (P.Pos + 1) = '}' then
+                     P.Pos := P.Pos + 1;
+                     return O;
+                  else
+                     P.Bad := True;
+                     return Jnullv;
+                  end if;
+               end loop;
+            end;
+         elsif C = '[' then
+            P.Pos := P.Pos + 1;
+            declare
+               A : Json_Value := Jarrv;
+            begin
+               Skip_WS (P);
+               if P.Pos < T'Last
+                 and then T (P.Pos + 1) = ']'
+               then
+                  P.Pos := P.Pos + 1;
+                  return A;
+               end if;
+               loop
+                  declare
+                     V : constant Json_Value := Parse_One (P);
+                  begin
+                     if P.Bad then
+                        return Jnullv;
+                     end if;
+                     Append (A, V);
+                  end;
+                  Skip_WS (P);
+                  if P.Pos >= T'Last then
+                     P.Bad := True;
+                     return Jnullv;
+                  end if;
+                  if T (P.Pos + 1) = ',' then
+                     P.Pos := P.Pos + 1;
+                  elsif T (P.Pos + 1) = ']' then
+                     P.Pos := P.Pos + 1;
+                     return A;
+                  else
+                     P.Bad := True;
+                     return Jnullv;
+                  end if;
+               end loop;
+            end;
+         elsif C = '"' then
+            return Jstrv
+              (US.To_String (Parse_String_Body (P)));
+         elsif C = 't' then
+            if P.Pos + 4 <= T'Last
+              and then T (P.Pos + 1 .. P.Pos + 4) = "true"
+            then
+               P.Pos := P.Pos + 4;
+               return Jboolv (True);
+            end if;
+            P.Bad := True;
+            return Jnullv;
+         elsif C = 'f' then
+            if P.Pos + 5 <= T'Last
+              and then T (P.Pos + 1 .. P.Pos + 5) = "false"
+            then
+               P.Pos := P.Pos + 5;
+               return Jboolv (False);
+            end if;
+            P.Bad := True;
+            return Jnullv;
+         elsif C = 'n' then
+            if P.Pos + 4 <= T'Last
+              and then T (P.Pos + 1 .. P.Pos + 4) = "null"
+            then
+               P.Pos := P.Pos + 4;
+               return Jnullv;
+            end if;
+            P.Bad := True;
+            return Jnullv;
+         elsif C = '-' or else C in '0' .. '9' then
+            return Parse_Number (P);
+         else
+            P.Bad := True;
+            return Jnullv;
+         end if;
+      end;
+   end Parse_One;
+
+   function Parse (S : String) return Json_Value is
+      P : P_State;
+   begin
+      P.S := US.To_Unbounded_String (S);
+      P.Pos := S'First - 1;
+      declare
+         V : constant Json_Value := Parse_One (P);
+      begin
+         if P.Bad then
+            return Jnullv;
+         end if;
+         Skip_WS (P);
+         --  trailing garbage => not well-formed
+         if P.Pos < S'Last then
+            return Jnullv;
+         end if;
+         return V;
+      end;
+   end Parse;
+
+   ----------------------------------------------------------------
+   --  release
+   ----------------------------------------------------------------
+   procedure Free_Json (V : in out Json_Value) is
+      VC : Json_Vectors.Cursor;
+      C  : Json_Object_Maps.Cursor;
+      R  : Json_Ref;
+   begin
+      case V.Kind is
+         when J_Arr =>
+            VC := Json_Vectors.First (V.A);
+            while Json_Vectors.Has_Element (VC) loop
+               R := Json_Vectors.Element (VC);
+               Free_Json (R.all);
+               Json_Vectors.Next (VC);
+            end loop;
+            Json_Vectors.Clear (V.A);
+         when J_Obj =>
+            C := Json_Object_Maps.First (V.O);
+            while Json_Object_Maps.Has_Element (C) loop
+               R := Json_Object_Maps.Element (C);
+               Free_Json (R.all);
+               Json_Object_Maps.Next (C);
+            end loop;
+            Json_Object_Maps.Clear (V.O);
+         when others =>
+            null;
+      end case;
+   end Free_Json;
 
 end Omnid.Jsonx;

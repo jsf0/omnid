@@ -1,4 +1,15 @@
+with Ada.Strings.Unbounded;
+with Interfaces;
+with Omnid.Jsonx;
+with Omnid.Model;
+with Omnid.Net;
+with Omnid.Privsep;
+with Omnid.Valid;
+with Omnid.Wgcrypt;
+
 package body Omnid.Cfg is
+
+   package US renames Ada.Strings.Unbounded;
 
    ----------------
    -- Empty_Config --
@@ -22,5 +33,1789 @@ package body Omnid.Cfg is
               Interfaces => Iface_Maps.Empty_Map,
               others     => <>);
    end Sysctl_Config;
+
+   ----------------------------------------------------------------
+   --  Check — model.rs Config::check() (1177-1770).  Helper specs
+   --  first (several bodies use each other), then bodies, then the
+   --  transcription.  Error TEXTS are the reference's byte for
+   --  byte; the DECISIONS run the proved/port W4 validators
+   --  in-language wherever they exist.
+   ----------------------------------------------------------------
+
+   --  Rust {:?} over the reachable printable-ASCII language
+   function Dq (S : String) return String renames Jsonx.Jstr;
+
+   function Errv (Msg : String) return Check_Result_T;
+   function Okv return Check_Result_T;
+
+   --  decimal images (Rust {} — no leading space)
+   function Uimg (V : Interfaces.Unsigned_32) return String;
+   function Uimg16 (V : Interfaces.Unsigned_16) return String;
+
+   --  charset helpers
+   function Every_Char (S : String;
+                 Ok : access function
+                        (C : Character) return Boolean)
+     return Boolean;
+   function Is_Alnum (C : Character) return Boolean;
+   function All_Alpha_Num (S : String) return Boolean;
+   function All_Lower_Or_Digit (S : String) return Boolean;
+   function All_Graphic (S : String) return Boolean;
+   function All_Graphic_Or_Space (S : String) return Boolean;
+   function All_Lower_Dash (S : String) return Boolean;
+   function All_Host_Name (S : String) return Boolean;
+   function All_Fqdn (S : String) return Boolean;
+
+   function Contains_Sub (S : String; Lit : String)
+     return Boolean;
+   function Contains_Space (S : String) return Boolean;
+   function Has (V : Str_Vector.Vector; S : String)
+     return Boolean;
+   function Labels_Count (S : String) return Natural;
+
+   --  secret-path / secret-name reference error texts (decisions:
+   --  the PROVED Omnid.Valid.Valid_Secret_Path / _Name)
+   function Secret_Name_Err (S : String) return String;
+   function Secret_Path_Err (S : String) return String;
+
+   --  privsep.rs texts (decisions: the W4.2 ported validators)
+   function Sysctl_Name_Err (S : String) return String;
+   function Sysctl_Value_Err (S : String) return String;
+
+   --  model.rs raw_line_lexeme + the four raw-line checkers
+   function Lexeme_Err (Line : String; What : String;
+                        Secret_Present : Boolean;
+                        Secret_Word    : String) return String;
+   function First_Token (Line : String) return String;
+   function Bgpd_Raw_Err (Line : String; Is_Rule : Boolean)
+     return String;
+   function Bgpd_Nbr_Extra_Err (Line : String) return String;
+   function Iked_Global_Err (Line : String) return String;
+   function Iked_Extra_Err (Line : String) return String;
+
+   --  model.rs ip_in_prefix
+   function Ip_In_Prefix (Addr, Net : Interfaces.Unsigned_32;
+                          Plen : Natural) return Boolean;
+
+   --  model.rs valid_mac -> the normalized image ("" = invalid);
+   --  decision: the PROVED Omnid.Model.Parse_Mac
+   function Mac_Image (S : String) return String;
+
+   --  split_once('#') position (0 = no '#')
+   function Hash_Pos (S : String) return Natural;
+
+   --  the iked selector discipline (model.rs:1491)
+   function Selector_Err (S : String) return String;
+
+   ----------------------------------------------------------------
+   --  helper bodies
+   ----------------------------------------------------------------
+
+   function Errv (Msg : String) return Check_Result_T is
+     (Ok => False, Err => US.To_Unbounded_String (Msg));
+
+   function Okv return Check_Result_T is
+     (Ok => True, Err => US.Null_Unbounded_String);
+
+   function Uimg (V : Interfaces.Unsigned_32) return String is
+      Img : constant String := Interfaces.Unsigned_32'Image (V);
+   begin
+      if Img (Img'First) = ' ' then
+         return Img (Img'First + 1 .. Img'Last);
+      end if;
+      return Img;
+   end Uimg;
+
+   function Uimg16 (V : Interfaces.Unsigned_16) return String is
+      Img : constant String := Interfaces.Unsigned_16'Image (V);
+   begin
+      if Img (Img'First) = ' ' then
+         return Img (Img'First + 1 .. Img'Last);
+      end if;
+      return Img;
+   end Uimg16;
+
+   function Every_Char (S : String;
+                 Ok : access function
+                        (C : Character) return Boolean)
+     return Boolean is
+   begin
+      for I in S'Range loop
+         if not Ok (S (I)) then
+            return False;
+         end if;
+      end loop;
+      return True;
+   end Every_Char;
+
+   function Is_Alnum (C : Character) return Boolean is
+     ((C in 'a' .. 'z') or else (C in 'A' .. 'Z')
+      or else (C in '0' .. '9'));
+
+   function Is_Alpha_Num_Or_Underscore
+     (C : Character) return Boolean is
+   begin
+      return Is_Alnum (C) or else C = '_';
+   end Is_Alpha_Num_Or_Underscore;
+
+   function Is_Lower_Or_Digit (C : Character)
+     return Boolean is
+     ((C in 'a' .. 'z') or else (C in '0' .. '9'));
+
+   function Is_Graphic_Char (C : Character) return Boolean is
+     (C in '!' .. '~');
+
+   function Is_Graphic_Or_Space (C : Character)
+     return Boolean is
+     (C in '!' .. '~' or else C = ' ');
+
+   function Is_Lower_Dash_Char (C : Character)
+     return Boolean is
+   begin
+      return Is_Lower_Or_Digit (C) or else C = '-';
+   end Is_Lower_Dash_Char;
+
+   function Is_Host_Name_Char (C : Character)
+     return Boolean is
+   begin
+      return Is_Alnum (C) or else C = '-' or else C = '_'
+        or else C = '.';
+   end Is_Host_Name_Char;
+
+   function Is_Fqdn_Char (C : Character) return Boolean is
+   begin
+      return Is_Alnum (C) or else C = '-' or else C = '.';
+   end Is_Fqdn_Char;
+
+   function All_Alpha_Num (S : String) return Boolean is
+   begin
+      return Every_Char (S, Is_Alnum'Access);
+   end All_Alpha_Num;
+
+   function All_Lower_Or_Digit (S : String) return Boolean is
+   begin
+      return Every_Char (S, Is_Lower_Or_Digit'Access);
+   end All_Lower_Or_Digit;
+
+   function All_Graphic (S : String) return Boolean is
+   begin
+      return Every_Char (S, Is_Graphic_Char'Access);
+   end All_Graphic;
+
+   function All_Graphic_Or_Space (S : String)
+     return Boolean is
+   begin
+      return Every_Char (S, Is_Graphic_Or_Space'Access);
+   end All_Graphic_Or_Space;
+
+   function All_Lower_Dash (S : String) return Boolean is
+   begin
+      return Every_Char (S, Is_Lower_Dash_Char'Access);
+   end All_Lower_Dash;
+
+   function All_Host_Name (S : String) return Boolean is
+   begin
+      return Every_Char (S, Is_Host_Name_Char'Access);
+   end All_Host_Name;
+
+   function All_Fqdn (S : String) return Boolean is
+   begin
+      return Every_Char (S, Is_Fqdn_Char'Access);
+   end All_Fqdn;
+
+   function Contains_Sub (S : String; Lit : String)
+     return Boolean is
+   begin
+      if S'Length < Lit'Length then
+         return False;
+      end if;
+      for I in S'First .. S'Last - Lit'Length + 1 loop
+         if S (I .. I + Lit'Length - 1) = Lit then
+            return True;
+         end if;
+      end loop;
+      return False;
+   end Contains_Sub;
+
+   function Contains_Space (S : String) return Boolean is
+   begin
+      for I in S'Range loop
+         if S (I) = ' ' or else S (I) = ASCII.HT
+           or else S (I) = ASCII.LF or else S (I) = ASCII.CR
+         then
+            return True;
+         end if;
+      end loop;
+      return False;
+   end Contains_Space;
+
+   function Has (V : Str_Vector.Vector; S : String)
+     return Boolean is
+      Cur : Str_Vector.Cursor := Str_Vector.First (V);
+      use type Str_Vector.Cursor;
+   begin
+      while Cur /= Str_Vector.No_Element loop
+         if Str_Vector.Element (Cur) = S then
+            return True;
+         end if;
+         Str_Vector.Next (Cur);
+      end loop;
+      return False;
+   end Has;
+
+   function Labels_Count (S : String) return Natural is
+      N : Natural := 0;
+   begin
+      if S'Length = 0 then
+         return 0;
+      end if;
+      for I in S'Range loop
+         if S (I) = '.' then
+            N := N + 1;
+         end if;
+      end loop;
+      return N + 1;
+   end Labels_Count;
+
+   function Secret_Name_Err (S : String) return String is
+   begin
+      if S'Length = 0 or else S'Length > 48
+        or else Contains_Sub (S, "..")
+        or else Contains_Sub (S, "/")
+      then
+         return "bad secret name " & Dq (S);
+      end if;
+      if not Is_Alnum (S (S'First)) then
+         return "bad secret name " & Dq (S)
+           & " (must start alphanumeric)";
+      end if;
+      for I in S'Range loop
+         if not (Is_Alnum (S (I)) or else S (I) = '.'
+                 or else S (I) = '-' or else S (I) = '_')
+         then
+            return "bad secret name " & Dq (S);
+         end if;
+      end loop;
+      return "";
+   end Secret_Name_Err;
+
+   function Secret_Path_Err (S : String) return String is
+      Dir : constant String := "/var/omnid/secrets";
+   begin
+      if Valid.Valid_Secret_Path (S) then
+         return "";
+      end if;
+      --  render the reference's two arms: not-under-dir, then
+      --  the name error (same accept language)
+      if S'Length < Dir'Length + 1
+        or else S (S'First .. S'First + Dir'Length - 1) /= Dir
+        or else S (S'First + Dir'Length) /= '/'
+      then
+         return "secret path must be under " & Dir
+           & " (got " & Dq (S) & ")";
+      end if;
+      declare
+         Rest : constant String :=
+           S (S'First + Dir'Length + 1 .. S'Last);
+      begin
+         return Secret_Name_Err (Rest);
+      end;
+   end Secret_Path_Err;
+
+   function Sysctl_Name_Err (S : String) return String is
+   begin
+      if not Privsep.Valid_Sysctl_Name (S) then
+         return "bad sysctl name " & Dq (S);
+      end if;
+      return "";
+   end Sysctl_Name_Err;
+
+   function Sysctl_Value_Err (S : String) return String is
+   begin
+      if Privsep.Valid_Sysctl_Value (S) then
+         return "";
+      end if;
+      if S'Length = 0 or else S'Length > 128 then
+         return "bad sysctl value " & Dq (S)
+           & " (want 1..=128 bytes)";
+      end if;
+      if S (S'First) = '-' then
+         return "bad sysctl value " & Dq (S)
+           & " (no leading dash)";
+      end if;
+      if Contains_Sub (S, "=") then
+         return "bad sysctl value " & Dq (S)
+           & " (no '=' inside values)";
+      end if;
+      return "bad sysctl value " & Dq (S)
+        & " (printable ASCII only, no spaces)";
+   end Sysctl_Value_Err;
+
+   function Lexeme_Err (Line : String; What : String;
+                        Secret_Present : Boolean;
+                        Secret_Word    : String) return String is
+   begin
+      if Line'Length = 0 or else Line'Length > 512 then
+         return What & ": must be 1..=512 bytes (got "
+           & Uimg (Interfaces.Unsigned_32 (Line'Length)) & ")";
+      end if;
+      if Contains_Sub (Line, (1 => ASCII.LF))
+        or else Contains_Sub (Line, (1 => ASCII.CR))
+      then
+         return What
+           & ": one statement per entry (no embedded newlines)";
+      end if;
+      if not All_Graphic_Or_Space (Line) then
+         return What & ": printable ASCII only";
+      end if;
+      if Line (Line'First) = '#'
+        or else Line (Line'First) = '-'
+      then
+         return What & ": no comment or dash-leading lines";
+      end if;
+      if Secret_Present
+        and then Contains_Sub (Line, Secret_Word)
+      then
+         return What & ": the " & Dq (Secret_Word)
+           & " keyword is banned in raw lines"
+           & " — secrets travel via the secret store only";
+      end if;
+      return "";
+   end Lexeme_Err;
+
+   function First_Token (Line : String) return String is
+      I : Natural := Line'First;
+      J : Natural := Line'First;
+   begin
+      while I <= Line'Last
+        and then (Line (I) = ' ' or else Line (I) = ASCII.HT)
+      loop
+         I := I + 1;
+      end loop;
+      J := I;
+      while J <= Line'Last
+        and then Line (J) /= ' '
+        and then Line (J) /= ASCII.HT
+      loop
+         J := J + 1;
+      end loop;
+      if I > Line'Last then
+         return "";
+      end if;
+      return Line (I .. J - 1);
+   end First_Token;
+
+   function Bgpd_Raw_Err (Line : String; Is_Rule : Boolean)
+     return String is
+      E   : constant String :=
+        Lexeme_Err (Line, "bgpd raw line", True, "md5sig");
+      Tok : constant String := First_Token (Line);
+   begin
+      if E /= "" then
+         return E;
+      end if;
+      if Is_Rule then
+         if Tok /= "allow" and then Tok /= "deny"
+           and then Tok /= "match"
+         then
+            return "bgpd.policy rules must start with"
+              & " allow|deny|match (bgpd.conf(5) FILTER), got "
+              & Dq (Tok);
+         end if;
+      else
+         if Tok = "neighbor" or else Tok = "AS"
+           or else Tok = "router-id" or else Tok = "network"
+           or else Tok = "fib-update"
+         then
+            return "bgpd.policy defines: " & Dq (Tok)
+              & " is owned by the typed [bgpd] sections";
+         end if;
+      end if;
+      return "";
+   end Bgpd_Raw_Err;
+
+   function Bgpd_Nbr_Extra_Err (Line : String)
+     return String is
+      E   : constant String :=
+        Lexeme_Err (Line, "bgpd raw line", True, "md5sig");
+      Tok : constant String := First_Token (Line);
+   begin
+      if E /= "" then
+         return E;
+      end if;
+      if Tok = "remote-as" or else Tok = "descr"
+        or else Tok = "local-address" or else Tok = "multihop"
+        or else Tok = "route-reflector"
+      then
+         return "bgpd.neighbors extra: " & Dq (Tok)
+           & " is owned by the typed neighbor fields";
+      end if;
+      return "";
+   end Bgpd_Nbr_Extra_Err;
+
+   function Iked_Global_Err (Line : String) return String is
+      E   : constant String :=
+        Lexeme_Err (Line, "iked globals", False, "");
+      Tok : constant String := First_Token (Line);
+   begin
+      if E /= "" then
+         return E;
+      end if;
+      if Tok = "user" or else Tok = "psk"
+        or else Tok = "include" or else Tok = "ikev2"
+      then
+         return "iked.globals: " & Dq (Tok)
+           & " is not allowed as a raw global (user/psk are"
+           & " secrets — use the secret store; policies are"
+           & " typed)";
+      end if;
+      return "";
+   end Iked_Global_Err;
+
+   function Iked_Extra_Err (Line : String) return String is
+      E   : constant String :=
+        Lexeme_Err (Line, "iked policy clause", True, "psk");
+      Tok : constant String := First_Token (Line);
+   begin
+      if E /= "" then
+         return E;
+      end if;
+      if Tok /= "ikesa" and then Tok /= "childsa"
+        and then Tok /= "lifetime" and then Tok /= "config"
+        and then Tok /= "iface" and then Tok /= "tag"
+        and then Tok /= "tap"
+      then
+         return "iked.policies extra: " & Dq (Tok)
+           & " is not a known iked policy clause position (want"
+           & " ikesa|childsa|lifetime|config|iface|tag|tap)";
+      end if;
+      return "";
+   end Iked_Extra_Err;
+
+   function Ip_In_Prefix (Addr, Net : Interfaces.Unsigned_32;
+                          Plen : Natural) return Boolean is
+      use type Interfaces.Unsigned_32;
+   begin
+      if Plen = 0 then
+         return True;
+      end if;
+      declare
+         Mask : Interfaces.Unsigned_32;
+      begin
+         if Plen >= 32 then
+            Mask := 16#FFFF_FFFF#;
+         else
+            Mask := Interfaces.Shift_Left
+              (16#FFFF_FFFF#, 32 - Plen);
+         end if;
+         return (Addr and Mask) = (Net and Mask);
+      end;
+   end Ip_In_Prefix;
+
+   function Mac_Image (S : String) return String is
+      R : constant Model.Mac_Value_Result := Model.Parse_Mac (S);
+   begin
+      if R.Ok then
+         return Model.Image_Mac (R.Mac);
+      end if;
+      return "";
+   end Mac_Image;
+
+   function Hash_Pos (S : String) return Natural is
+   begin
+      for I in S'Range loop
+         if S (I) = '#' then
+            return I;
+         end if;
+      end loop;
+      return 0;
+   end Hash_Pos;
+
+   function Selector_Err (S : String) return String is
+   begin
+      if S'Length = 0 or else S'Length > 64
+        or else S (S'First) = '-'
+      then
+         return "bad selector " & Dq (S);
+      end if;
+      for I in S'Range loop
+         if not (Is_Alnum (S (I)) or else S (I) = '.'
+                 or else S (I) = ':' or else S (I) = '/'
+                 or else S (I) = '-' or else S (I) = '_')
+         then
+            return "bad selector " & Dq (S);
+         end if;
+      end loop;
+      return "";
+   end Selector_Err;
+
+   ----------------------------------------------------------------
+   --  Check — the model.rs transcription
+   ----------------------------------------------------------------
+   function Check (C : Config_T) return Check_Result_T is
+      use type Interfaces.Unsigned_16;
+      use type Interfaces.Unsigned_32;
+
+      Cur  : Table_Maps.Cursor;
+      CurI : Iface_Maps.Cursor;
+      CurR : Route_Maps.Cursor;
+      CurW : Wg_Maps.Cursor;
+      CurS : Subnet_Maps.Cursor;
+      CurH : Host_Maps.Cursor;
+      CurM : Rec_Maps.Cursor;
+      CurK : Knob_Maps.Cursor;
+      use type Table_Maps.Cursor;
+      use type Iface_Maps.Cursor;
+      use type Route_Maps.Cursor;
+      use type Wg_Maps.Cursor;
+      use type Subnet_Maps.Cursor;
+      use type Host_Maps.Cursor;
+      use type Rec_Maps.Cursor;
+      use type Knob_Maps.Cursor;
+
+   begin
+      --  ---- firewall tables (model.rs:1178-1190)
+      Cur := Table_Maps.First (C.Firewall.Tables);
+      while Cur /= Table_Maps.No_Element loop
+         declare
+            Name  : constant String := Table_Maps.Key (Cur);
+            Addrs : constant Str_Vector.Vector :=
+              Table_Maps.Element (Cur);
+            A : Str_Vector.Cursor :=
+              Str_Vector.First (Addrs);
+            use type Str_Vector.Cursor;
+         begin
+            if Name'Length = 0 or else Name'Length > 63
+              or else not Every_Char (Name,
+                Is_Alpha_Num_Or_Underscore'Access)
+            then
+               return Errv ("invalid table name " & Dq (Name));
+            end if;
+            if Str_Vector.Is_Empty (Addrs) then
+               return Errv ("table <" & Name
+                & "> has no addresses");
+            end if;
+            while A /= Str_Vector.No_Element loop
+               declare
+                  Addr : constant String :=
+                    Str_Vector.Element (A);
+               begin
+                  if not Valid.Valid_Pf_Table_Entry (Addr) then
+                     return Errv ("bad pf table address "
+                                  & Dq (Addr));
+                  end if;
+               end;
+               Str_Vector.Next (A);
+            end loop;
+         end;
+         Table_Maps.Next (Cur);
+      end loop;
+
+      --  ---- management (model.rs:1191-1197)
+      if C.Management.Protect
+        and then U16_Vector.Is_Empty (C.Management.Ports)
+      then
+         return Errv
+           ("management.protect is true but no ports configured");
+      end if;
+      declare
+         N : Str_Vector.Cursor :=
+           Str_Vector.First (C.Management.Nets);
+         use type Str_Vector.Cursor;
+      begin
+         while N /= Str_Vector.No_Element loop
+            declare
+               Net_S : constant String :=
+                 Str_Vector.Element (N);
+            begin
+               if not Valid.Valid_Pf_Net (Net_S) then
+                  return Errv ("bad management net " & Dq (Net_S));
+               end if;
+            end;
+            Str_Vector.Next (N);
+         end loop;
+      end;
+
+      --  ---- interfaces (model.rs:1198-1253)
+      CurI := Iface_Maps.First (C.Interfaces);
+      while CurI /= Iface_Maps.No_Element loop
+         declare
+            Name : constant String := Iface_Maps.Key (CurI);
+            Icfg : constant Iface_T := Iface_Maps.Element (CurI);
+            Ips  : constant Str_Vector.Vector := Icfg.Ips;
+         begin
+            if Name'Length = 0 or else Name'Length > 15
+              or else not All_Lower_Or_Digit (Name)
+            then
+               return Errv ("invalid interface name " & Dq (Name));
+            end if;
+            if Icfg.Description_Present
+              and then not Privsep.Valid_Desc
+                (US.To_String (Icfg.Description))
+            then
+               return Errv ("interfaces." & Name
+                & ": bad description");
+            end if;
+            if Icfg.Dhcp
+              and then not Str_Vector.Is_Empty (Ips)
+            then
+               return Errv ("interfaces." & Name
+                 & ": dhcp = true requires empty ips (the DHCP"
+                 & " address is volatile and owned by dhcpleased)");
+            end if;
+            if Icfg.Wireless_Present then
+               declare
+                  W : constant Wireless_Cfg_T := Icfg.Wireless;
+                  Nwid : constant String :=
+                    US.To_String (W.Nwid);
+                  Key  : constant String :=
+                    US.To_String (W.Wpakey);
+                  Kfile : constant String :=
+                    US.To_String (W.Wpakey_File);
+               begin
+                  if Nwid'Length = 0 or else Nwid'Length > 32
+                    or else Nwid (Nwid'First) = '-'
+                    or else not All_Graphic (Nwid)
+                  then
+                     return Errv ("interfaces." & Name
+                       & ".wireless: bad nwid (1-32 printable"
+                       & " bytes, no spaces)");
+                  end if;
+                  if W.Wpakey_Present
+                    and then not W.Wpakey_File_Present
+                  then
+                     if Key'Length < 8 or else Key'Length > 63
+                       or else not All_Graphic (Key)
+                     then
+                        return Errv ("interfaces." & Name
+                          & ".wireless: bad wpakey (8-63"
+                          & " printable bytes)");
+                     end if;
+                  elsif (not W.Wpakey_Present)
+                    and then W.Wpakey_File_Present
+                  then
+                     declare
+                        E : constant String :=
+                          Secret_Path_Err (Kfile);
+                     begin
+                        if E /= "" then
+                           return Errv ("interfaces." & Name
+                             & ".wireless: " & E);
+                        end if;
+                     end;
+                  else
+                     return Errv ("interfaces." & Name
+                       & ".wireless: exactly one of wpakey /"
+                       & " wpakey_file required");
+                  end if;
+                  if W.Chan = 0 or else W.Chan > 255 then
+                     return Errv ("interfaces." & Name
+                       & ".wireless: bad chan "
+                       & Uimg16 (W.Chan));
+                  end if;
+                  if W.Mode_Present then
+                     declare
+                        M : constant String :=
+                          US.To_String (W.Mode);
+                     begin
+                        if M'Length = 0 or else M'Length > 8
+                          or else not All_Alpha_Num (M)
+                        then
+                           return Errv ("interfaces." & Name
+                             & ".wireless: bad mode " & Dq (M));
+                        end if;
+                     end;
+                  end if;
+               end;
+            end if;
+            declare
+               V : Str_Vector.Cursor := Str_Vector.First (Ips);
+               use type Str_Vector.Cursor;
+            begin
+               while V /= Str_Vector.No_Element loop
+                  declare
+                     Ip : constant String :=
+                       Str_Vector.Element (V);
+                  begin
+                     if not Net.Parse_Addr_Prefix (Ip).Ok then
+                        return Errv ("interfaces." & Name
+                          & ": bad address " & Dq (Ip));
+                     end if;
+                  end;
+                  Str_Vector.Next (V);
+               end loop;
+            end;
+         end;
+         Iface_Maps.Next (CurI);
+      end loop;
+
+      --  ---- routing (model.rs:1254-1273)
+      CurR := Route_Maps.First (C.Routing.Static_Routes);
+      while CurR /= Route_Maps.No_Element loop
+         declare
+            Prefix : constant String := Route_Maps.Key (CurR);
+            Rte    : constant Static_Route_T :=
+              Route_Maps.Element (CurR);
+         begin
+            if not Net.Parse_Addr_Prefix (Prefix).Ok then
+               return Errv ("routing.static: bad prefix "
+                & Dq (Prefix));
+            end if;
+            if Rte.Gateway_Present
+              and then not Rte.Interface_Present
+            then
+               declare
+                  G : constant String :=
+                    US.To_String (Rte.Gateway);
+               begin
+                  if not Net.Parse_Ipv4 (G).Ok then
+                     return Errv ("routing.static " & Prefix
+                       & ": bad gateway " & Dq (G));
+                  end if;
+               end;
+            elsif (not Rte.Gateway_Present)
+              and then Rte.Interface_Present
+            then
+               declare
+                  Ifn : constant String :=
+                    US.To_String (Rte.Ifn);
+               begin
+                  if Ifn'Length = 0 or else Ifn'Length > 15
+                    or else not All_Lower_Or_Digit (Ifn)
+                  then
+                     return Errv ("routing.static " & Prefix
+                       & ": bad interface name " & Dq (Ifn));
+                  end if;
+               end;
+            else
+               return Errv ("routing.static " & Prefix
+                 & ": exactly one of gateway or interface"
+                 & " required");
+            end if;
+         end;
+         Route_Maps.Next (CurR);
+      end loop;
+
+      --  ---- wireguard (model.rs:1274-1355)
+      CurW := Wg_Maps.First (C.Wireguard);
+      while CurW /= Wg_Maps.No_Element loop
+         declare
+            Name : constant String := Wg_Maps.Key (CurW);
+            W    : constant Wg_Section_T :=
+              Wg_Maps.Element (CurW);
+            Pkey  : constant String :=
+              US.To_String (W.Private_Key);
+            Pfile : constant String :=
+              US.To_String (W.Private_Key_File);
+            Seen  : Str_Vector.Vector;
+            Peers : constant Wg_Peer_Vector.Vector := W.Peers;
+            Pc    : Wg_Peer_Vector.Cursor;
+            use type Wg_Peer_Vector.Cursor;
+            use type Str_Vector.Vector;
+         begin
+            if not Valid.Valid_Wg_Iface_Name (Name) then
+               return Errv ("wireguard: bad interface name "
+                & Dq (Name) & " (expected wgN)");
+            end if;
+            if not Iface_Maps.Contains (C.Interfaces, Name) then
+               return Errv ("wireguard." & Name
+                 & ": no matching [interfaces." & Name
+                 & "] section (existence and addresses are"
+                 & " managed there; add it with create = true)");
+            end if;
+            if W.Private_Key_Present
+              and then not W.Private_Key_File_Present
+            then
+               if not Model.Valid_Wg_Key (Pkey) then
+                  return Errv ("wireguard." & Name
+                    & ": bad private key (want 44-char base64,"
+                    & " 32 bytes)");
+               end if;
+            elsif (not W.Private_Key_Present)
+              and then W.Private_Key_File_Present
+            then
+               declare
+                  E : constant String := Secret_Path_Err (Pfile);
+               begin
+                  if E /= "" then
+                     return Errv ("wireguard." & Name & ": " & E);
+                  end if;
+               end;
+            else
+               return Errv ("wireguard." & Name
+                 & ": exactly one of private_key /"
+                 & " private_key_file required");
+            end if;
+            --  self-peer reject (embedded key form only)
+            if W.Private_Key_Present
+              and then not W.Private_Key_File_Present
+            then
+               declare
+                  Pub : String (1 .. 44);
+               begin
+                  if Wgcrypt.Wg_Public_From_Private (Pkey, Pub)
+                  then
+                     for K in 0 ..
+                       Natural (Wg_Peer_Vector.Length (Peers)) - 1
+                     loop
+                        declare
+                           Peer : constant Wg_Peer_T :=
+                             Wg_Peer_Vector.Element
+                               (Peers, Positive (K + 1));
+                        begin
+                           if US.To_String (Peer.Public_Key)
+                             = Pub
+                           then
+                              return Errv
+                                ("wireguard." & Name
+                                 & ".peers[" & Uimg
+                                   (Interfaces.Unsigned_32 (K))
+                                 & "]: peer public key equals"
+                                 & " the interface's own public"
+                                 & " key (self-peer; the kernel"
+                                 & " drops it)");
+                           end if;
+                        end;
+                     end loop;
+                  end if;
+               end;
+            end if;
+            if W.Listen_Port_Present
+              and then W.Listen_Port = 0
+            then
+               return Errv ("wireguard." & Name
+                 & ": listen_port must be 1-65535");
+            end if;
+            Pc := Wg_Peer_Vector.First (Peers);
+            while Pc /= Wg_Peer_Vector.No_Element loop
+               declare
+                  Peer : constant Wg_Peer_T :=
+                    Wg_Peer_Vector.Element (Pc);
+                  I : constant Natural :=
+                    Natural (Wg_Peer_Vector.To_Index (Pc)) - 1;
+                  Idx_S : constant String :=
+                    Uimg (Interfaces.Unsigned_32 (I));
+                  Pk : constant String :=
+                    US.To_String (Peer.Public_Key);
+                  Eps : constant String :=
+                    US.To_String (Peer.Endpoint);
+                  Psk : constant String :=
+                    US.To_String (Peer.Preshared_Key);
+                  Psf : constant String :=
+                    US.To_String (Peer.Preshared_Key_File);
+                  Dsc : constant String :=
+                    US.To_String (Peer.Description);
+                  V : Str_Vector.Cursor :=
+                    Str_Vector.First (Peer.Allowed_Ips);
+                  use type Str_Vector.Cursor;
+               begin
+                  if not Model.Valid_Wg_Key (Pk) then
+                     return Errv ("wireguard." & Name
+                       & ".peers[" & Idx_S & "]: bad public key");
+                  end if;
+                  if Has (Seen, Pk) then
+                     return Errv ("wireguard." & Name
+                       & ".peers[" & Idx_S
+                       & "]: duplicate public key");
+                  end if;
+                  Str_Vector.Append (Seen, Pk);
+                  if Str_Vector.Is_Empty (Peer.Allowed_Ips) then
+                     return Errv ("wireguard." & Name & ".peers["
+                       & Idx_S & "]: at least one allowed_ips entry"
+                       & " required");
+                  end if;
+                  while V /= Str_Vector.No_Element loop
+                     declare
+                        Aip : constant String :=
+                          Str_Vector.Element (V);
+                     begin
+                        if not Net.Parse_Addr_Prefix (Aip).Ok
+                        then
+                           return Errv ("wireguard." & Name
+                             & ".peers[" & Idx_S
+                             & "]: bad allowed_ip " & Dq (Aip));
+                        end if;
+                     end;
+                     Str_Vector.Next (V);
+                  end loop;
+                  if Peer.Endpoint_Present then
+                     if not Model.Parse_Endpoint (Eps).Ok then
+                        return Errv ("wireguard." & Name
+                          & ".peers[" & Idx_S
+                          & "]: bad endpoint " & Dq (Eps)
+                          & " (want ""a.b.c.d:port"" or"
+                          & " ""hostname:port"")");
+                     end if;
+                  end if;
+                  if Peer.Preshared_Key_Present
+                    and then not Peer.Preshared_Key_File_Present
+                  then
+                     if not Model.Valid_Wg_Key (Psk) then
+                        return Errv ("wireguard." & Name
+                          & ".peers[" & Idx_S
+                          & "]: bad preshared_key");
+                     end if;
+                  elsif (not Peer.Preshared_Key_Present)
+                    and then Peer.Preshared_Key_File_Present
+                  then
+                     declare
+                        E : constant String :=
+                          Secret_Path_Err (Psf);
+                     begin
+                        if E /= "" then
+                           return Errv ("wireguard." & Name
+                             & ".peers[" & Idx_S & "]: " & E);
+                        end if;
+                     end;
+                  elsif (not Peer.Preshared_Key_Present)
+                    and then
+                      (not Peer.Preshared_Key_File_Present)
+                  then
+                     null;
+                  else
+                     return Errv ("wireguard." & Name
+                       & ".peers[" & Idx_S
+                       & "]: exactly one of preshared_key /"
+                       & " preshared_key_file (both set)");
+                  end if;
+                  if Peer.Keepalive_Present then
+                     if Peer.Keepalive = 0
+                       or else Peer.Keepalive > 3600
+                     then
+                        return Errv ("wireguard." & Name
+                          & ".peers[" & Idx_S
+                          & "]: persistent_keepalive must be"
+                          & " 1-3600");
+                     end if;
+                  end if;
+                  if Peer.Description_Present then
+                     if Dsc'Length = 0 or else Dsc'Length > 128
+                       or else Dsc (Dsc'First) = '-'
+                       or else not All_Graphic_Or_Space (Dsc)
+                     then
+                        return Errv ("wireguard." & Name
+                          & ".peers[" & Idx_S
+                          & "]: bad description");
+                     end if;
+                  end if;
+               end;
+               Wg_Peer_Vector.Next (Pc);
+            end loop;
+         end;
+         Wg_Maps.Next (CurW);
+      end loop;
+
+      --  ---- bgpd (model.rs:1356-1470)
+      if C.Bgpd.Present then
+         declare
+            B : constant Bgpd_Section_T := C.Bgpd;
+         begin
+            if not Net.Parse_Ipv4 (US.To_String (B.Router_Id)).Ok
+            then
+               return Errv ("bgpd: bad router_id "
+                 & Dq (US.To_String (B.Router_Id))
+                 & " (want an IPv4)");
+            end if;
+            if B.Local_As = 0 then
+               return Errv ("bgpd: bad local_as "
+                & Uimg (B.Local_As));
+            end if;
+            declare
+               Seen_Remotes : Str_Vector.Vector;
+               Nc : Bgpd_Neighbor_Vector.Cursor :=
+                 Bgpd_Neighbor_Vector.First (B.Neighbors);
+               use type Bgpd_Neighbor_Vector.Cursor;
+               use type Str_Vector.Vector;
+            begin
+               while Nc /= Bgpd_Neighbor_Vector.No_Element loop
+                  declare
+                     N : constant Bgpd_Neighbor_T :=
+                       Bgpd_Neighbor_Vector.Element (Nc);
+                     II : constant String :=
+                       Uimg (Interfaces.Unsigned_32
+                         (Natural
+                            (Bgpd_Neighbor_Vector.To_Index (Nc))
+                          - 1));
+                     Rem_S : constant String :=
+                       US.To_String (N.Remote);
+                     Dsc : constant String :=
+                       US.To_String (N.Description);
+                     Ecur : Str_Vector.Cursor;
+                     use type Str_Vector.Cursor;
+                  begin
+                     if not Net.Valid_Ip46 (Rem_S) then
+                        return Errv ("bgpd.neighbors[" & II
+                          & "]: bad remote address " & Dq (Rem_S)
+                          & " (want IPv4 or IPv6)");
+                     end if;
+                     if N.Remote_As = 0 then
+                        return Errv ("bgpd.neighbors[" & II
+                          & "]: bad remote_as "
+                          & Uimg (N.Remote_As));
+                     end if;
+                     if Has (Seen_Remotes, Rem_S) then
+                        return Errv ("bgpd.neighbors[" & II
+                          & "]: duplicate neighbor " & Rem_S);
+                     end if;
+                     Str_Vector.Append (Seen_Remotes, Rem_S);
+                     if N.Description_Present then
+                        if Dsc'Length = 0
+                          or else Dsc'Length > 64
+                          or else not All_Graphic_Or_Space (Dsc)
+                          or else Contains_Sub (Dsc, """")
+                          or else Contains_Sub (Dsc, "\")
+                        then
+                           return Errv ("bgpd.neighbors[" & II
+                             & "]: bad description");
+                        end if;
+                     end if;
+                     if N.Md5_Key_File_Present
+                       and then not N.Md5_Password_File_Present
+                     then
+                        declare
+                           E : constant String :=
+                             Secret_Path_Err
+                               (US.To_String (N.Md5_Key_File));
+                        begin
+                           if E /= "" then
+                              return Errv ("bgpd.neighbors["
+                                & II & "]: " & E);
+                           end if;
+                        end;
+                     elsif (not N.Md5_Key_File_Present)
+                       and then N.Md5_Password_File_Present
+                     then
+                        declare
+                           E : constant String :=
+                             Secret_Path_Err
+                               (US.To_String
+                                  (N.Md5_Password_File));
+                        begin
+                           if E /= "" then
+                              return Errv ("bgpd.neighbors["
+                                & II & "]: " & E);
+                           end if;
+                        end;
+                     elsif (not N.Md5_Key_File_Present)
+                       and then
+                       (not N.Md5_Password_File_Present)
+                     then
+                        null;
+                     else
+                        return Errv ("bgpd.neighbors[" & II
+                          & "]: exactly one of md5_key_file /"
+                          & " md5_password_file (both set)");
+                     end if;
+                     if N.Multihop_Present then
+                        if N.Multihop = 0
+                          or else N.Multihop > 255
+                        then
+                           return Errv ("bgpd.neighbors[" & II
+                             & "]: multihop must be 1-255");
+                        end if;
+                     end if;
+                     if N.Local_Address_Present
+                       and then not Net.Valid_Ip46
+                         (US.To_String (N.Local_Address))
+                     then
+                        return Errv ("bgpd.neighbors[" & II
+                          & "]: bad local_address "
+                          & Dq (US.To_String (N.Local_Address))
+                          & " (want IPv4 or IPv6)");
+                     end if;
+                     if N.Cluster_Id_Present then
+                        if not Net.Parse_Ipv4
+                          (US.To_String (N.Cluster_Id)).Ok
+                        then
+                           return Errv ("bgpd.neighbors[" & II
+                             & "]: bad cluster_id "
+                             & Dq (US.To_String (N.Cluster_Id))
+                             & " (want an IPv4)");
+                        end if;
+                        if not N.Route_Reflector then
+                           return Errv ("bgpd.neighbors[" & II
+                             & "]: cluster_id is only meaningful"
+                             & " with route_reflector = true");
+                        end if;
+                     end if;
+                     Ecur := Str_Vector.First (N.Extra);
+                     while Ecur /= Str_Vector.No_Element loop
+                        declare
+                           J : constant Natural :=
+                             Natural
+                               (Str_Vector.To_Index (Ecur)) - 1;
+                           Line : constant String :=
+                             Str_Vector.Element (Ecur);
+                           E : constant String :=
+                             Bgpd_Nbr_Extra_Err (Line);
+                        begin
+                           if E /= "" then
+                              return Errv ("bgpd.neighbors["
+                                & II & "].extra[" & Uimg
+                                  (Interfaces.Unsigned_32 (J))
+                                & "]: " & E);
+                           end if;
+                        end;
+                        Str_Vector.Next (Ecur);
+                     end loop;
+                  end;
+                  Bgpd_Neighbor_Vector.Next (Nc);
+               end loop;
+            end;
+            declare
+               Vc : Str_Vector.Cursor :=
+                 Str_Vector.First (B.Networks);
+               use type Str_Vector.Cursor;
+            begin
+               while Vc /= Str_Vector.No_Element loop
+                  declare
+                     I : constant Natural :=
+                       Natural (Str_Vector.To_Index (Vc)) - 1;
+                     P : constant String :=
+                       Str_Vector.Element (Vc);
+                  begin
+                     if not Net.Parse_Addr_Prefix (P).Ok then
+                        return Errv ("bgpd.networks[" & Uimg
+                          (Interfaces.Unsigned_32 (I))
+                          & "]: bad prefix " & Dq (P));
+                     end if;
+                  end;
+                  Str_Vector.Next (Vc);
+               end loop;
+            end;
+            declare
+               Dc : Str_Vector.Cursor :=
+                 Str_Vector.First (B.Policy.Defines);
+               use type Str_Vector.Cursor;
+            begin
+               while Dc /= Str_Vector.No_Element loop
+                  declare
+                     I : constant Natural :=
+                       Natural (Str_Vector.To_Index (Dc)) - 1;
+                     Line : constant String :=
+                       Str_Vector.Element (Dc);
+                     E : constant String :=
+                       Bgpd_Raw_Err (Line, False);
+                  begin
+                     if E /= "" then
+                        return Errv ("bgpd.policy.defines["
+                          & Uimg (Interfaces.Unsigned_32 (I))
+                          & "]: " & E);
+                     end if;
+                  end;
+                  Str_Vector.Next (Dc);
+               end loop;
+            end;
+            declare
+               Rc : Str_Vector.Cursor :=
+                 Str_Vector.First (B.Policy.Rules);
+               use type Str_Vector.Cursor;
+            begin
+               while Rc /= Str_Vector.No_Element loop
+                  declare
+                     I : constant Natural :=
+                       Natural (Str_Vector.To_Index (Rc)) - 1;
+                     Line : constant String :=
+                       Str_Vector.Element (Rc);
+                     E : constant String :=
+                       Bgpd_Raw_Err (Line, True);
+                  begin
+                     if E /= "" then
+                        return Errv ("bgpd.policy.rules["
+                          & Uimg (Interfaces.Unsigned_32 (I))
+                          & "]: " & E);
+                     end if;
+                  end;
+                  Str_Vector.Next (Rc);
+               end loop;
+            end;
+         end;
+      end if;
+
+      --  ---- iked (model.rs:1471-1559)
+      if C.Iked.Present then
+         declare
+            Isec : constant Iked_Section_T := C.Iked;
+            Gc : Str_Vector.Cursor :=
+              Str_Vector.First (Isec.Globals);
+            use type Str_Vector.Cursor;
+         begin
+            while Gc /= Str_Vector.No_Element loop
+               declare
+                  J : constant Natural :=
+                    Natural (Str_Vector.To_Index (Gc)) - 1;
+                  Line : constant String :=
+                    Str_Vector.Element (Gc);
+                  E : constant String := Iked_Global_Err (Line);
+               begin
+                  if E /= "" then
+                     return Errv ("iked.globals[" & Uimg
+                       (Interfaces.Unsigned_32 (J)) & "]: "
+                       & E);
+                  end if;
+               end;
+               Str_Vector.Next (Gc);
+            end loop;
+            declare
+               Seen_Names : Str_Vector.Vector;
+               Pc : Policy_Vector.Cursor :=
+                 Policy_Vector.First (Isec.Policies);
+               use type Policy_Vector.Cursor;
+               use type Str_Vector.Vector;
+            begin
+               while Pc /= Policy_Vector.No_Element loop
+                  declare
+                     Pol : constant Iked_Policy_T :=
+                       Policy_Vector.Element (Pc);
+                     K : constant Natural :=
+                       Natural (Policy_Vector.To_Index (Pc)) - 1;
+                     KS : constant String :=
+                       Uimg (Interfaces.Unsigned_32 (K));
+                     Nam : constant String :=
+                       US.To_String (Pol.Name);
+                  begin
+                     if Nam'Length = 0 or else Nam'Length > 64
+                       or else not All_Graphic_Or_Space (Nam)
+                       or else Contains_Sub (Nam, """")
+                     then
+                        return Errv ("iked.policies[" & KS
+                          & "]: bad name " & Dq (Nam));
+                     end if;
+                     if Has (Seen_Names, Nam) then
+                        return Errv ("iked.policies[" & KS
+                          & "]: duplicate policy name "
+                          & Dq (Nam));
+                     end if;
+                     Str_Vector.Append (Seen_Names, Nam);
+                     if Pol.Proto_Present then
+                        declare
+                           P : constant String :=
+                             US.To_String (Pol.Proto);
+                        begin
+                           if P /= "esp" and then P /= "ah" then
+                              return Errv ("iked.policies[" & KS
+                                & "]: proto must be"
+                                & " ""esp"" or ""ah""");
+                           end if;
+                        end;
+                     end if;
+                     if Selector_Err
+                         (US.To_String (Pol.From_Sel)) /= ""
+                     then
+                        return Errv ("iked.policies[" & KS
+                          & "]: from: " & Selector_Err
+                            (US.To_String (Pol.From_Sel)));
+                     end if;
+                     if Selector_Err
+                         (US.To_String (Pol.To_Sel)) /= ""
+                     then
+                        return Errv ("iked.policies[" & KS
+                          & "]: to: " & Selector_Err
+                            (US.To_String (Pol.To_Sel)));
+                     end if;
+                     if Pol.Local_Present then
+                        declare
+                           E : constant String :=
+                             Selector_Err
+                               (US.To_String (Pol.Local));
+                        begin
+                           if E /= "" then
+                              return Errv ("iked.policies["
+                                & KS & "]: local: " & E);
+                           end if;
+                        end;
+                     end if;
+                     if Pol.Peer_Present then
+                        declare
+                           E : constant String :=
+                             Selector_Err
+                               (US.To_String (Pol.Peer));
+                        begin
+                           if E /= "" then
+                              return Errv ("iked.policies["
+                                & KS & "]: peer: " & E);
+                           end if;
+                        end;
+                     end if;
+                     if Pol.Srcid_Present then
+                        declare
+                           E : constant String :=
+                             Selector_Err
+                               (US.To_String (Pol.Srcid));
+                        begin
+                           if E /= "" then
+                              return Errv ("iked.policies["
+                                & KS & "]: srcid: " & E);
+                           end if;
+                        end;
+                     end if;
+                     if Pol.Dstid_Present then
+                        declare
+                           E : constant String :=
+                             Selector_Err
+                               (US.To_String (Pol.Dstid));
+                        begin
+                           if E /= "" then
+                              return Errv ("iked.policies["
+                                & KS & "]: dstid: " & E);
+                           end if;
+                        end;
+                     end if;
+                     if Pol.Psk_File_Present then
+                        declare
+                           E : constant String :=
+                             Secret_Path_Err
+                               (US.To_String (Pol.Psk_File));
+                        begin
+                           if E /= "" then
+                              return Errv ("iked.policies["
+                                & KS & "]: " & E);
+                           end if;
+                        end;
+                     end if;
+                     declare
+                        Ec : Str_Vector.Cursor :=
+                          Str_Vector.First (Pol.Extra);
+                     begin
+                        while Ec /= Str_Vector.No_Element loop
+                           declare
+                              J : constant Natural :=
+                                Natural
+                                  (Str_Vector.To_Index (Ec)) - 1;
+                              Line : constant String :=
+                                Str_Vector.Element (Ec);
+                              E : constant String :=
+                                Iked_Extra_Err (Line);
+                           begin
+                              if E /= "" then
+                                 return Errv
+                                   ("iked.policies[" & KS
+                                    & "].extra[" & Uimg
+                                      (Interfaces.Unsigned_32
+                                         (J)) & "]: " & E);
+                              end if;
+                           end;
+                           Str_Vector.Next (Ec);
+                        end loop;
+                     end;
+                  end;
+                  Policy_Vector.Next (Pc);
+               end loop;
+            end;
+         end;
+      end if;
+
+      --  ---- dhcpd (model.rs:1560-1699)
+      if C.Dhcpd.Present then
+         declare
+            D : constant Dhcpd_Section_T := C.Dhcpd;
+            use type Interfaces.Unsigned_64;
+         begin
+            if D.Enabled
+              and then Str_Vector.Is_Empty (D.Listen)
+            then
+               return Errv ("dhcpd: enabled but no listen"
+                 & " interfaces configured");
+            end if;
+            if D.Enabled
+              and then Subnet_Maps.Is_Empty (D.Subnets)
+            then
+               return Errv ("dhcpd: enabled but no subnets"
+                 & " configured");
+            end if;
+            declare
+               Lc : Str_Vector.Cursor :=
+                 Str_Vector.First (D.Listen);
+               use type Str_Vector.Cursor;
+            begin
+               while Lc /= Str_Vector.No_Element loop
+                  declare
+                     Ifn : constant String :=
+                       Str_Vector.Element (Lc);
+                  begin
+                     if Ifn'Length = 0 or else Ifn'Length > 15
+                       or else not All_Lower_Or_Digit (Ifn)
+                     then
+                        return Errv ("dhcpd: bad listen"
+                          & " interface " & Dq (Ifn));
+                     end if;
+                  end;
+                  Str_Vector.Next (Lc);
+               end loop;
+            end;
+            if D.Domain_Present then
+               declare
+                  Dom : constant String :=
+                    US.To_String (D.Domain);
+               begin
+                  if Dom'Length = 0 or else Dom'Length > 128
+                    or else not All_Graphic_Or_Space (Dom)
+                    or else Contains_Sub (Dom, """")
+                    or else Contains_Sub (Dom, "\")
+                    or else Contains_Sub (Dom, "'")
+                    or else Contains_Space (Dom)
+                  then
+                     return Errv ("dhcpd: bad domain " & Dq (Dom));
+                  end if;
+               end;
+            end if;
+            declare
+               Vc : Str_Vector.Cursor :=
+                 Str_Vector.First (D.Dns);
+               use type Str_Vector.Cursor;
+            begin
+               while Vc /= Str_Vector.No_Element loop
+                  declare
+                     Ns : constant String :=
+                       Str_Vector.Element (Vc);
+                  begin
+                     if not Net.Parse_Ipv4 (Ns).Ok then
+                        return Errv ("dhcpd: bad dns server "
+                          & Dq (Ns));
+                     end if;
+                  end;
+                  Str_Vector.Next (Vc);
+               end loop;
+            end;
+            if D.Default_Lease_Present
+              and then D.Max_Lease_Present
+              and then
+              (D.Default_Lease < 10 or else D.Max_Lease < 10
+               or else D.Default_Lease > D.Max_Lease)
+            then
+               return Errv ("dhcpd: lease times must be"
+                 & " >= 10 and default <= max");
+            end if;
+            CurS := Subnet_Maps.First (D.Subnets);
+            while CurS /= Subnet_Maps.No_Element loop
+               declare
+                  Prefix : constant String :=
+                    Subnet_Maps.Key (CurS);
+                  Sub : constant Dhcpd_Subnet_T :=
+                    Subnet_Maps.Element (CurS);
+                  Ap : constant Net.Prefix_Result :=
+                    Net.Parse_Addr_Prefix (Prefix);
+               begin
+                  if not Ap.Ok then
+                     return Errv ("dhcpd.subnets: bad prefix "
+                       & Dq (Prefix));
+                  end if;
+                  if Sub.Shared_Present then
+                     declare
+                        Sn : constant String :=
+                          US.To_String (Sub.Shared);
+                     begin
+                        if Sn'Length = 0
+                          or else Sn'Length > 24
+                          or else not All_Lower_Dash (Sn)
+                          or else Sn (Sn'First) = '-'
+                          or else Sn (Sn'Last) = '-'
+                        then
+                           return Errv ("dhcpd.subnets "
+                             & Prefix
+                             & ": bad shared_network name "
+                             & Dq (Sn));
+                        end if;
+                     end;
+                  end if;
+                  if Sub.Router_Present then
+                     declare
+                        R : constant String :=
+                          US.To_String (Sub.Router);
+                        Ri : constant Net.Ipv4_Result :=
+                          Net.Parse_Ipv4 (R);
+                     begin
+                        if not (Ri.Ok
+                          and then Ip_In_Prefix
+                                     (Ri.Value, Ap.Addr,
+                                      Natural (Ap.Len)))
+                        then
+                           return Errv ("dhcpd.subnets " & Prefix
+                             & ": router " & R
+                             & " not inside the subnet");
+                        end if;
+                     end;
+                  end if;
+                  declare
+                     Vc : Str_Vector.Cursor :=
+                       Str_Vector.First (Sub.Dns);
+                     use type Str_Vector.Cursor;
+                  begin
+                     while Vc /= Str_Vector.No_Element loop
+                        declare
+                           Ns : constant String :=
+                             Str_Vector.Element (Vc);
+                        begin
+                           if not Net.Parse_Ipv4 (Ns).Ok then
+                              return Errv ("dhcpd.subnets "
+                                & Prefix
+                                & ": bad dns server " & Dq (Ns));
+                           end if;
+                        end;
+                        Str_Vector.Next (Vc);
+                     end loop;
+                  end;
+                  if not Str_Vector.Is_Empty (Sub.Range_Pair)
+                  then
+                     if Natural (Str_Vector.Length (Sub.Range_Pair))
+                       /= 2
+                     then
+                        return Errv ("dhcpd.subnets " & Prefix
+                          & ": range needs exactly two"
+                          & " addresses");
+                     end if;
+                     declare
+                        Lo : constant Net.Ipv4_Result :=
+                          Net.Parse_Ipv4
+                            (Str_Vector.Element
+                               (Sub.Range_Pair, 1));
+                        Hi : constant Net.Ipv4_Result :=
+                          Net.Parse_Ipv4
+                            (Str_Vector.Element
+                               (Sub.Range_Pair, 2));
+                     begin
+                        if not (Lo.Ok and then Hi.Ok) then
+                           return Errv ("dhcpd.subnets " & Prefix
+                             & ": bad range addresses");
+                        end if;
+                        if not (Lo.Value <= Hi.Value
+                          and then Ip_In_Prefix
+                                     (Lo.Value, Ap.Addr,
+                                      Natural (Ap.Len))
+                          and then Ip_In_Prefix
+                                     (Hi.Value, Ap.Addr,
+                                      Natural (Ap.Len)))
+                        then
+                           return Errv ("dhcpd.subnets " & Prefix
+                             & ": range endpoints not inside"
+                             & " the subnet");
+                        end if;
+                     end;
+                  end if;
+               end;
+               Subnet_Maps.Next (CurS);
+            end loop;
+            declare
+               Seen_Macs  : Str_Vector.Vector;
+               Seen_Addrs : Str_Vector.Vector;
+            begin
+               CurH := Host_Maps.First (D.Hosts);
+               while CurH /= Host_Maps.No_Element loop
+                  declare
+                     Name : constant String :=
+                       Host_Maps.Key (CurH);
+                     H : constant Dhcpd_Host_T :=
+                       Host_Maps.Element (CurH);
+                     Mac : constant String :=
+                       Mac_Image (US.To_String (H.Mac));
+                     Addr : constant String :=
+                       US.To_String (H.Address);
+                  begin
+                     if Name'Length = 0 or else Name'Length > 64
+                       or else not All_Host_Name (Name)
+                     then
+                        return Errv ("dhcpd.hosts: bad host name "
+                          & Dq (Name));
+                     end if;
+                     if Mac = "" then
+                        return Errv ("dhcpd.hosts " & Name
+                          & ": bad MAC " & Dq
+                            (US.To_String (H.Mac)));
+                     end if;
+                     if Has (Seen_Macs, Mac) then
+                        return Errv ("dhcpd.hosts " & Name
+                          & ": duplicate MAC " & Mac);
+                     end if;
+                     Str_Vector.Append (Seen_Macs, Mac);
+                     if Has (Seen_Addrs, Addr) then
+                        return Errv ("dhcpd.hosts " & Name
+                          & ": duplicate address " & Addr);
+                     end if;
+                     Str_Vector.Append (Seen_Addrs, Addr);
+                     declare
+                        Ri : constant Net.Ipv4_Result :=
+                          Net.Parse_Ipv4 (Addr);
+                        Inside : Boolean := False;
+                        Sc : Subnet_Maps.Cursor :=
+                          Subnet_Maps.First (D.Subnets);
+                     begin
+                        if not Ri.Ok then
+                           return Errv ("dhcpd.hosts " & Name
+                             & ": bad address " & Dq (Addr));
+                        end if;
+                        while Sc /= Subnet_Maps.No_Element loop
+                           declare
+                              Sp : constant Net.Prefix_Result :=
+                                Net.Parse_Addr_Prefix
+                                  (Subnet_Maps.Key (Sc));
+                           begin
+                              if Sp.Ok then
+                                 if Ip_In_Prefix
+                                      (Ri.Value, Sp.Addr,
+                                       Natural (Sp.Len))
+                                 then
+                                    Inside := True;
+                                 end if;
+                              end if;
+                           end;
+                           Subnet_Maps.Next (Sc);
+                        end loop;
+                        if not Inside then
+                           return Errv ("dhcpd.hosts " & Name
+                             & ": address " & Addr
+                             & " is outside every configured"
+                             & " subnet");
+                        end if;
+                     end;
+                  end;
+                  Host_Maps.Next (CurH);
+               end loop;
+            end;
+         end;
+      end if;
+
+      --  ---- unbound (model.rs:1700-1739)
+      if C.Unbound.Present then
+         declare
+            U : constant Unbound_Section_T := C.Unbound;
+            Lc : Str_Vector.Cursor :=
+              Str_Vector.First (U.Listen);
+            use type Str_Vector.Cursor;
+         begin
+            if U.Enabled
+              and then Str_Vector.Is_Empty (U.Forwarders)
+            then
+               return Errv ("unbound: enabled but no forwarders"
+                 & " configured");
+            end if;
+            while Lc /= Str_Vector.No_Element loop
+               declare
+                  Ifn : constant String :=
+                    Str_Vector.Element (Lc);
+               begin
+                  if Ifn'Length = 0 or else Ifn'Length > 15
+                    or else not All_Lower_Or_Digit (Ifn)
+                  then
+                     return Errv ("unbound: bad listen"
+                       & " interface " & Dq (Ifn));
+                  end if;
+                  if Ifn = "lo" then
+                     return Errv ("unbound: listen interface"
+                       & " 'lo' is not addressable; use the"
+                       & " always-present loopback listener");
+                  end if;
+               end;
+               Str_Vector.Next (Lc);
+            end loop;
+            declare
+               Vc : Str_Vector.Cursor :=
+                 Str_Vector.First (U.Access_Nets);
+            begin
+               while Vc /= Str_Vector.No_Element loop
+                  declare
+                     Netx : constant String :=
+                       Str_Vector.Element (Vc);
+                  begin
+                     if not Net.Parse_Addr_Prefix (Netx).Ok then
+                        return Errv ("unbound: bad access net "
+                          & Dq (Netx));
+                     end if;
+                  end;
+                  Str_Vector.Next (Vc);
+               end loop;
+            end;
+            declare
+               Vc : Str_Vector.Cursor :=
+                 Str_Vector.First (U.Forwarders);
+            begin
+               while Vc /= Str_Vector.No_Element loop
+                  declare
+                     Fw : constant String :=
+                       Str_Vector.Element (Vc);
+                     Hp : constant Natural := Hash_Pos (Fw);
+                     Ip : constant String :=
+                       (if Hp = 0 then Fw
+                        else Fw (Fw'First .. Hp - 1));
+                  begin
+                     if not Net.Parse_Ipv4 (Ip).Ok then
+                        return Errv ("unbound: bad forwarder "
+                          & Dq (Fw));
+                     end if;
+                     if Hp /= 0 then
+                        declare
+                           T : constant String :=
+                             Fw (Hp + 1 .. Fw'Last);
+                        begin
+                           if not Valid.Valid_Hostname (T) then
+                              return Errv ("unbound: bad"
+                                & " forwarder TLS name "
+                                & Dq (T) & " in " & Dq (Fw));
+                           end if;
+                        end;
+                     elsif U.Tls_Upstream then
+                        return Errv ("unbound: tls_upstream"
+                          & " requires a #tls-name on every"
+                          & " forwarder (no name = no"
+                          & " certificate validation): "
+                          & Dq (Fw));
+                     end if;
+                  end;
+                  Str_Vector.Next (Vc);
+               end loop;
+            end;
+            CurM := Rec_Maps.First (U.Records);
+            while CurM /= Rec_Maps.No_Element loop
+               declare
+                  Name : constant String := Rec_Maps.Key (CurM);
+                  Addr : constant String :=
+                    Rec_Maps.Element (CurM);
+               begin
+                  if Name'Length = 0 or else Name'Length > 255
+                    or else Name (Name'First) = '.'
+                    or else Name (Name'Last) = '.'
+                    or else Contains_Sub (Name, "..")
+                    or else Labels_Count (Name) < 2
+                    or else not All_Fqdn (Name)
+                  then
+                     return Errv ("unbound.records: bad FQDN "
+                       & Dq (Name));
+                  end if;
+                  if not Net.Parse_Ipv4 (Addr).Ok then
+                     return Errv ("unbound.records " & Name
+                       & ": bad address " & Dq (Addr));
+                  end if;
+               end;
+               Rec_Maps.Next (CurM);
+            end loop;
+         end;
+      end if;
+
+      --  ---- sysctl (model.rs:1741-1764)
+      if not Knob_Maps.Is_Empty (C.Sysctl) then
+         CurK := Knob_Maps.First (C.Sysctl);
+         while CurK /= Knob_Maps.No_Element loop
+            declare
+               Name : constant String := Knob_Maps.Key (CurK);
+               Val  : constant String := Knob_Maps.Element (CurK);
+               E    : constant String := Sysctl_Name_Err (Name);
+            begin
+               if E /= "" then
+                  return Errv ("sysctl: " & E);
+               end if;
+               declare
+                  Ev : constant String :=
+                    Sysctl_Value_Err (Val);
+               begin
+                  if Ev /= "" then
+                     return Errv ("sysctl " & Name & ": " & Ev);
+                  end if;
+               end;
+            end;
+            Knob_Maps.Next (CurK);
+         end loop;
+      end if;
+
+      return Okv;
+   end Check;
 
 end Omnid.Cfg;

@@ -296,4 +296,34 @@ package Omnid.Cfg is
    function Sysctl_Config (Pairs : in out Knob_Maps.Map)
      return Config_T;
 
+   ----------------------------------------------------------------
+   --  model.rs Config::check() (1177-1770) — the SEMANTIC trust
+   --  boundary (W4.7 decision: the hand-written TOML front end is
+   --  unproven shell; check() is where load fails on bad content).
+   --  Ported for W4.6.2 (parse_cfg = Toml.Parse + Check, the txn
+   --  pipeline's first stage).  Plain Ada, but the DECISIONS run
+   --  the PROVED core in-language wherever one exists:
+   --    Omnid.Net.Parse_Ipv4 / Parse_Addr_Prefix / Valid_Ip46
+   --    Omnid.Valid.Valid_Wg_Key / Valid_Hostname /
+   --      Valid_Secret_Path / Valid_Wg_Iface_Name /
+   --      Valid_Pf_Table_Entry / Valid_Pf_Net
+   --    Omnid.Model.Parse_Mac (+ Image_Mac for the normalized form)
+   --    Omnid.Model.Parse_Endpoint
+   --    Omnid.Privsep.Valid_Desc / Valid_Sysctl_Name /
+   --      Valid_Sysctl_Value (the W4.2 port; the error TEXTS are
+   --      rendered here, same language)
+   --    Omnid.Wgcrypt.Wg_Public_From_Private (self-peer reject)
+   --  Error texts are byte-identical to model.rs (the {:?} Debug
+   --  arms render through Jsonx.Jstr — every reachable arm is
+   --  printable ASCII, the W4.5.6 precedent).  Iteration order is
+   --  model.rs's: BTreeMaps sorted (the ordered maps here), Vecs
+   --  insertion-ordered.
+   ----------------------------------------------------------------
+   type Check_Result_T is record
+      Ok  : Boolean;
+      Err : Ada.Strings.Unbounded.Unbounded_String;
+   end record;
+
+   function Check (C : Config_T) return Check_Result_T;
+
 end Omnid.Cfg;

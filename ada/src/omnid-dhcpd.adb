@@ -68,6 +68,16 @@ package body Omnid.Dhcpd is
       return S;
    end U32_Image;
 
+   function U64_Image (V : Interfaces.Unsigned_64) return String is
+      --  no leading space (Rust u64 Display; W4.7b lease times)
+      S : constant String := Interfaces.Unsigned_64'Image (V);
+   begin
+      if S'Length > 0 and then S (S'First) = ' ' then
+         return S (S'First + 1 .. S'Last);
+      end if;
+      return S;
+   end U64_Image;
+
    --  netmask_str (dhcpd.rs:45): the dotted netmask of a plen
    function Netmask_Str (Plen : Natural) return String is
       Mask : Interfaces.Unsigned_32;
@@ -207,11 +217,11 @@ package body Omnid.Dhcpd is
       end if;
       if D.Default_Lease_Present then
          US.Append (Acc, "default-lease-time "
-           & U32_Image (D.Default_Lease) & ";" & ASCII.LF);
+           & U64_Image (D.Default_Lease) & ";" & ASCII.LF);
       end if;
       if D.Max_Lease_Present then
          US.Append (Acc, "max-lease-time "
-           & U32_Image (D.Max_Lease) & ";" & ASCII.LF);
+           & U64_Image (D.Max_Lease) & ";" & ASCII.LF);
       end if;
       --  v0.8.0: shared-network grouping.  Plain subnets first
       --  (map iteration order), then shared groups in sorted sn

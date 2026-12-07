@@ -2,6 +2,59 @@
 
 ## PICKUP — start here in a new session (update this block first)
 
+**W4.7b TOML PARSE LANDED (2026-12-06): THE TOML FRONT END IS
+COMPLETE (both directions).**  `Omnid.Toml.Parse` — text ->
+Cfg.Config_T with BYTE-PARITY errors, the W4.7b half of the
+decided front end.  Differential LIVE on r1: run_toml.sh now
+drives BOTH corpora: (1) the 34 record-built render cases
+(W4.7a), (2) the NEW file-driven parse corpus
+`ada/tests/toml_corpus.txt` — 175 cases covering the accept
+language (dates/times, hex/oct/bin, floats incl. inf/nan,
+multiline strings, inline tables, arrays-of-tables, dotted keys,
+unknown-key dropping, serde defaults) and every pinned error
+class: the toml_edit formatter shape ("TOML parse error at line
+L, column C" + gutter + snippet + caret-span + message lines),
+duplicate keys per context ("in document root" / "in table
+`a.b.c`" — raw path, unquoted), wrong-type-on-known-field with
+serde's exact wording ("invalid type: integer `5`, expected a
+boolean / a sequence / a map / struct Management / u16",
+"invalid value: integer `70000`, expected u16", the
+date→"invalid type: map" quirk, Rust Debug string rendering
+incl. \" and \\ escapes), i64 overflow ("number too large to
+fit in target type", single caret), escape errors (caret at
+backslash+2), missing REQUIRED fields (caret spans the whole
+construct: header for [x]/[[x]], {} for inline; first missing
+in declaration order; checked per-struct at its document
+position — document-order error precedence throughout),
+struct-from-SEQ positional deserialization (policy = ["a","b"]
+works; policy = [5] -> element type error), header/dotted-key
+conflicts ("invalid table header\nduplicate key...", "dotted
+key `a.b` attempted to extend non-table type (integer)"),
+the empty-message EOF class ("x =" -> blank message line, and
+the error Display ALWAYS ends with a trailing LF), the
+EOF-past-trailing-LF line-attribution quirk, plus render rules
+W4.7a had missed: empty struct-maps emit BARE headers
+([dhcpd.subnets], [dhcpd.hosts]) and an empty Vec<struct> is an
+INLINE scalar in FIELD ORDER (neighbors = [] between
+fib_update and networks).  PROBE-PINNED GNAT GOTCHAS (see skill
+items 67-70 + the new W4.7b items): GNAT Image(-1) has NO
+leading space (slicing (2..Last) eats the minus — Lli_Image
+helper); Positive excludes 0 (Positive(Length) explodes on
+empty containers — use Natural); Ada `or` is NOT defined for
+signed integers (UTF-8 byte assembly uses `+`); three
+indefinite-vector instances in one scope need FULL
+qualification.  W4.7a render-gap FIX: Cfg.Dhcpd lease fields
+widened U32 -> U64 (model.rs Option<u64>; toml caps at the i64
+max, verified: 9223372036854775807 parses, u64-max rejects at
+parse) — dhcpd.adb renders via a new U64_Image.  Corpus
+liberties documented in the corpus header.  Differential on
+r1: PASS 3033 lines (34 render + 175 parse cases);
+ALL SEVENTEEN suites green at HEAD (dhcpd re-verified green
+across the widening).  NEXT: **txn.rs (W4.6.2)** — now fully
+unblocked: parse_cfg + rescue_blob + normalized() all have
+proved-parity Ada halves; then the two daemon mains, then the
+live-deploy verification.
+
 **W4.7a TOML front-end DECISION + RENDER LANDED (2026-12-06):** the
 open question 1 DECISION is recorded below (§8): option (a) — a
 hand-written, differential-pinned TOML front end in plain Ada,

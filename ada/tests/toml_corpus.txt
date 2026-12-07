@@ -1,0 +1,763 @@
+# toml_corpus.txt — the W4.7b TOML PARSE differential corpus.
+#
+# Format: "### <label>" starts a case; the input is every line up to
+# a line that is exactly "@@@", joined with LF.  A trailing LF is
+# appended to the joined input UNLESS the label ends with "!nonl".
+# Both readers (sys_oracle mode "toml" and w4_toml_test) parse this
+# SAME file and print PARSE-OK<<< normalized render >>>OK or
+# PARSE-ERR<<< error text >>>ERR; run_toml.sh byte-diffs the two.
+#
+# Every case here was probe-pinned against toml 0.8.23 through the
+# verbatim model.rs (probes p1-p7, 2026-12-06).  Corpus liberties
+# (classes deliberately NOT pinned): raw control bytes in strings,
+# UTF-8 columns in error lines, surrogate-range escapes, negative
+# float exponents, non-shortest float lexemes, seq-length-mismatch
+# struct messages, deep header/array corner conflicts.
+
+### min-empty
+@@@
+### bare-key-int
+n = 5
+@@@
+### dotted-sysctl
+"net.inet.ip.forwarding" = "1"
+@@@
+### dotted-bare
+a.b = 1
+@@@
+### underscore-int
+x = 1_000
+@@@
+### hex-int
+x = 0x10
+@@@
+### float
+x = 3.14
+@@@
+### date
+x = 1979-05-27T07:32:00Z
+@@@
+### multiline-basic
+x = """
+line1
+line2"""
+@@@
+### multiline-literal
+x = '''
+line1'''
+@@@
+### inline-table
+x = { a = 1, b = "s" }
+@@@
+### array-multiline
+x = [
+ 1,
+ 2,
+]
+@@@
+### unknown-field
+[nosuch]
+x = 1
+@@@
+### wrong-type-int-for-bool
+[management]
+protect = 5
+@@@
+### dup-key
+a = 1
+a = 2
+@@@
+### dup-table
+[a]
+[a]
+@@@
+### unterminated-str
+s = "abc
+@@@
+### unterminated-table
+[
+@@@
+### garbage
+x =
+@@@
+### unicode-escape
+s = "\u00e9"
+@@@
+### tab-in-bare
+x	y = 1
+@@@
+### crlf
+a = 1
+b = 2
+@@@
+### inline-in-array
+x = [ { a = 1 } ]
+@@@
+### mixed-array
+x = [1, "a"]
+@@@
+### empty-string-key
+"" = 1
+@@@
+### bool-section
+[management]
+protect = false
+ports = []
+nets = []
+@@@
+### str-given-int
+[firewall]
+rules = 5
+@@@
+### str-given-bool
+[firewall]
+rules = true
+@@@
+### seq-given-scalar
+[firewall]
+rules = "x"
+@@@
+### u16-given-str
+[management]
+ports = "x"
+@@@
+### u16-too-big
+[management]
+ports = [70000]
+@@@
+### u16-negative
+[management]
+ports = [-1]
+@@@
+### u32-too-big
+[bgpd]
+local_as = 5000000000
+@@@
+### u32-given-float
+[bgpd]
+local_as = 1.5
+@@@
+### bool-given-str
+[management]
+protect = "yes"
+@@@
+### str-given-array
+[firewall]
+rules = [1, 2]
+@@@
+### u64-given-float
+[dhcpd]
+max_lease_time = 1.5
+@@@
+### ifield-given-wrongtype
+[interfaces.lo1]
+ips = 5
+@@@
+### nested-str-given-int
+[wireguard.wg0]
+private_key = 42
+@@@
+### peer-wrong-type
+[[wireguard.wg0.peers]]
+public_key = 5
+@@@
+### inline-arr-wrong
+[management]
+ports = [true]
+@@@
+### table-into-scalar-path
+[management.protect]
+x = 1
+@@@
+### scalar-into-table-path
+[firewall.rules.x]
+@@@
+### dup-key-in-table
+[management]
+protect = true
+protect = false
+@@@
+### dup-key-nested
+[dhcpd.subnets."1.2.3.0/24"]
+router = "a"
+router = "b"
+@@@
+### bad-escape
+s = "\q"
+@@@
+### bare-key-bad-char
+a$b = 1
+@@@
+### trailing-garbage
+a = 1 b = 2
+@@@
+### digit-line-gutter
+
+
+
+
+
+
+
+
+
+[management
+@@@
+### date-in-known-str-field
+[firewall]
+rules = [1979-05-27T07:32:00Z]
+@@@
+### unknown-date-value
+[nosuch]
+x = 1979-05-27T07:32:00Z
+@@@
+### unknown-float
+[nosuch]
+x = 3.14
+@@@
+### unknown-hex
+[nosuch]
+x = 0xFF
+@@@
+### unknown-inf
+[nosuch]
+x = inf
+@@@
+### unknown-multiline
+[nosuch]
+x = '''
+raw
+'''
+@@@
+### hex-too-big-u32
+[bgpd]
+local_as = 0x1_0000_0000
+@@@
+### hex-too-big-u16
+[management]
+ports = [0x10000]
+@@@
+### i64-overflow-unknown
+x = 9223372036854775808
+@@@
+### u64-max-lease
+[dhcpd]
+max_lease_time = 18446744073709551615
+@@@
+### u64-lease-9e18
+[dhcpd]
+max_lease_time = 9223372036854775807
+@@@
+### string-debug-escape
+[management]
+protect = "y\"z\x"\n"
+@@@
+### float-for-bool
+[management]
+protect = 1.5
+@@@
+### float-elem-in-strarr
+[firewall]
+rules = ["a", 1.5]
+@@@
+### exp-float-msg
+[firewall]
+rules = [1e3]
+@@@
+### inf-msg
+[firewall]
+rules = [inf]
+@@@
+### neg-inf-msg
+[firewall]
+rules = [-inf]
+@@@
+### nan-msg
+[firewall]
+rules = [nan]
+@@@
+### plus-int-missing-field
+[bgpd]
+local_as = +5
+@@@
+### octal-int-missing-field
+[bgpd]
+local_as = 0o777
+@@@
+### str-elem-in-u16arr
+[management]
+ports = ["x"]
+@@@
+### opt-u16-given-str
+[wireguard.wg0]
+listen_port = "x"
+@@@
+### inline-empty-map-field
+[interfaces]
+x = {}
+@@@
+### inline-map-for-vec
+[firewall.tables]
+m = {}
+@@@
+### seq-for-map
+interfaces = [1]
+@@@
+### dup-unknown-key
+[nosuch]
+n = 1
+n = 2
+@@@
+### dup-in-array-table
+[[wireguard.wg0.peers]]
+public_key = "a"
+public_key = "b"
+@@@
+### time-unknown
+[nosuch]
+t = 07:32:00
+@@@
+### date-in-str-field
+[firewall]
+rules = [1979-05-27]
+@@@
+### time-in-str-field
+[firewall]
+rules = [07:32:00]
+@@@
+### comment-after-value
+[management]
+protect = false  # comment
+@@@
+### comment-after-header
+[management] # c
+protect = false
+@@@
+### no-trailing-newline!nonl
+[management]
+protect = false
+@@@
+### only-comment
+# just a comment
+@@@
+### array-table-then-table
+[[a]]
+[[a]]
+@@@
+### table-after-array-table-conflict
+[[wireguard.wg0.peers]]
+public_key = "a"
+[wireguard.wg0.peers]
+@@@
+### inline-in-known-map
+[routing.static]
+"10.0.0.0/8" = { gateway = "1.2.3.4" }
+@@@
+### dotted-bare-in-known
+[routing.static.a.b]
+gateway = "1.2.3.4"
+@@@
+### deep-dotted-key
+[sysctl]
+net.inet.ip.forwarding = "1"
+@@@
+### case-sensitive-key
+[Management]
+protect = false
+@@@
+### order-in-table
+[management]
+protect = 5
+ports = ["x"]
+@@@
+### order-root-scalars
+interfaces = [1]
+[firewall]
+rules = 5
+@@@
+### order-missing-vs-later-table
+[bgpd]
+[firewall]
+rules = 5
+@@@
+### order-type-vs-later-table
+[bgpd]
+enabled = 1
+[firewall]
+rules = 5
+@@@
+### missing-in-array-table
+[[wireguard.wg0.peers]]
+allowed_ips = ["a"]
+@@@
+### missing-in-inline
+[dhcpd.hosts]
+y = {}
+@@@
+### missing-multiple
+[dhcpd.hosts]
+y = {}
+[[bgpd.neighbors]]
+@@@
+### string-debug-quote
+[management]
+ports = ["a\"b"]
+@@@
+### string-debug-literal
+[management]
+ports = ['lit']
+@@@
+### string-debug-backslash
+[management]
+ports = ["a\\b"]
+@@@
+### unknown-keys-in-known-struct
+[management]
+nosuch = [1, { a = 2 }]
+protect = true
+@@@
+### inline-trailing-comma
+[firewall.tables]
+m = { a = 1, }
+@@@
+### dotted-then-header
+a.b = 1
+[a]
+@@@
+### header-then-dotted
+[a]
+b.c = 1
+[a.b]
+@@@
+### scalar-then-subtable-header
+a = 1
+[a.b]
+@@@
+### table-then-key-scalar
+[a]
+[a.b]
+c = 1
+a = 2
+@@@
+### header-quoted-dotted
+[sysctl]
+"net.inet.ip.forwarding" = "1"
+"net.inet.icmp.redir" = "1"
+@@@
+### wg-section-missing-required
+[wireguard.wg0]
+strict = true
+@@@
+### wireless-missing-nwid
+[interfaces.wlan0.wireless]
+chan = 6
+@@@
+### iked-missing-from
+[[iked.policies]]
+name = "n"
+to = "any"
+@@@
+### empty-then-valid-bgpd
+[bgpd]
+router_id = "1.2.3.4"
+local_as = 1
+neighbors = [{ remote = "1.1.1.1", remote_as = 2 }]
+@@@
+### int-leading-zero
+x = 01
+@@@
+### float-leading-zero-dot
+x = .5
+@@@
+### date-no-frac
+[nosuch]
+d = 1979-05-27T07:32:00Z
+t = 1979-05-27 07:32:00
+@@@
+### mgmt-given-int
+management = 5
+@@@
+### firewall-given-str
+firewall = "x"
+@@@
+### dhcpd-given-int
+dhcpd = 5
+@@@
+### routing-given-arr
+routing = [1]
+@@@
+### wireguard-given-bool
+wireguard = true
+@@@
+### sysctl-given-int
+sysctl = 5
+@@@
+### tables-given-int
+[firewall]
+tables = 5
+@@@
+### records-given-int
+[unbound]
+records = 5
+@@@
+### peers-given-int
+[wireguard.wg0]
+peers = 5
+@@@
+### peers-given-int-elem
+[wireguard.wg0]
+peers = [5]
+@@@
+### neighbors-elem-empty
+[bgpd]
+router_id = "1.2.3.4"
+local_as = 1
+neighbors = [{}]
+@@@
+### policy-given-int
+[bgpd]
+policy = 5
+@@@
+### policy-elem-int
+[bgpd]
+policy = [5]
+@@@
+### policy-positional-seq
+[bgpd]
+router_id = "1.2.3.4"
+local_as = 1
+policy = ["UP", "rule one"]
+@@@
+### wireless-given-int
+[interfaces.x]
+wireless = 5
+@@@
+### subnets-given-int
+[dhcpd]
+subnets = 5
+@@@
+### hosts-given-arr
+[dhcpd]
+hosts = []
+@@@
+### array-unterminated
+x = [1, 2
+@@@
+### array-missing-comma
+x = [1 2]
+@@@
+### dotted-into-scalar
+a = 1
+a.b = 2
+@@@
+### dotted-into-table
+a.b = 1
+a.b.c = 2
+@@@
+### mgmt-then-bgpd-missing
+[management]
+protect = false
+[bgpd]
+enabled = true
+@@@
+### multiline-str-unterminated
+s = """abc
+@@@
+### ml-literal-unterminated
+s = '''abc
+@@@
+### header-empty-brackets
+[]
+@@@
+### header-double-close
+[a]]
+@@@
+### kv-no-value-eof!nonl
+x =
+@@@
+### negative-hex
+x = -0x10
+@@@
+### exp-no-digits
+x = 1e
+@@@
+### boot-roundtrip
+[firewall]
+rules = ["block all", "pass out keep state"]
+
+[interfaces.lo1]
+ips = ["127.0.1.1/32"]
+description = "omnid managed"
+up = true
+create = true
+
+[interfaces.vether0]
+ips = ["10.10.0.1/24"]
+up = true
+create = true
+
+[routing.static]
+"10.99.0.0/24" = { gateway = "127.0.1.1" }
+
+[dhcpd]
+enabled = true
+listen = ["vether0"]
+domain = "edge.test"
+dns = ["10.10.0.1"]
+default_lease_time = 86400
+max_lease_time = 172800
+
+[dhcpd.subnets."10.10.0.0/24"]
+router = "10.10.0.1"
+range = ["10.10.0.100", "10.10.0.200"]
+
+[bgpd]
+enabled = true
+local_as = 65000
+router_id = "192.0.2.1"
+networks = ["203.0.113.0/24"]
+
+[sysctl]
+"net.inet.ip.forwarding" = "1"
+@@@
+### full-roundtrip
+[management]
+protect = true
+ports = [
+    22,
+    2222,
+    65535,
+]
+nets = [
+    "10.0.0.0/8",
+    "192.168.1.0/24",
+]
+
+[firewall]
+rules = [
+    "block log all",
+    "pass out keep state",
+    "pass in on egress proto tcp to any",
+]
+
+[firewall.tables]
+martians = [
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+]
+with-dash = []
+
+[interfaces.lo1]
+ips = ["127.0.1.1/32"]
+description = 'has "quotes" and \ backslash'
+mtu = 9000
+up = true
+strict = false
+create = true
+dhcp = false
+
+[interfaces.wlan0-dash]
+ips = []
+description = ""
+strict = false
+create = false
+dhcp = false
+
+[interfaces.wlan0-dash.wireless]
+nwid = "ssid with spaces"
+wpakey_file = "wlan-secret"
+chan = 6
+mode = "11ac"
+hostap = true
+
+[routing.static."0.0.0.0/0"]
+interface = "vio0"
+
+[routing.static."10.99.0.0/24"]
+gateway = "127.0.1.1"
+
+[wireguard.wg0]
+private_key = "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+listen_port = 51820
+strict = true
+
+[[wireguard.wg0.peers]]
+public_key = "pppppppppppppppppppppppppppppppppppppppppppp"
+allowed_ips = ["10.10.0.2/32"]
+endpoint = "1.2.3.4:51820"
+persistent_keepalive = 25
+description = "peer one"
+
+[wireguard.wg9]
+private_key_file = "sec-key"
+strict = false
+peers = []
+
+[dhcpd]
+enabled = true
+listen = ["vether0"]
+domain = "edge.test"
+dns = ["10.10.0.1"]
+default_lease_time = 86400
+max_lease_time = 172800
+
+[dhcpd.subnets."10.10.0.0/24"]
+router = "10.10.0.1"
+dns = []
+range = [
+    "10.10.0.100",
+    "10.10.0.200",
+]
+
+[dhcpd.hosts.printer]
+mac = "aa:bb:cc:dd:ee:ff"
+address = "10.10.0.50"
+
+[unbound]
+enabled = false
+listen = ["127.0.0.1"]
+access = ["127.0.0.0/8"]
+forwarders = ["9.9.9.9"]
+dnssec = true
+tls_upstream = false
+
+[unbound.records]
+"box.edge.test" = "10.10.0.1"
+
+[bgpd]
+enabled = true
+router_id = "192.0.2.1"
+local_as = 65000
+fib_update = false
+networks = ["203.0.113.0/24"]
+
+[[bgpd.neighbors]]
+remote = "203.0.113.1"
+remote_as = 65001
+description = "upstream"
+multihop = 2
+route_reflector = false
+extra = ["set localpref 200"]
+
+[bgpd.policy]
+defines = ["UPSTREAM"]
+rules = ["match from neighbor UPSTREAM"]
+
+[iked]
+enabled = true
+globals = ["set fragmentation yes"]
+
+[[iked.policies]]
+name = "tunnel"
+proto = "esp"
+from = "any"
+to = "any"
+local = "10.10.0.1"
+peer = "10.20.0.1"
+psk_file = "ike-psk"
+extra = []
+
+[sysctl]
+empty = ""
+"net.inet.ip.forwarding" = "1"
+@@@

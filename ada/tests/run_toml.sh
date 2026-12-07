@@ -19,9 +19,9 @@ echo "== building Ada side (GNAT 16, gnatmake)"
 sh "$A/build_r1.sh" > "$OUT/ada-build.log" 2>&1 \
   || { echo "Ada build FAILED:"; cat "$OUT/ada-build.log"; exit 1; }
 
-"$T/sys_oracle/target/release/sys_oracle" toml \
+"$T/sys_oracle/target/release/sys_oracle" toml "$T/toml_corpus.txt" \
   > "$OUT/oracle-toml.txt" 2> "$OUT/oracle-toml.err"
-"$A/bin/w4_toml_test" \
+"$A/bin/w4_toml_test" "$T/toml_corpus.txt" \
   > "$OUT/ada-toml.txt" 2> "$OUT/ada-toml.err"
 
 if [ ! -s "$OUT/oracle-toml.txt" ] || [ ! -s "$OUT/ada-toml.txt" ]; then

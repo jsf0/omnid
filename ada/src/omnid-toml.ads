@@ -15,6 +15,7 @@
 --
 --  The parse direction (toml::from_str parity incl. error texts) is
 --  W4.7b and lands in this same package.
+with Ada.Strings.Unbounded;
 with Omnid.Cfg;
 
 package Omnid.Toml is
@@ -26,5 +27,22 @@ package Omnid.Toml is
 
    --  naming parity with model.rs (normalized())
    function Normalize (C : Cfg.Config_T) return String renames Render;
+
+   --  model.rs Config::parse(): toml::from_str with the
+   --  "toml parse: " prefix on errors.  Ok carries the semantic
+   --  config; Err carries the FULL byte-parity error text (the
+   --  "toml parse: TOML parse error at line L, column C / snippet /
+   --  caret / message" block exactly as the toml 0.8.23 crate
+   --  renders it through model.rs).
+   type Parse_Result_T (Ok : Boolean) is record
+      case Ok is
+         when True =>
+            Conf : Cfg.Config_T;
+         when False =>
+            Err : Ada.Strings.Unbounded.Unbounded_String;
+      end case;
+   end record;
+
+   function Parse (S : String) return Parse_Result_T;
 
 end Omnid.Toml;

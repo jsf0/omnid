@@ -141,4 +141,45 @@ pub fn run() {
         "back\\slash".into(), "del\u{7f}".into(),
     ], tables: Default::default() };
     show("escapes", &esc);
+
+    //  -- W4.7b: the PARSE corpus (file-driven; both sides read the
+    //  SAME ada/tests/toml_corpus.txt — see the corpus header)
+    if let Some(path) = std::env::args().nth(2) {
+        corpus(&path);
+    }
+}
+
+fn corpus(path: &str) {
+    let text = std::fs::read_to_string(path).expect("corpus file");
+    let mut it = text.lines().peekable();
+    loop {
+        //  the next "### label" line
+        let label = loop {
+            match it.next() {
+                None => return,
+                Some(l) if l.starts_with("### ") => break l.to_string(),
+                Some(_) => {}
+            }
+        };
+        let mut input = String::new();
+        let mut any = false;
+        loop {
+            match it.next() {
+                None | Some("@@@") => break,
+                Some(l) => {
+                    if any { input.push('\n'); }
+                    input.push_str(l);
+                    any = true;
+                }
+            }
+        }
+        if any && !label.ends_with("!nonl") {
+            input.push('\n');
+        }
+        println!("=== {}", label);
+        match Config::parse(&input) {
+            Ok(c) => println!("PARSE-OK<<<\n{}>>>OK", c.normalized()),
+            Err(e) => println!("PARSE-ERR<<<\n{}>>>ERR", e),
+        }
+    }
 }

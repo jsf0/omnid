@@ -5,6 +5,7 @@
 --  byte-identical output.  The driver (ada/tests/run_toml.sh) diffs
 --  the two transcripts directly (pure text: no fixture roots, no
 --  timestamps — nothing to scrub).
+with Ada.Command_Line;
 with Ada.Strings.Unbounded;
 with Ada.Text_IO;
 with Interfaces;
@@ -16,6 +17,85 @@ procedure W4_Toml_Test is
    package TIO renames Ada.Text_IO;
    package US renames Ada.Strings.Unbounded;
    package Cfg renames Omnid.Cfg;
+
+   --  the W4.7b parse corpus reader (mirrors toml_mode.rs corpus()):
+   --  reads the same ada/tests/toml_corpus.txt (argv[1]), "### "
+   --  labels, "@@@" terminators, "!nonl" labels keep the input
+   --  without a trailing LF.
+   procedure Run_Corpus (Path : String) is
+      File   : TIO.File_Type;
+      Line_B : String (1 .. 16384);
+      Last   : Natural;
+      Label  : US.Unbounded_String;
+      Input  : US.Unbounded_String;
+      Any    : Boolean;
+
+      function Next_Line return Boolean is
+      begin
+         if TIO.End_Of_File (File) then
+            return False;
+         end if;
+         TIO.Get_Line (File, Line_B, Last);
+         return True;
+      end Next_Line;
+
+      procedure Flush_Case is
+         Text : constant String := US.To_String (Input);
+         R    : constant Omnid.Toml.Parse_Result_T :=
+           Omnid.Toml.Parse (Text);
+      begin
+         TIO.Put_Line ("=== " & US.To_String (Label));
+         if R.Ok then
+            TIO.Put_Line ("PARSE-OK<<<");
+            TIO.Put (Omnid.Toml.Render (R.Conf));
+            TIO.Put_Line (">>>OK");
+         else
+            TIO.Put_Line ("PARSE-ERR<<<");
+            --  Err already ends with a trailing LF (toml Display
+            --  parity) — Put, not Put_Line
+            TIO.Put (US.To_String (R.Err));
+            TIO.Put_Line (">>>ERR");
+         end if;
+      end Flush_Case;
+
+   begin
+      TIO.Open (File, TIO.In_File, Path);
+      Outer : loop
+         --  find the next "### label" line (or EOF)
+         loop
+            exit Outer when not Next_Line;
+            exit when Last >= 4 and then Line_B (1 .. 4) = "### ";
+         end loop;
+         Label := US.To_Unbounded_String (Line_B (1 .. Last));
+         Input := US.Null_Unbounded_String;
+         Any := False;
+         loop
+            exit Outer when not Next_Line;
+            exit when Last = 3 and then Line_B (1 .. 3) = "@@@";
+            if Any then
+               US.Append (Input, ASCII.LF);
+            end if;
+            US.Append (Input, Line_B (1 .. Last));
+            Any := True;
+         end loop;
+         --  trailing LF unless the label ends with "!nonl"
+         declare
+            L : constant String := US.To_String (Label);
+         begin
+            if Any and then
+              (L'Length < 5
+                 or else L (L'Last - 4 .. L'Last) /= "!nonl")
+            then
+               US.Append (Input, ASCII.LF);
+            end if;
+         end;
+         Flush_Case;
+      end loop Outer;
+      TIO.Close (File);
+   exception
+      when TIO.Name_Error =>
+         TIO.Put_Line ("corpus file not found: " & Path);
+   end Run_Corpus;
 
    use type Interfaces.Unsigned_16;
    use type Interfaces.Unsigned_32;
@@ -379,4 +459,9 @@ begin
         (Esc.Firewall.Rules, "del" & Character'Val (16#7F#));
       Show ("escapes", Esc);
    end;
+
+   --  W4.7b: the parse corpus (the SAME file the oracle reads)
+   if Ada.Command_Line.Argument_Count >= 1 then
+      Run_Corpus (Ada.Command_Line.Argument (1));
+   end if;
 end W4_Toml_Test;

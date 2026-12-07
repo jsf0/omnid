@@ -189,10 +189,12 @@ package Omnid.Cfg is
       Domain_Present       : Boolean := False;
       Domain               : Ada.Strings.Unbounded.Unbounded_String;
       Dns                  : Str_Vector.Vector;
+      --  W4.7b: model.rs has Option<u64> (lease times up to the
+      --  i64 max toml accepts); U32 was a recorded parity gap
       Default_Lease_Present : Boolean := False;
-      Default_Lease         : Interfaces.Unsigned_32 := 0;
+      Default_Lease         : Interfaces.Unsigned_64 := 0;
       Max_Lease_Present    : Boolean := False;
-      Max_Lease            : Interfaces.Unsigned_32 := 0;
+      Max_Lease            : Interfaces.Unsigned_64 := 0;
       Subnets              : Subnet_Maps.Map;
       Hosts                : Host_Maps.Map;
    end record;

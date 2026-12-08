@@ -20,6 +20,19 @@ daemon 10 isolated dispatch checks; CLI 9 offline + 15 fixture cases
 `*-rust` and prior `*.previous` rollback artifacts. NEXT: live install
 on r1, engagement/status checks, then cold-boot convergence.
 
+**LIVE DEPLOY UPDATE (2026-12-08):** v1.3.0 installed successfully;
+the running daemon hashes equal `ada/bin/omnidd-ada` and the CLI hashes
+equal `ada/bin/omnid-ada`. The four-process tree is healthy, candidate
+is clean, live == committed. Live engagement: raw private key count 0,
+`<redacted>` present; `1.2.3.4:+5` rejected; candidate restored. First
+cold boot converged too. It exposed a real observability-only bug:
+GNAT `Create_Path` walked above `/var/omnid` and failed under unveil, so
+JSONL appends were dropped while syslog/status still worked. FIXED:
+`Append_Rotated` now creates only below the first existing ancestor;
+event differential green and a fresh DAEMON_UP JSONL record verified.
+The final 21-suite battery is ALL-SUITES-GREEN; second cold boot on the
+fixed binary is next.
+
 **W4.7b TOML PARSE LANDED (2026-12-06): THE TOML FRONT END IS
 COMPLETE (both directions).**  `Omnid.Toml.Parse` — text ->
 Cfg.Config_T with BYTE-PARITY errors, the W4.7b half of the

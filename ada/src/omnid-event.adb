@@ -1,6 +1,7 @@
 --  Omnid.Event body — see omnid-event.ads.
 with Ada.Directories;
 with Ada.Environment_Variables;
+with Ada.Exceptions;
 with Ada.Streams.Stream_IO;
 with Ada.Strings.Unbounded;
 with Interfaces;
@@ -324,6 +325,23 @@ package body Omnid.Event is
                               Kep  : Interfaces.Unsigned_32)
    is
       use Ada.Directories;
+
+      procedure Ensure_Dir (Dir : String) is
+      begin
+         if Exists (Dir) then
+            return;
+         end if;
+         --  Create_Path walks EVERY ancestor, including /var above the
+         --  child's unveiled /var/omnid tree.  Recurse only until the
+         --  first existing ancestor, then create the missing leaf chain.
+         for I in reverse Dir'First + 1 .. Dir'Last loop
+            if Dir (I) = '/' then
+               Ensure_Dir (Dir (Dir'First .. I - 1));
+               exit;
+            end if;
+         end loop;
+         Create_Directory (Dir);
+      end Ensure_Dir;
    begin
       --  mkdir the parent (create_dir_all)
       for I in reverse Path'Range loop
@@ -334,12 +352,7 @@ package body Omnid.Event is
                     Path (Path'First .. I - 1);
                begin
                   if Dir'Length > 0 then
-                     begin
-                        Create_Path (Dir);
-                     exception
-                        when others =>
-                           raise;   --  the mkdir error arm
-                     end;
+                     Ensure_Dir (Dir);
                   end if;
                end;
             end if;
@@ -568,12 +581,15 @@ package body Omnid.Event is
                          Interfaces.Unsigned_64 (Max_Bytes),
                          Interfaces.Unsigned_32 (Keep));
       exception
-         when others =>
-            --  best effort: complain once per process
+         when E : others =>
+            --  best effort: complain once per process, retaining the
+            --  filesystem exception needed to diagnose an observability
+            --  failure without exposing event content.
             if not Complained then
                Complained := True;
-               Sys.Syslog (4, "event log append failed "
-                 & "(further failures silent)");
+               Sys.Syslog (4, "event log append failed: "
+                 & Ada.Exceptions.Exception_Message (E)
+                 & " (further failures silent)");
             end if;
       end;
       --  the syslog mirror: EV=<token> <msg> [k=v ...]

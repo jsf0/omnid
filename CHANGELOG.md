@@ -39,6 +39,13 @@ plus a 64-connection queue reject excess connections rather than growing
 an unbounded thread/fd set. `OMNID_SOCKET` is an opt-in differential
 fixture override; the production default remains `/var/omnid/sock`.
 
+Live deployment also pinned an OpenBSD-specific observability fix:
+GNAT `Create_Path` walks above an unveiled directory and was denied at
+`/var`, dropping JSONL event appends under the hardened child. The log
+append path now creates only below the first existing ancestor; fresh
+`DAEMON_UP` JSONL records are verified after restart, and the exception
+warning retains its diagnostic text.
+
 ## 1.2.0 — 2026-12-03
 
 **The nine model.rs validators now run inside the proved SPARK core

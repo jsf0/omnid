@@ -992,3 +992,9 @@ raise `Constraint_Error`; sliced input is parsed at its normalized
 `tests/runall.sh` covers 21 suites and is **ALL-SUITES-GREEN** at this
 state; the Rust suite is 117/117 and the SPARK gate is 4350 obligations
 with zero unproved.
+
+Live note: `Append_Rotated` must not call GNAT `Create_Path` under the
+child's unveil — it walks above `/var/omnid` and fails at `/var`. Its
+`Ensure_Dir` helper stops at the first existing ancestor, preserving
+JSONL event appends under the hardened child. Fresh `DAEMON_UP` records
+are checked on the running service as part of deployment verification.

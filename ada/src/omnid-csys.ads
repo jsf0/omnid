@@ -65,6 +65,10 @@ package Omnid.Csys is
    So_Sndtimeo : constant IC.int := 16#1005#;
    Af_Unix     : constant IC.int := 1;
    Sock_Stream : constant IC.int := 1;
+   Sock_Stream_Cloexec : constant IC.int := 16#8001#;  --  probe: |0x8000
+
+   Sigpipe : constant IC.int := 13;
+   Sigterm : constant IC.int := 15;
 
    ----------------------------------------------------------------
    --  sys/stat.h (probe-verified: st_mode FIRST — the OpenBSD layout)
@@ -178,6 +182,39 @@ package Omnid.Csys is
    pragma Compile_Time_Error (Stat_T'Size /= 1024,
                               "struct stat layout drift (want 128 bytes)");
 
+   --  struct passwd (r1 daemon_abi_probe: sizeof 0x48, uid@0x10,
+   --  gid@0x14).  Only uid/gid are consumed; all fields are laid out so
+   --  the imported pointer has the target's real representation.
+   type Passwd_T is record
+      Name    : System.Address;
+      Secret  : System.Address;
+      Uid     : IC.unsigned;
+      Gid     : IC.unsigned;
+      Change  : IC.long;
+      Class   : System.Address;
+      Gecos   : System.Address;
+      Dir     : System.Address;
+      Shell   : System.Address;
+      Expire  : IC.long;
+   end record;
+   for Passwd_T use record
+      Name    at 0  range 0 .. 63;
+      Secret  at 8  range 0 .. 63;
+      Uid     at 16 range 0 .. 31;
+      Gid     at 20 range 0 .. 31;
+      Change  at 24 range 0 .. 63;
+      Class   at 32 range 0 .. 63;
+      Gecos   at 40 range 0 .. 63;
+      Dir     at 48 range 0 .. 63;
+      Shell   at 56 range 0 .. 63;
+      Expire  at 64 range 0 .. 63;
+   end record;
+   pragma Compile_Time_Error (Passwd_T'Size /= 576,
+                              "struct passwd layout drift");
+
+   type Signal_Handler is access procedure (Sig : IC.int)
+     with Convention => C;
+
    type Fd_Pair_T is array (Natural range 0 .. 1) of aliased IC.int;
    for Fd_Pair_T'Component_Size use 32;
    pragma Compile_Time_Error (Fd_Pair_T'Size /= 64,
@@ -256,6 +293,29 @@ package Omnid.Csys is
    function C_Getpid return IC.int
    with Import, Convention => C, External_Name => "getpid";
 
+   function C_Getpwnam (Name : IC.char_array) return access Passwd_T
+   with Import, Convention => C, External_Name => "getpwnam";
+
+   function C_Setgroups (Count : IC.int; Groups : System.Address)
+     return IC.int
+   with Import, Convention => C, External_Name => "setgroups";
+
+   function C_Setgid (Gid : IC.unsigned) return IC.int
+   with Import, Convention => C, External_Name => "setgid";
+
+   function C_Setuid (Uid : IC.unsigned) return IC.int
+   with Import, Convention => C, External_Name => "setuid";
+
+   function C_Umask (Mode : IC.int) return IC.int
+   with Import, Convention => C, External_Name => "umask";
+
+   function C_Kill (Pid, Sig : IC.int) return IC.int
+   with Import, Convention => C, External_Name => "kill";
+
+   function C_Signal
+     (Sig : IC.int; Handler : Signal_Handler) return System.Address
+   with Import, Convention => C, External_Name => "signal";
+
    function C_Pipe (Fds : out Fd_Pair_T) return IC.int
    with Import, Convention => C, External_Name => "pipe";
 
@@ -314,6 +374,21 @@ package Omnid.Csys is
       Addr : System.Address;
       Len  : IC.unsigned) return IC.int
    with Import, Convention => C, External_Name => "bind";
+
+   function C_Connect
+     (Fd   : IC.int;
+      Addr : System.Address;
+      Len  : IC.unsigned) return IC.int
+   with Import, Convention => C, External_Name => "connect";
+
+   function C_Listen (Fd, Backlog : IC.int) return IC.int
+   with Import, Convention => C, External_Name => "listen";
+
+   function C_Accept
+     (Fd   : IC.int;
+      Addr : System.Address;
+      Len  : IC.int) return IC.int
+   with Import, Convention => C, External_Name => "accept";
 
    function C_Symlink (Target, Linkpath : IC.char_array) return IC.int
    with Import, Convention => C, External_Name => "symlink";

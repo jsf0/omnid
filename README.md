@@ -55,6 +55,8 @@ pkg_add rust            # and wireguard-tools if not present;
                          # + /usr/local/bin/omnid, writes /etc/rc.d/omnid,
                          # rcctl enable + start; /etc/pf.conf AND
                          # /etc/dhcpd.conf become managed symlinks
+                         # v1.3.0: Ada daemon/CLI by default; Rust rollback
+                         # binaries = *-rust, prior defaults = *.previous
 
 # daily workflow
 cat > /root/edge.toml <<'EOF'

@@ -1,0 +1,11 @@
+!Q null
+!Q -
+!Q 01
+!Q {"Ping":{}}
+!Q {"IfMtu":{"iface":"em0","mtu":4294967296}}
+!Q {"IfMtu":{"iface":"em0","mtu":999999999999999999999999999999}}
+!Q {"RouteAdd":{"prefix":"x","gw":"y","iface":"yes"}}
+!Q {"WgSetPeer":{"iface":"wg0","peer":"p","endpoint":[1,2],"aips":[]}}
+!R null
+!R {"Output":{"code":-2147483649,"stdout":"","stderr":""}}
+!R {"Bootstrap":{"uid":4294967296,"gid":1}}

@@ -3,6 +3,42 @@
 All notable changes to omnid. One section per release; the git
 history carries the full detail.
 
+## 1.3.0 — 2026-12-08
+
+**The composed plain-Ada shell becomes the default resident daemon and
+operator CLI (W4.6.3).** The release includes all 53 typed privileged
+request variants and every response variant, a protected child→parent
+RPC channel, the full adapter `Ops_Bundle`, supervisor/parent/sysctl-
+setter privilege separation, startup recovery/convergence, watcher and
+commit-confirm tasks, and every client operation. The Ada CLI preserves
+the Rust operator contract: subcommands, specialized rendering, exit
+codes, audit-quiet behavior, stdin-only secrets and `log -f`.
+
+The installer builds the Ada entry points and installs them as
+`/usr/local/sbin/omnidd` and `/usr/local/bin/omnid`. The previous defaults
+are retained as `*.previous`; freshly built Rust rollback/reference
+binaries are installed as `omnidd-rust` and `omnid-rust`. The rc service
+name remains `omnid`.
+
+Verification on r1 (OpenBSD 8.0, GNAT 16.1): 68/68 byte-identical RPC
+wire lines, live socketpair bootstrap/ping/bundle callback, ten isolated
+daemon dispatch checks, and 9 offline + 15 fixture-socket CLI cases with
+matching output, exit codes and outgoing request JSON. The complete
+21-suite Ada/Rust differential battery is green. Rust: 117 tests.
+SPARK: 4350 obligations, 0 unproved. Semgrep and current-source gitleaks
+report no findings; cargo audit is clean after updating serde to 1.0.230,
+serde_json to 1.0.157 (RUSTSEC-2026-0649/0650/0659) and pin-project-lite
+to 0.2.19.
+
+JSON hardening: checked parsing distinguishes valid null from malformed
+input; signed i64 values are supported; oversized numbers fail typed
+field reads without raising; sliced-input cursors and JSON backslash
+escaping are fixed; recursive documents and per-client parse trees are
+released. Deliberate availability bound: eight persistent client workers
+plus a 64-connection queue reject excess connections rather than growing
+an unbounded thread/fd set. `OMNID_SOCKET` is an opt-in differential
+fixture override; the production default remains `/var/omnid/sock`.
+
 ## 1.2.0 — 2026-12-03
 
 **The nine model.rs validators now run inside the proved SPARK core

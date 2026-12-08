@@ -1,0 +1,57 @@
+Q "Bootstrap"
+Q "Ping"
+Q {"PfValidate":{"path":"/var/omnid/artifacts/pf.conf"}}
+Q {"PfLoad":{"path":"/var/omnid/artifacts/pf.conf"}}
+Q "PfRules"
+Q "PfInfo"
+Q {"IfShow":{"iface":"em0"}}
+Q {"IfCreate":{"iface":"veb0"}}
+Q {"IfDestroy":{"iface":"veb0"}}
+Q {"IfUp":{"iface":"em0"}}
+Q {"IfDown":{"iface":"em0"}}
+Q {"IfAlias":{"iface":"em0","addr":"192.0.2.1","prefix":24}}
+Q {"IfDelAddr":{"iface":"em0","addr":"192.0.2.1"}}
+Q {"IfMtu":{"iface":"em0","mtu":1500}}
+Q {"IfDesc":{"iface":"em0","desc":"uplink \"east\" \\ \n"}}
+Q {"RouteGet":{"prefix":"10.0.0.0/8"}}
+Q {"RouteAdd":{"prefix":"10.0.0.0/8","gw":"192.0.2.254","iface":false}}
+Q {"RouteDelete":{"prefix":"10.0.0.0/8"}}
+Q {"WgSetKey":{"iface":"wg0","path":"/var/omnid/tmp/wg-key-t123"}}
+Q {"WgSetPort":{"iface":"wg0","port":51820}}
+Q {"WgSetPeer":{"iface":"wg0","peer":"8kQ2J7k4a2j0n7v5n1o8p3s6r9t2u5w8y1x4z7a+b/c=","psk_path":"/var/omnid/tmp/wg-psk-t123","endpoint":["vpn.example.com",51820],"aips":["10.0.0.0/8","192.0.2.0/24"],"pka":25}}
+Q {"WgSetPeer":{"iface":"wg1","peer":"peer-without-options","psk_path":null,"endpoint":null,"aips":[],"pka":null}}
+Q {"WgPeerRemove":{"iface":"wg0","peer":"peer-key"}}
+Q {"WgSetDescr":{"iface":"wg0","peer":"peer-key","descr":"branch office"}}
+Q {"DhcpdTest":{"path":"/var/omnid/artifacts/dhcpd.conf"}}
+Q "DhcpdRunning"
+Q "DhcpdStop"
+Q {"DhcpdStart":{"ifaces":["em0","vlan10"]}}
+Q {"UnboundTest":{"path":"/var/omnid/artifacts/unbound.conf"}}
+Q "UnboundRunning"
+Q "UnboundStop"
+Q "UnboundStart"
+Q {"BgpdTest":{"path":"/var/omnid/artifacts/bgpd.conf"}}
+Q "BgpdRunning"
+Q "BgpdStop"
+Q "BgpdStart"
+Q "BgpdReload"
+Q {"BgpdNeighborReset":{"peer":"203.0.113.5"}}
+Q {"IkedTest":{"content":"ikev2 \"east\" {\n}\n"}}
+Q {"IkedDeploy":{"content":"ikev2 \"east\" {\n}\n"}}
+Q "IkedShow"
+Q "IkedRunning"
+Q "IkedStop"
+Q "IkedStart"
+Q "IkedReload"
+Q {"SysctlSet":{"name":"net.inet.ip.forwarding","value":"1"}}
+Q {"SysctlShow":{"name":"net.inet.ip.forwarding"}}
+Q {"IfAutoconf":{"iface":"em0","on":true}}
+Q {"IfWlanApply":{"iface":"athn0","path":"/var/omnid/artifacts/hostname.athn0"}}
+Q "DhcpLeasedRunning"
+Q {"ResolvDeploy":{"path":"/var/omnid/artifacts/resolv.conf"}}
+Q "ResolvShow"
+R {"Bootstrap":{"uid":666,"gid":666}}
+R "Ok"
+R {"Output":{"code":0,"stdout":"value\n","stderr":""}}
+R {"Output":{"code":-1,"stdout":"quote \" and slash \\","stderr":"signalled"}}
+R {"Error":{"detail":"parent rejected: bad path \"/tmp/x\""}}

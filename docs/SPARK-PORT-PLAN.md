@@ -2,6 +2,24 @@
 
 ## PICKUP — start here in a new session (update this block first)
 
+**W4.6.3 DAEMON + CLI MAINS LANDED (2026-12-08):** the composed
+plain-Ada shell is complete. `Omnid.Proto` + `Omnid.Rpc` carry all 53
+privileged request variants and every response variant byte-exactly;
+`Omnid.Privops` supplies the protected child->parent channel and the
+complete Registry.Ops_Bundle (NO DirectOps); `Omnid.Daemon` wires the
+supervisor, pledged parent, separately revalidating sysctl-setter,
+hardened child, startup converge, watcher, confirm timer, and bounded
+client workers; `Omnid.Cli` ports every operator subcommand and renderer.
+Differentials: RPC 68/68 + live socketpair bootstrap/ping/bundle sysctl;
+daemon 10 isolated dispatch checks; CLI 9 offline + 15 fixture cases
+(output, exit codes, and outgoing request JSON all identical). The FULL
+21-SUITE BATTERY IS GREEN; Rust 117/117; SPARK gate 4350 obligations,
+0 unproved. Semgrep 0, current-source gitleaks 0, cargo audit clean
+(serde 1.0.230 / serde_json 1.0.157 / pin-project-lite 0.2.19).
+`install.sh` now builds and installs the Ada defaults, retaining Rust
+`*-rust` and prior `*.previous` rollback artifacts. NEXT: live install
+on r1, engagement/status checks, then cold-boot convergence.
+
 **W4.7b TOML PARSE LANDED (2026-12-06): THE TOML FRONT END IS
 COMPLETE (both directions).**  `Omnid.Toml.Parse` — text ->
 Cfg.Config_T with BYTE-PARITY errors, the W4.7b half of the

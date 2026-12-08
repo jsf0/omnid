@@ -43,7 +43,7 @@ package Omnid.Jsonx is
    ----------------------------------------------------------------
    --  the JSON value model (W4.6.2)
    ----------------------------------------------------------------
-   type Json_Kind is (J_Null, J_Bool, J_Int, J_Float, J_Str,
+   type Json_Kind is (J_Null, J_Bool, J_Int, J_Sint, J_Float, J_Str,
                       J_Arr, J_Obj);
 
    type Json_Value;
@@ -62,6 +62,8 @@ package Omnid.Jsonx is
             B : Boolean := False;
          when J_Int =>
             N : Interfaces.Unsigned_64 := 0;
+         when J_Sint =>
+            SN : Interfaces.Integer_64 := 0;
          when J_Float =>
             --  pre-rendered decimal image (no spaces), e.g. "0.2"
             Img : US.Unbounded_String;
@@ -78,6 +80,7 @@ package Omnid.Jsonx is
    function Jnullv return Json_Value;
    function Jboolv (B : Boolean) return Json_Value;
    function Jintv (N : Interfaces.Unsigned_64) return Json_Value;
+   function Jsintv (N : Interfaces.Integer_64) return Json_Value;
    function Jstrv (S : String) return Json_Value;
    --  a float from a pre-rendered image (caller-formatted; the
    --  only producer is the masked commit duration)
@@ -107,6 +110,16 @@ package Omnid.Jsonx is
    --  generator's output — well-formed by construction).
    ----------------------------------------------------------------
    function Parse (S : String) return Json_Value;
+
+   --  Checked form for untrusted wire input.  Unlike Parse, a valid
+   --  JSON null is distinguishable from malformed input.  Numbers
+   --  outside the model's u64/i64 ranges remain syntactically valid
+   --  JSON in J_Float form; typed readers reject them without raising.
+   type Parse_Result is record
+      Ok    : Boolean := False;
+      Value : Json_Value;
+   end record;
+   function Parse_Ok (S : String) return Parse_Result;
 
    --  recursive release of a built document (arrays/objects own
    --  their members; a shared member is freed twice — never share)

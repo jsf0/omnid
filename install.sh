@@ -59,8 +59,18 @@ install -d -o _unbound -g _unbound -m 0755 /var/unbound/db 2>/dev/null
 # stale (the r1 gateway silently ran its original v1.0.0 build for
 # three releases).
 cargo build --release --workspace
-install -m 0755 target/release/omnidd /usr/local/sbin/omnidd
-install -m 0755 target/release/omnid  /usr/local/bin/omnid
+# v1.3.0: the composed plain-Ada shell is the default daemon + CLI.
+# Keep the Rust pair as an explicit rollback/reference artifact, and keep
+# one generation of the previously installed defaults for recovery.
+sh ada/build_release_r1.sh
+[ ! -f /usr/local/sbin/omnidd ] || \
+    install -m 0755 /usr/local/sbin/omnidd /usr/local/sbin/omnidd.previous
+[ ! -f /usr/local/bin/omnid ] || \
+    install -m 0755 /usr/local/bin/omnid /usr/local/bin/omnid.previous
+install -m 0755 target/release/omnidd /usr/local/sbin/omnidd-rust
+install -m 0755 target/release/omnid  /usr/local/bin/omnid-rust
+install -m 0755 ada/bin/omnidd-ada /usr/local/sbin/omnidd
+install -m 0755 ada/bin/omnid-ada  /usr/local/bin/omnid
 # v0.13.5: the gNMI northbound gateway (separate crate/process; NOT
 # enabled by default — rcctl enable omnidgnmi when automation needs
 # it). Localhost-only bind by default; remote access = SSH -L.
@@ -327,5 +337,5 @@ fi
 
 rcctl enable omnid
 rcctl restart omnid 2>/dev/null || true
-echo "installed: omnidd daemon + omnid client"
+echo "installed: Ada omnidd daemon + omnid client (Rust rollback pair: *-rust; previous defaults: *.previous)"
 echo "start with: omnid status"

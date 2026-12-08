@@ -10,6 +10,12 @@ use omnid::sys;
 
 const SOCK: &str = "/var/omnid/sock";
 
+// Isolated differential fixtures can redirect both CLI implementations;
+// production keeps the historical absolute default when unset.
+fn sock() -> String {
+    std::env::var("OMNID_SOCKET").unwrap_or_else(|_| SOCK.to_string())
+}
+
 const USAGE: &str = "\
 omnid - transactional control plane client
 
@@ -242,10 +248,14 @@ fn main() {
         }
     }
 
-    let mut stream = match UnixStream::connect(SOCK) {
+    let mut stream = match UnixStream::connect(sock()) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("omnid: daemon not reachable at {} ({}) - is omnidd running?", SOCK, e);
+            eprintln!(
+                "omnid: daemon not reachable at {} ({}) - is omnidd running?",
+                sock(),
+                e
+            );
             exit(3);
         }
     };
@@ -438,7 +448,7 @@ fn log_follow(n: u64, min_sev: Option<&str>, jsonl: bool) -> ! {
             req["min_sev"] = json!(s);
         }
         let resp: Option<Value> = (|| {
-            let mut stream = UnixStream::connect(SOCK).ok()?;
+            let mut stream = UnixStream::connect(sock()).ok()?;
             sys::set_socket_timeouts(&stream, 5);
             stream.write_all(format!("{}\n", req).as_bytes()).ok()?;
             let _ = stream.flush();

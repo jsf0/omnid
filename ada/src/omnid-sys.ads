@@ -134,6 +134,10 @@ package Omnid.Sys is
 
    function Read_File_Or_Default (Path : String) return US.Unbounded_String;
 
+   --  UTF-8 validation shared with CLI secret stdin (read_to_string
+   --  and String::from_utf8 semantics); does not normalize the bytes.
+   function Valid_Utf8 (S : String) return Boolean;
+
    ----------------------------------------------------------------
    --  atomic durable writes (sys.rs:236 sweep_tmpnew, :270
    --  atomic_write) — audit H3 + v0.9.1 L-1/L-2 classes

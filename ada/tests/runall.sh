@@ -1,9 +1,9 @@
 #!/bin/sh
-#  runall.sh — full W4 regression battery on r1 (18 suites)
+#  runall.sh — full W4 regression battery on r1 (21 suites)
 T=$(cd "$(dirname "$0")" && pwd)
 FAIL=0
 for s in sys privsep store watcher sysctl resolver route unbound \
-         dhcpd iked bgpd wg iface pf registry event toml txn; do
+         dhcpd iked bgpd wg iface pf registry event toml txn rpc daemon cli; do
   R=$(sh "$T/run_$s.sh" 2>&1 | grep -E "^(PASS|FAIL)")
   echo "$s: $R"
   case "$R" in PASS*) ;; *) FAIL=1 ;; esac

@@ -67,6 +67,8 @@ pub mod event_adapter;   // VERBATIM event.rs (W4.6.1 — the 3am log;
                           // "event" is the watcher suite's stub)
 #[path = "../../../../src/diff.rs"]
 pub mod diff;            // VERBATIM diff.rs (W4.6.1 — the LCS diff)
+#[path = "rpc_mode.rs"]
+pub mod rpc_mode;        // W4.6.3 PrivReq/PrivRsp wire corpus + replay
 
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -465,6 +467,13 @@ fn main() {
             println!("probe.dev_pf=open_err");
         }
         println!("end=harden-parent");
+    } else if mode == "rpc-generate" {
+        rpc_mode::generate();
+    } else if mode == "rpc" {
+        rpc_mode::check(
+            &std::env::args().nth(2).expect("rpc corpus path"),
+            &std::env::args().nth(3).expect("rpc invalid corpus path"),
+        );
     } else if mode == "privsep" {
         privsep_mode::run();
     } else if mode == "store" {

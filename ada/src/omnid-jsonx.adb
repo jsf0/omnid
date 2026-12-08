@@ -1,4 +1,5 @@
 with Ada.Strings.Unbounded;
+with Ada.Unchecked_Deallocation;
 with Interfaces;
 
 package body Omnid.Jsonx is
@@ -26,7 +27,8 @@ package body Omnid.Jsonx is
                when ASCII.HT =>
                   US.Append (Acc, "\t");
                when '\' =>
-                  US.Append (Acc, "\");
+                  US.Append (Acc, '\');
+                  US.Append (Acc, '\');
                when others =>
                   if Character'Pos (C) < 16#20# then
                      US.Append (Acc,
@@ -58,6 +60,9 @@ package body Omnid.Jsonx is
 
    function Jintv (N : Interfaces.Unsigned_64) return Json_Value is
      (Kind => J_Int, N => N);
+
+   function Jsintv (N : Interfaces.Integer_64) return Json_Value is
+     (Kind => J_Sint, SN => N);
 
    function Jstrv (S : String) return Json_Value is
      (Kind => J_Str, S => US.To_Unbounded_String (S));
@@ -140,6 +145,15 @@ package body Omnid.Jsonx is
             end if;
          when J_Int =>
             return Rev (U64_Img (V.N));
+         when J_Sint =>
+            declare
+               S : constant String := Interfaces.Integer_64'Image (V.SN);
+            begin
+               if S (S'First) = ' ' then
+                  return S (S'First + 1 .. S'Last);
+               end if;
+               return S;
+            end;
          when J_Float =>
             return US.To_String (V.Img);
          when J_Str =>
@@ -205,7 +219,7 @@ package body Omnid.Jsonx is
       use type Json_Vectors.Cursor;
    begin
       case V.Kind is
-         when J_Null | J_Bool | J_Int | J_Float | J_Str =>
+         when J_Null | J_Bool | J_Int | J_Sint | J_Float | J_Str =>
             US.Append (Acc, Compact_One (V));
          when J_Arr =>
             if Json_Vectors.Is_Empty (V.A) then
@@ -403,53 +417,105 @@ package body Omnid.Jsonx is
    function Parse_Number (P : in out P_State)
      return Json_Value is
       use type Interfaces.Unsigned_64;
-      T  : constant String := US.To_String (P.S);
-      S0 : constant Natural := P.Pos + 1;
-      S1 : Natural;
-      Is_Int : Boolean := True;
+      use type Interfaces.Integer_64;
+      T       : constant String := US.To_String (P.S);
+      First   : constant Natural := P.Pos + 1;
+      J       : Natural := First;
+      Neg     : Boolean := False;
+      Is_Int  : Boolean := True;
    begin
-      P.Pos := P.Pos + 1;
-      while P.Pos < T'Last loop
-         declare
-            C : constant Character := T (P.Pos + 1);
-         begin
-            exit when C = ',' or else C = '}' or else C = ']'
-              or else C = ' ' or else C = ASCII.LF
-              or else C = ASCII.CR or else C = ASCII.HT;
-            if C = '.' or else C = 'e' or else C = 'E'
-              or else C = '-' or else C = '+'
-            then
-               Is_Int := False;
-            elsif C not in '0' .. '9' then
-               P.Bad := True;
-               return Jnullv;
-            end if;
-         end;
-         P.Pos := P.Pos + 1;
-      end loop;
-      S1 := P.Pos;
-      if S1 > T'Last then
-         S1 := T'Last;
+      --  Strict JSON number grammar.  P.Pos remains on the LAST byte
+      --  of the token, the cursor convention used by the other readers.
+      if J <= T'Last and then T (J) = '-' then
+         Neg := True;
+         J := J + 1;
       end if;
-      declare
-         Txt_N : constant String := T (S0 .. S1);
-      begin
-         if Is_Int then
-            declare
-               V : Interfaces.Unsigned_64 := 0;
-            begin
-               for I in Txt_N'Range loop
-                  if Txt_N (I) in '0' .. '9' then
-                     V := V * 10;
-                     V := V
-                       + Interfaces.Unsigned_64
-                           (Character'Pos (Txt_N (I)) - 48);
-                  end if;
-               end loop;
-               return Jintv (V);
-            end;
+      if J > T'Last or else T (J) not in '0' .. '9' then
+         P.Bad := True;
+         return Jnullv;
+      end if;
+      if T (J) = '0' then
+         J := J + 1;
+         if J <= T'Last and then T (J) in '0' .. '9' then
+            P.Bad := True;
+            return Jnullv;
          end if;
-         return Jfloat_Img (Txt_N);
+      else
+         while J <= T'Last and then T (J) in '0' .. '9' loop
+            J := J + 1;
+         end loop;
+      end if;
+      if J <= T'Last and then T (J) = '.' then
+         Is_Int := False;
+         J := J + 1;
+         if J > T'Last or else T (J) not in '0' .. '9' then
+            P.Bad := True;
+            return Jnullv;
+         end if;
+         while J <= T'Last and then T (J) in '0' .. '9' loop
+            J := J + 1;
+         end loop;
+      end if;
+      if J <= T'Last and then T (J) in 'e' | 'E' then
+         Is_Int := False;
+         J := J + 1;
+         if J <= T'Last and then T (J) in '+' | '-' then
+            J := J + 1;
+         end if;
+         if J > T'Last or else T (J) not in '0' .. '9' then
+            P.Bad := True;
+            return Jnullv;
+         end if;
+         while J <= T'Last and then T (J) in '0' .. '9' loop
+            J := J + 1;
+         end loop;
+      end if;
+      if J <= T'Last
+        and then T (J) not in ',' | '}' | ']' | ' '
+        and then T (J) /= ASCII.LF and then T (J) /= ASCII.CR
+        and then T (J) /= ASCII.HT
+      then
+         P.Bad := True;
+         return Jnullv;
+      end if;
+      P.Pos := J - 1;
+      declare
+         Txt_N : constant String := T (First .. J - 1);
+      begin
+         if not Is_Int then
+            return Jfloat_Img (Txt_N);
+         end if;
+         declare
+            Mag : constant String :=
+              (if Neg then Txt_N (Txt_N'First + 1 .. Txt_N'Last)
+               else Txt_N);
+            V   : Interfaces.Unsigned_64 := 0;
+         begin
+            --  Never multiply before the range is known: wire input is
+            --  untrusted and must not turn a large JSON integer into a
+            --  Constraint_Error in a root process.
+            if Mag'Length > 20
+              or else (Mag'Length = 20
+                       and then Mag > "18446744073709551615")
+            then
+               return Jfloat_Img (Txt_N);
+            end if;
+            for I in Mag'Range loop
+               V := V * 10
+                 + Interfaces.Unsigned_64
+                     (Character'Pos (Mag (I)) - 48);
+            end loop;
+            if Neg then
+               if V > 9_223_372_036_854_775_808 then
+                  return Jfloat_Img (Txt_N);
+               elsif V = 9_223_372_036_854_775_808 then
+                  return Jsintv (Interfaces.Integer_64'First);
+               else
+                  return Jsintv (-Interfaces.Integer_64 (V));
+               end if;
+            end if;
+            return Jintv (V);
+         end;
       end;
    end Parse_Number;
 
@@ -595,30 +661,43 @@ package body Omnid.Jsonx is
       end;
    end Parse_One;
 
-   function Parse (S : String) return Json_Value is
+   function Parse_Ok (S : String) return Parse_Result is
       P : P_State;
    begin
       P.S := US.To_Unbounded_String (S);
-      P.Pos := S'First - 1;
+      --  Unbounded_String normalizes to a 1-based copy even when S is
+      --  a slice whose own 'First is greater than 1.
+      P.Pos := 0;
       declare
          V : constant Json_Value := Parse_One (P);
       begin
          if P.Bad then
-            return Jnullv;
+            return (Ok => False, Value => Jnullv);
          end if;
          Skip_WS (P);
          --  trailing garbage => not well-formed
-         if P.Pos < S'Last then
-            return Jnullv;
+         if P.Pos < US.Length (P.S) then
+            return (Ok => False, Value => Jnullv);
          end if;
-         return V;
+         return (Ok => True, Value => V);
       end;
+   end Parse_Ok;
+
+   function Parse (S : String) return Json_Value is
+      R : constant Parse_Result := Parse_Ok (S);
+   begin
+      if R.Ok then
+         return R.Value;
+      end if;
+      return Jnullv;
    end Parse;
 
    ----------------------------------------------------------------
    --  release
    ----------------------------------------------------------------
    procedure Free_Json (V : in out Json_Value) is
+      procedure Release is new Ada.Unchecked_Deallocation
+        (Json_Value, Json_Ref);
       VC : Json_Vectors.Cursor;
       C  : Json_Object_Maps.Cursor;
       R  : Json_Ref;
@@ -630,6 +709,7 @@ package body Omnid.Jsonx is
                R := Json_Vectors.Element (VC);
                Free_Json (R.all);
                Json_Vectors.Next (VC);
+               Release (R);
             end loop;
             Json_Vectors.Clear (V.A);
          when J_Obj =>
@@ -638,6 +718,7 @@ package body Omnid.Jsonx is
                R := Json_Object_Maps.Element (C);
                Free_Json (R.all);
                Json_Object_Maps.Next (C);
+               Release (R);
             end loop;
             Json_Object_Maps.Clear (V.O);
          when others =>

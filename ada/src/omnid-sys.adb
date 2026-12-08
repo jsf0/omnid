@@ -683,6 +683,11 @@ package body Omnid.Sys is
       return US.Null_Unbounded_String;
    end Read_File_Or_Default;
 
+   function Valid_Utf8 (S : String) return Boolean is
+   begin
+      return Is_Valid_Utf8 (S);
+   end Valid_Utf8;
+
    ----------------------------------------------------------------
    --  atomic writes (sys.rs:230, :236, :270, :304, :311)
    ----------------------------------------------------------------

@@ -1,0 +1,689 @@
+with Ada.Command_Line;
+with Ada.Containers.Indefinite_Ordered_Maps;
+with Ada.Environment_Variables;
+with Ada.Strings.Unbounded;
+with Ada.Text_IO;
+with Interfaces;
+with Interfaces.C;
+with System;
+with Omnid.Csys;
+with Omnid.Jsonx;
+with Omnid.Proto;
+with Omnid.Sys;
+
+package body Omnid.Cli is
+   package US renames Ada.Strings.Unbounded;
+   package Jx renames Omnid.Jsonx;
+   package IC renames Interfaces.C;
+   use type IC.int;
+   use type IC.long;
+   use type Interfaces.Unsigned_64;
+   use type Jx.Json_Kind;
+   use type Jx.Json_Ref;
+   use type Proto.Field_Kind;
+   use type Sys.Line_Kind;
+   use type Sys.Read_Kind;
+
+   function "+"
+     (S : String) return US.Unbounded_String
+     renames US.To_Unbounded_String;
+   function Txt (U : US.Unbounded_String) return String
+     renames US.To_String;
+   function Bool_Text (B : Boolean) return String is
+     (if B then "true" else "false");
+
+   procedure Raw_Write (Fd : IC.int; S : String) is
+      Done : Natural := 0;
+      N    : IC.long;
+   begin
+      while Done < S'Length loop
+         N := Csys.C_Write
+           (Fd, S (S'First + Done)'Address,
+            IC.size_t (S'Length - Done));
+         exit when N <= 0;
+         Done := Done + Integer (N);
+      end loop;
+   end Raw_Write;
+
+   procedure Put_Err (S : String) is
+   begin
+      Raw_Write (2, S & ASCII.LF);
+   end Put_Err;
+   procedure Put_Err_No_Lf (S : String) is
+   begin
+      Raw_Write (2, S);
+   end Put_Err_No_Lf;
+
+   procedure Usage is
+      U : constant String :=
+        "omnid - transactional control plane client" & ASCII.LF & ASCII.LF
+        & "usage:" & ASCII.LF
+        & "  omnid status                          show committed/pending/live state" & ASCII.LF
+        & "  omnid check                           validate candidate without applying" & ASCII.LF
+        & "  omnid diff                            show candidate vs committed diff" & ASCII.LF
+        & "  omnid load <file>                     adopt a TOML file as the candidate" & ASCII.LF
+        & "  omnid commit [--confirm N] [--comment S]   apply the candidate" & ASCII.LF
+        & "  omnid confirm                         confirm a pending commit" & ASCII.LF
+        & "  omnid rollback [N]                    revert N commits back (or pending)" & ASCII.LF
+        & "  omnid history                         list config revisions" & ASCII.LF
+        & "  omnid audit [--fix] [--quiet]         detect (and optionally revert) drift;" & ASCII.LF
+        & "                                           --quiet = cron mode: silent exit 0" & ASCII.LF
+        & "                                           when clean, report + exit 1 on drift" & ASCII.LF
+        & "  omnid secret set <name>               store a secret from stdin (0600)" & ASCII.LF
+        & "  omnid secret ls                       list stored secrets (names only)" & ASCII.LF
+        & "  omnid secret rm <name>               remove a stored secret" & ASCII.LF
+        & "  omnid debug-hash                      dump the state-hash preimage (why" & ASCII.LF
+        & "                                           does status say live != committed?)" & ASCII.LF
+        & "  omnid log [N] [-f] [-j] [-w|-e|-c]    the event log tail (3am triage):" & ASCII.LF
+        & "                                           N lines (default 25), -f follow," & ASCII.LF
+        & "                                           -j raw JSONL, -w warn and up," & ASCII.LF
+        & "                                           -e err and up, -c crit only" & ASCII.LF;
+   begin
+      Put_Err_No_Lf (U);
+   end Usage;
+
+   type U64_R is record
+      Ok : Boolean := False;
+      N  : Interfaces.Unsigned_64 := 0;
+   end record;
+   function Parse_U64 (S : String) return U64_R is
+      V : Interfaces.Unsigned_64 := 0;
+      F : Natural := S'First;
+   begin
+      if S'Length = 0 then return (Ok => False, others => <>); end if;
+      if S (F) = '+' then
+         F := F + 1;
+         if F > S'Last then return (Ok => False, others => <>); end if;
+      end if;
+      for I in F .. S'Last loop
+         if S (I) not in '0' .. '9' then return (Ok => False, others => <>); end if;
+         declare
+            D : constant Interfaces.Unsigned_64 :=
+              Character'Pos (S (I)) - 48;
+         begin
+            if V > (Interfaces.Unsigned_64'Last - D) / 10 then
+               return (Ok => False, others => <>);
+            end if;
+            V := V * 10 + D;
+         end;
+      end loop;
+      return (Ok => True, N => V);
+   end Parse_U64;
+
+   function Str_Field
+     (V : Jx.Json_Value; Key, Default : String) return String is
+      F : constant Proto.String_Field := Proto.Get_String (V, Key);
+   begin
+      if F.Kind = Proto.Field_Ok then return Txt (F.Value); end if;
+      return Default;
+   end Str_Field;
+   function Num_Field
+     (V : Jx.Json_Value; Key : String; Default : Interfaces.Unsigned_64)
+     return Interfaces.Unsigned_64 is
+      F : constant Proto.U64_Field := Proto.Get_U64 (V, Key);
+   begin
+      if F.Kind = Proto.Field_Ok then return F.Value; end if;
+      return Default;
+   end Num_Field;
+   function Bool_Field
+     (V : Jx.Json_Value; Key : String) return Boolean is
+      F : constant Proto.Bool_Field := Proto.Get_Bool (V, Key);
+   begin
+      return F.Kind = Proto.Field_Ok and then F.Value;
+   end Bool_Field;
+   function Num_Text (N : Interfaces.Unsigned_64) return String is
+     (Jx.To_Compact (Jx.Jintv (N)));
+   function Prefix16 (S : String) return String is
+     (if S'Length <= 16 then S else S (S'First .. S'First + 15));
+   function Fixed_Flag (V : Jx.Json_Value) return Boolean is
+      F : constant Jx.Json_Ref := Proto.Obj_Field (V, "fixed");
+   begin
+      return F /= null and then F.Kind = Jx.J_Obj
+        and then Bool_Field (F.all, "fixed");
+   end Fixed_Flag;
+
+   type Call_R is record
+      Ok    : Boolean := False;
+      Value : Jx.Json_Value;
+      Err   : US.Unbounded_String;
+   end record;
+
+   function Socket_Path return String is
+   begin
+      return Ada.Environment_Variables.Value ("OMNID_SOCKET");
+   exception
+      when others =>
+         return Sock;
+   end Socket_Path;
+
+   function Daemon_Call
+     (Req : Jx.Json_Value; Timeout : Interfaces.Unsigned_64) return Call_R is
+      Fd : IC.int;
+      Conn : Sys.Conn_State;
+   begin
+      Fd := Proto.Connect_Unix (Socket_Path);
+      if Fd < 0 then
+         return (Ok => False, Err => +("daemon not reachable at " & Socket_Path),
+                 others => <>);
+      end if;
+      Sys.Set_Socket_Timeouts (Fd, Timeout);
+      declare
+         W : constant Sys.Op_Status :=
+           Proto.Write_Line (Fd, Jx.To_Compact (Req));
+      begin
+         if not W.Ok then
+            Csys.C_Close (Fd);
+            return (Ok => False, Err => +("write: " & Txt (W.Err)), others => <>);
+         end if;
+      end;
+      Sys.Conn_Open (Conn, Fd);
+      declare
+         L : constant Sys.Line_Result := Sys.Read_Line_Capped (Conn, 16 * 2**20);
+      begin
+         Csys.C_Close (Fd);
+         if L.Kind /= Sys.Line_Ok then
+            return (Ok => False, Err => +"read failed", others => <>);
+         end if;
+         declare
+            P : constant Jx.Parse_Result := Jx.Parse_Ok (Proto.Trim (Txt (L.Line)));
+         begin
+            if not P.Ok then
+               return (Ok => False, Err => +"bad daemon response", others => <>);
+            end if;
+            return (Ok => True, Value => P.Value, Err => US.Null_Unbounded_String);
+         end;
+      end;
+   end Daemon_Call;
+
+   function Pad_Left (S : String; Width : Positive) return String is
+     (if S'Length >= Width then S
+      else (1 .. Width - S'Length => ' ') & S);
+   function Pad_Right (S : String; Width : Positive) return String is
+     (if S'Length >= Width then S
+      else S & (1 .. Width - S'Length => ' '));
+
+   procedure Print_Preimage (Text : String) is
+      Pos : Natural := Text'First;
+   begin
+      while Pos <= Text'Last loop
+         declare
+            E : Natural := Pos;
+         begin
+            while E <= Text'Last and then Text (E) /= ASCII.LF loop
+               E := E + 1;
+            end loop;
+            Ada.Text_IO.Put_Line ("  " & Text (Pos .. E - 1));
+            Pos := E + 1;
+         end;
+      end loop;
+   end Print_Preimage;
+
+   procedure Print_Issues
+     (Resp : Jx.Json_Value; Adapter, Label : String) is
+      A : constant Jx.Json_Ref := Proto.Obj_Field (Resp, "adapters");
+   begin
+      if A = null or else A.Kind /= Jx.J_Obj then return; end if;
+      declare
+         V : constant Jx.Json_Ref := Proto.Obj_Field (A.all, Adapter);
+      begin
+         if V = null or else V.Kind /= Jx.J_Arr then return; end if;
+         declare
+            C : Jx.Json_Vectors.Cursor := Jx.Json_Vectors.First (V.A);
+         begin
+            while Jx.Json_Vectors.Has_Element (C) loop
+               Ada.Text_IO.Put_Line
+                 ("  " & Label & Jx.To_Compact (Jx.Json_Vectors.Element (C).all));
+               Jx.Json_Vectors.Next (C);
+            end loop;
+         end;
+      end;
+   end Print_Issues;
+
+   procedure Print_Ok (Op : String; Resp : in out Jx.Json_Value) is
+   begin
+      if Op = "status" then
+         Ada.Text_IO.Put_Line ("pf enabled      : " & Bool_Text (Bool_Field (Resp, "pf_enabled")));
+         declare
+            Sha : constant String := Str_Field (Resp, "committed_sha256", "none");
+         begin
+            Ada.Text_IO.Put_Line ("committed       : "
+              & Prefix16 (Sha)
+              & " (" & Str_Field (Resp, "committed_comment", "no commits yet") & ")");
+         end;
+         Ada.Text_IO.Put_Line ("candidate differs: " & Bool_Text (Bool_Field (Resp, "candidate_differs")));
+         Ada.Text_IO.Put_Line ("live == committed: " & Bool_Text (Bool_Field (Resp, "state_matches_live")));
+         Ada.Text_IO.Put_Line ("history         : "
+           & Num_Text (Num_Field (Resp, "history_len", 0)) & " entries");
+         declare
+            P : constant Jx.Json_Ref := Proto.Obj_Field (Resp, "pending");
+         begin
+            if P /= null and then P.Kind = Jx.J_Obj then
+               Ada.Text_IO.Put_Line ("PENDING commit-confirm: "
+                 & Num_Text (Num_Field (P.all, "seconds_remaining", 0))
+                 & "s remaining (txn " & Str_Field (P.all, "txn_id", "?") & ")");
+            end if;
+         end;
+      elsif Op = "debug-hash" then
+         declare
+            Live : constant String := Str_Field (Resp, "live_sha", "?");
+            Rec  : constant String := Str_Field (Resp, "recorded_sha", "<none>");
+         begin
+            Ada.Text_IO.Put_Line ("live    : " & Live);
+            Ada.Text_IO.Put_Line ("recorded: " & Rec);
+            Ada.Text_IO.Put_Line ("match   : " & Bool_Text (Live = Rec));
+            declare
+               P : constant Proto.String_Field := Proto.Get_String (Resp, "preimage");
+            begin
+               if P.Kind = Proto.Field_Ok then Print_Preimage (Txt (P.Value)); end if;
+            end;
+         end;
+      elsif Op = "log" then
+         declare
+            A : constant Jx.Json_Ref := Proto.Obj_Field (Resp, "lines");
+         begin
+            if A /= null and then A.Kind = Jx.J_Arr then
+               declare
+                  C : Jx.Json_Vectors.Cursor := Jx.Json_Vectors.First (A.A);
+               begin
+                  while Jx.Json_Vectors.Has_Element (C) loop
+                     declare
+                        E : constant Jx.Json_Ref := Jx.Json_Vectors.Element (C);
+                     begin
+                        if E.Kind = Jx.J_Str then Ada.Text_IO.Put_Line (Txt (E.S));
+                        else Ada.Text_IO.Put_Line (""); end if;
+                     end;
+                     Jx.Json_Vectors.Next (C);
+                  end loop;
+               end;
+            end if;
+         end;
+      elsif Op = "diff" then
+         Raw_Write (1, Str_Field (Resp, "detail", ""));
+      elsif Op = "history" then
+         declare
+            A : constant Jx.Json_Ref := Proto.Obj_Field (Resp, "entries");
+         begin
+            if A /= null and then A.Kind = Jx.J_Arr then
+               declare
+                  C : Jx.Json_Vectors.Cursor := Jx.Json_Vectors.First (A.A);
+               begin
+                  while Jx.Json_Vectors.Has_Element (C) loop
+                     declare
+                        E : constant Jx.Json_Ref := Jx.Json_Vectors.Element (C);
+                     begin
+                        Ada.Text_IO.Put_Line ("seq "
+                          & Pad_Left (Num_Text (Num_Field (E.all, "seq", 0)), 4)
+                          & "  " & Pad_Right (Str_Field (E.all, "txn_id", ""), 10)
+                          & "  " & Str_Field (E.all, "comment", ""));
+                     end;
+                     Jx.Json_Vectors.Next (C);
+                  end loop;
+               end;
+            end if;
+         end;
+      elsif Op = "audit" then
+         Ada.Text_IO.Put_Line ("file drift    : " & Bool_Text (Bool_Field (Resp, "file_drift")));
+         Ada.Text_IO.Put_Line ("running drift : " & Bool_Text (Bool_Field (Resp, "running_drift")));
+         Ada.Text_IO.Put_Line ("iface drift   : " & Bool_Text (Bool_Field (Resp, "iface_drift")));
+         Ada.Text_IO.Put_Line ("wg drift      : " & Bool_Text (Bool_Field (Resp, "wg_drift")));
+         Ada.Text_IO.Put_Line ("route drift   : " & Bool_Text (Bool_Field (Resp, "route_drift")));
+         Ada.Text_IO.Put_Line ("sysctl drift : " & Bool_Text (Bool_Field (Resp, "sysctl_drift")));
+         Ada.Text_IO.Put_Line ("dhcpd drift  : " & Bool_Text (Bool_Field (Resp, "dhcpd_drift")));
+         Ada.Text_IO.Put_Line ("unbound drift: " & Bool_Text (Bool_Field (Resp, "unbound_drift")));
+         Ada.Text_IO.Put_Line ("bgpd drift   : " & Bool_Text (Bool_Field (Resp, "bgpd_drift")));
+         Ada.Text_IO.Put_Line ("iked drift   : " & Bool_Text (Bool_Field (Resp, "iked_drift")));
+         Ada.Text_IO.Put_Line ("resolv drift : " & Bool_Text (Bool_Field (Resp, "resolver_drift")));
+         Print_Issues (Resp, "interfaces", "iface issue : ");
+         Print_Issues (Resp, "wireguard", "wg issue    : ");
+         Print_Issues (Resp, "routes", "route issue : ");
+         Print_Issues (Resp, "dhcpd", "dhcpd issue : ");
+         Print_Issues (Resp, "unbound", "unbound issue: ");
+         declare
+            F : constant Jx.Json_Ref := Proto.Obj_Field (Resp, "fixed");
+         begin
+            if F /= null and then F.Kind = Jx.J_Obj
+              and then Bool_Field (F.all, "fixed")
+            then
+               Ada.Text_IO.Put_Line ("fixed         : yes (committed config re-deployed and verified)");
+            end if;
+         end;
+      else
+         if Resp.Kind = Jx.J_Obj then
+            Jx.Json_Object_Maps.Delete (Resp.O, "ok");
+         end if;
+         Ada.Text_IO.Put_Line (Jx.To_Pretty (Resp));
+      end if;
+   end Print_Ok;
+
+   function Audit_Drift (V : Jx.Json_Value) return Boolean is
+   begin
+      return Bool_Field (V, "file_drift") or else Bool_Field (V, "running_drift")
+        or else Bool_Field (V, "iface_drift") or else Bool_Field (V, "wg_drift")
+        or else Bool_Field (V, "route_drift") or else Bool_Field (V, "sysctl_drift")
+        or else Bool_Field (V, "dhcpd_drift") or else Bool_Field (V, "unbound_drift")
+        or else Bool_Field (V, "bgpd_drift") or else Bool_Field (V, "iked_drift")
+        or else Bool_Field (V, "resolver_drift");
+   end Audit_Drift;
+
+   package Seen_Maps is new Ada.Containers.Indefinite_Ordered_Maps
+     (Key_Type => String, Element_Type => Boolean);
+
+   procedure Log_Follow
+     (Count : Interfaces.Unsigned_64; Min_Present : Boolean; Min : String;
+      Raw : Boolean) is
+      Seen : Seen_Maps.Map;
+   begin
+      loop
+         declare
+            Req : Jx.Json_Value := Jx.Jobjv;
+         begin
+            Jx.Set (Req, "op", Jx.Jstrv ("log"));
+            Jx.Set (Req, "n", Jx.Jintv (Count));
+            Jx.Set (Req, "json", Jx.Jboolv (Raw));
+            if Min_Present then Jx.Set (Req, "min_sev", Jx.Jstrv (Min)); end if;
+            declare
+               CR : Call_R := Daemon_Call (Req, 5);
+            begin
+               if not CR.Ok or else not Bool_Field (CR.Value, "ok") then
+                  Put_Err ("omnid: log follow: daemon unreachable; retrying");
+               else
+                  declare
+                     A : constant Jx.Json_Ref := Proto.Obj_Field (CR.Value, "lines");
+                  begin
+                     if A /= null and then A.Kind = Jx.J_Arr then
+                        declare
+                           C : Jx.Json_Vectors.Cursor := Jx.Json_Vectors.First (A.A);
+                        begin
+                           while Jx.Json_Vectors.Has_Element (C) loop
+                              declare
+                                 E : constant Jx.Json_Ref := Jx.Json_Vectors.Element (C);
+                              begin
+                                 if E.Kind = Jx.J_Str
+                                   and then not Seen_Maps.Contains (Seen, Txt (E.S))
+                                 then
+                                    Seen_Maps.Include (Seen, Txt (E.S), True);
+                                    Ada.Text_IO.Put_Line (Txt (E.S));
+                                 end if;
+                              end;
+                              Jx.Json_Vectors.Next (C);
+                           end loop;
+                        end;
+                     end if;
+                  end;
+               end if;
+               Jx.Free_Json (CR.Value);
+            end;
+            Jx.Free_Json (Req);
+         end;
+         delay 1.0;
+      end loop;
+   end Log_Follow;
+
+   function Read_Secret_Stdin return Proto.String_Field is
+      Acc : US.Unbounded_String;
+      Buf : String (1 .. 4096);
+      Total : Natural := 0;
+   begin
+      while Total < 4097 loop
+         declare
+            Want : constant Natural := Natural'Min (4096, 4097 - Total);
+            N : IC.long;
+         begin
+            N := Csys.C_Read (0, Buf'Address, IC.size_t (Want));
+            exit when N <= 0;
+            US.Append (Acc, Buf (1 .. Integer (N)));
+            Total := Total + Integer (N);
+         end;
+      end loop;
+      if Total > 4096 then
+         Put_Err ("omnid: secret too large (4097 bytes; max 4096)");
+         return (Kind => Proto.Field_Wrong, others => <>);
+      end if;
+      declare
+         S : constant String := Txt (Acc);
+      begin
+         if not Sys.Valid_Utf8 (S) then
+            Put_Err ("omnid: secret must be valid UTF-8");
+            return (Kind => Proto.Field_Wrong, others => <>);
+         end if;
+         return (Kind => Proto.Field_Ok, Value => Acc);
+      end;
+   end Read_Secret_Stdin;
+
+   procedure Run is
+      Req : Jx.Json_Value := Jx.Jobjv;
+      Op  : US.Unbounded_String;
+      Audit_Quiet : Boolean := False;
+   begin
+      declare
+         Old : System.Address := Csys.C_Signal (Csys.Sigpipe, null);
+         pragma Unreferenced (Old);
+      begin null; end;
+      if Ada.Command_Line.Argument_Count = 0 then
+         Usage;
+         Ada.Command_Line.Set_Exit_Status (2);
+         return;
+      end if;
+      Op := +Ada.Command_Line.Argument (1);
+      Jx.Set (Req, "op", Jx.Jstrv (Txt (Op)));
+      if Txt (Op) = "commit" then
+         declare
+            I : Natural := 2;
+         begin
+            while I <= Ada.Command_Line.Argument_Count loop
+               declare
+                  F : constant String := Ada.Command_Line.Argument (I);
+               begin
+                  if F = "--confirm" then
+                     I := I + 1;
+                     if I > Ada.Command_Line.Argument_Count then
+                        Put_Err ("omnid: --confirm needs a non-negative integer (got None)");
+                        Ada.Command_Line.Set_Exit_Status (2); return;
+                     end if;
+                     declare
+                        N : constant U64_R := Parse_U64 (Ada.Command_Line.Argument (I));
+                     begin
+                        if not N.Ok then
+                           Put_Err ("omnid: --confirm needs a non-negative integer (got Some("
+                             & Jx.Jstr (Ada.Command_Line.Argument (I)) & "))");
+                           Ada.Command_Line.Set_Exit_Status (2); return;
+                        end if;
+                        Jx.Set (Req, "confirm_secs", Jx.Jintv (N.N));
+                     end;
+                  elsif F = "--comment" then
+                     I := I + 1;
+                     Jx.Set (Req, "comment", Jx.Jstrv
+                       ((if I <= Ada.Command_Line.Argument_Count
+                         then Ada.Command_Line.Argument (I) else "")));
+                  else
+                     Put_Err ("omnid: unknown flag " & Jx.Jstr (F));
+                     Ada.Command_Line.Set_Exit_Status (2); return;
+                  end if;
+               end;
+               I := I + 1;
+            end loop;
+         end;
+      elsif Txt (Op) = "rollback" then
+         if Ada.Command_Line.Argument_Count >= 2 then
+            declare
+               N : constant U64_R := Parse_U64 (Ada.Command_Line.Argument (2));
+            begin
+               if not N.Ok then
+                  Put_Err ("omnid: rollback N must be a number");
+                  Ada.Command_Line.Set_Exit_Status (2); return;
+               end if;
+               Jx.Set (Req, "n", Jx.Jintv (N.N));
+            end;
+         end if;
+      elsif Txt (Op) = "load" then
+         if Ada.Command_Line.Argument_Count < 2 then
+            Put_Err ("omnid: load <file> required");
+            Ada.Command_Line.Set_Exit_Status (2); return;
+         end if;
+         declare
+            Path : constant String := Ada.Command_Line.Argument (2);
+            R : constant Sys.Read_Result :=
+              Sys.Read_File_Capped (Path, Interfaces.Unsigned_64'Last - 1);
+         begin
+            if R.Kind /= Sys.Read_Ok then
+               Put_Err ("omnid: read " & Path & ": " & Sys.Read_Kind'Image (R.Kind));
+               Ada.Command_Line.Set_Exit_Status (2); return;
+            end if;
+            Jx.Set (Req, "content", Jx.Jstrv (Txt (R.Content)));
+         end;
+      elsif Txt (Op) = "audit" then
+         for I in 2 .. Ada.Command_Line.Argument_Count loop
+            declare
+               F : constant String := Ada.Command_Line.Argument (I);
+            begin
+               if F = "--fix" then
+                  Jx.Set (Req, "fix", Jx.Jboolv (True));
+               elsif F = "--quiet" or else F = "-q" then
+                  Audit_Quiet := True;
+               else
+                  Put_Err ("omnid: unknown audit flag " & Jx.Jstr (F));
+                  Ada.Command_Line.Set_Exit_Status (2); return;
+               end if;
+            end;
+         end loop;
+      elsif Txt (Op) = "secret" then
+         declare
+            Sub : constant String :=
+              (if Ada.Command_Line.Argument_Count >= 2
+               then Ada.Command_Line.Argument (2) else "");
+         begin
+            if Sub = "set" then
+               if Ada.Command_Line.Argument_Count < 3 then
+                  Put_Err ("omnid: secret set <name> required");
+                  Ada.Command_Line.Set_Exit_Status (2); return;
+               end if;
+               declare
+                  Content : constant Proto.String_Field := Read_Secret_Stdin;
+               begin
+                  if Content.Kind /= Proto.Field_Ok then
+                     Ada.Command_Line.Set_Exit_Status (2); return;
+                  end if;
+                  Req := Jx.Jobjv;
+                  Jx.Set (Req, "op", Jx.Jstrv ("secret_set"));
+                  Jx.Set (Req, "name", Jx.Jstrv (Ada.Command_Line.Argument (3)));
+                  Jx.Set (Req, "content", Jx.Jstrv (Txt (Content.Value)));
+               end;
+            elsif Sub = "ls" or else Sub = "list" then
+               Req := Jx.Jobjv;
+               Jx.Set (Req, "op", Jx.Jstrv ("secret_ls"));
+            elsif Sub = "rm" or else Sub = "del" then
+               if Ada.Command_Line.Argument_Count < 3 then
+                  Put_Err ("omnid: secret rm <name> required");
+                  Ada.Command_Line.Set_Exit_Status (2); return;
+               end if;
+               Req := Jx.Jobjv;
+               Jx.Set (Req, "op", Jx.Jstrv ("secret_rm"));
+               Jx.Set (Req, "name", Jx.Jstrv (Ada.Command_Line.Argument (3)));
+            else
+               Put_Err ("omnid: unknown secret subcommand " & Jx.Jstr (Sub));
+               Ada.Command_Line.Set_Exit_Status (2); return;
+            end if;
+         end;
+      elsif Txt (Op) in "status" | "confirm" | "check" | "diff" | "history" then
+         null;
+      elsif Txt (Op) = "debug-hash" then
+         Req := Jx.Jobjv;
+         Jx.Set (Req, "op", Jx.Jstrv ("debug_hash"));
+      elsif Txt (Op) = "log" then
+         declare
+            Count : Interfaces.Unsigned_64 := 25;
+            Min_Present : Boolean := False;
+            Min : US.Unbounded_String;
+            Raw, Follow : Boolean := False;
+         begin
+            for I in 2 .. Ada.Command_Line.Argument_Count loop
+               declare
+                  F : constant String := Ada.Command_Line.Argument (I);
+               begin
+                  if F = "-f" or else F = "--follow" then Follow := True;
+                  elsif F = "-j" or else F = "--json" then Raw := True;
+                  elsif F = "-w" or else F = "--warn" then
+                     Min_Present := True; Min := +"warn";
+                  elsif F = "-e" or else F = "--err" then
+                     Min_Present := True; Min := +"err";
+                  elsif F = "-c" or else F = "--crit" then
+                     Min_Present := True; Min := +"crit";
+                  else
+                     declare
+                        N : constant U64_R := Parse_U64 (F);
+                     begin
+                        if not N.Ok then
+                           Put_Err ("omnid: unknown log flag " & Jx.Jstr (F));
+                           Ada.Command_Line.Set_Exit_Status (2); return;
+                        end if;
+                        Count := N.N;
+                     end;
+                  end if;
+               end;
+            end loop;
+            if Follow then
+               Log_Follow (Count, Min_Present, Txt (Min), Raw);
+               return;
+            end if;
+            Req := Jx.Jobjv;
+            Jx.Set (Req, "op", Jx.Jstrv ("log"));
+            Jx.Set (Req, "n", Jx.Jintv (Count));
+            Jx.Set (Req, "json", Jx.Jboolv (Raw));
+            if Min_Present then Jx.Set (Req, "min_sev", Jx.Jstrv (Txt (Min))); end if;
+         end;
+      else
+         Put_Err ("omnid: unknown op " & Jx.Jstr (Txt (Op)));
+         Usage;
+         Ada.Command_Line.Set_Exit_Status (2);
+         return;
+      end if;
+      declare
+         CR : Call_R := Daemon_Call (Req, 30);
+      begin
+         Jx.Free_Json (Req);
+         if not CR.Ok then
+            Put_Err ("omnid: " & Txt (CR.Err) & " - is omnidd running?");
+            Ada.Command_Line.Set_Exit_Status (3);
+            return;
+         end if;
+         if Bool_Field (CR.Value, "ok") then
+            if Txt (Op) = "audit" and then Audit_Quiet then
+               declare
+                  Drift : constant Boolean := Audit_Drift (CR.Value);
+                  Fixed : constant Boolean := Fixed_Flag (CR.Value);
+               begin
+                  if Drift or else Fixed then
+                     Print_Ok (Txt (Op), CR.Value);
+                     if Drift and then not Fixed then
+                        Ada.Command_Line.Set_Exit_Status (1);
+                     end if;
+                  end if;
+               end;
+            else
+               Print_Ok (Txt (Op), CR.Value);
+            end if;
+            Jx.Free_Json (CR.Value);
+            return;
+         end if;
+         Put_Err ("FAILED at stage " & Str_Field (CR.Value, "stage", "?")
+           & ": " & Str_Field (CR.Value, "detail", ""));
+         declare
+            Rv : constant Jx.Json_Ref := Proto.Obj_Field (CR.Value, "revert");
+         begin
+            if Rv /= null and then Rv.Kind = Jx.J_Obj then
+               if Bool_Field (Rv.all, "ok") then
+                  Put_Err ("  auto-revert: applied and VERIFIED (rung: "
+                    & Str_Field (Rv.all, "rung", "?") & ")");
+               else
+                  Put_Err ("  auto-revert FAILED - MANUAL CONSOLE INTERVENTION MAY BE REQUIRED");
+                  Ada.Command_Line.Set_Exit_Status (4);
+                  Jx.Free_Json (CR.Value);
+                  return;
+               end if;
+            end if;
+         end;
+         Jx.Free_Json (CR.Value);
+         Ada.Command_Line.Set_Exit_Status (1);
+      end;
+   end Run;
+end Omnid.Cli;

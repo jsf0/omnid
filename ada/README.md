@@ -945,3 +945,50 @@ roots are sed-scrubbed in the driver.
 * `c35`'s original `endpoint = "1.2.3.4:+5"` moved to the
   recorded-divergence class above; the shared corpus uses
   `notaport` (both reject).
+
+## W4.6.3 — the resident daemon and operator CLI
+
+The two entry points are now plain-Ada compositions of the ported shell;
+the Rust daemon's privileged boundary is preserved rather than replaced
+with direct operations:
+
+| Unit | Role |
+|---|---|
+| `omnid-proto.ad[sb]` | checked JSON-object field readers (missing/null/wrong/value), trimmed line input, raw write-line, and the OpenBSD Unix-socket bind/connect/accept helpers. |
+| `omnid-rpc.ad[sb]` | all 53 `PrivReq` variants and every `PrivRsp` variant in serde's externally tagged representation. Unit variants are JSON strings; structured variants are one-member objects with declaration-order fields. Checked decoding range-checks every integer before `Privsep.Validate`. |
+| `omnid-privops.ad[sb]` | every child-side `PrivOps` implementation behind a protected (mutex-equivalent) RPC connection, plus the complete `Registry.Ops_Bundle`. No `DirectOps` fallback exists in the resident daemon. |
+| `omnid-daemon.ad[sb]` + `omnidd.adb` | supervisor respawn/backoff, privileged parent, separately revalidating sysctl-setter, credential drop, hardening, startup recovery/convergence, kqueue watcher, commit-confirm/parent-liveness task, request dispatch, secrets/debug-hash/log operations, and the client accept loop. |
+| `omnid-cli.ad[sb]` + `omnid_main.adb` | every CLI subcommand, capped response reads, all specialized renderers, exit codes 1/2/3/4, audit-quiet semantics, stdin-only secrets (4096-byte cap + UTF-8 validation), and `log -f` reconnect/deduplication. |
+
+`OMNID_SOCKET` is an opt-in fixture override shared by the Rust and Ada
+CLIs. When unset, both use `/var/omnid/sock` exactly as before.
+
+**Recorded resource bound:** the Ada child uses eight persistent client
+workers and a 64-connection protected queue. A full queue rejects the new
+fd with a syslog warning instead of creating an unbounded thread/fd set.
+This is a deliberate availability bound; ordinary request semantics are
+unchanged.
+
+### Verification
+
+* `tests/run_rpc.sh`: **68/68 byte-identical wire lines** from the real
+  serde corpus, plus a three-operation live socketpair integration
+  (bootstrap, ping, bundle sysctl callback).
+* `tests/run_daemon.sh`: production daemon build plus ten isolated
+  dispatch checks (wrong-typed safety fields, unknown op, sorted secret
+  listing, invalid secret name, and redaction with the raw secret absent).
+* `tests/run_cli.sh`: **9 offline + 15 fixture-socket cases**, comparing
+  Rust and Ada stdout, stderr, exit status and outgoing request JSON.
+  Includes status/history/audit/diff/log/debug-hash, revert failure,
+  commit/rollback/load, secret listing/set, oversized input and invalid
+  UTF-8.
+
+The JSON hardening needed by these entry points also benefits earlier
+layers: `Jsonx.Parse_Ok` distinguishes valid null from malformed input;
+signed `i64` values are represented; out-of-range numeric text cannot
+raise `Constraint_Error`; sliced input is parsed at its normalized
+1-based start; and `Jstr` emits both bytes of the `\\` escape.
+
+`tests/runall.sh` covers 21 suites and is **ALL-SUITES-GREEN** at this
+state; the Rust suite is 117/117 and the SPARK gate is 4350 obligations
+with zero unproved.

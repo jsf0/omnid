@@ -1,0 +1,7 @@
+w.emit=WATCHER_ARMED,info
+w.call=repair t=1796838796900
+w.call=quarantine t=1796838796901
+w.call=repair t=1796838798120
+w.call=quarantine t=1796838798120
+w.call=repair t=1796838801130
+w.call=quarantine t=1796838801131

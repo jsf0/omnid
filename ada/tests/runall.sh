@@ -1,5 +1,5 @@
 #!/bin/sh
-#  runall.sh — full W4+W5 regression battery on r1 (22 suites)
+#  runall.sh — all-Ada golden/conformance battery on r1 (22 suites)
 T=$(cd "$(dirname "$0")" && pwd)
 FAIL=0
 for s in sys privsep store watcher sysctl resolver route unbound \

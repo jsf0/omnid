@@ -1,0 +1,22 @@
+w.emit=WATCHER_ARMED,info
+w.call=repair t=1796838811640
+w.call=quarantine t=1796838811641
+w.call=repair t=1796838814650
+w.call=quarantine t=1796838814650
+w.call=repair t=1796838817660
+w.call=quarantine t=1796838817660
+w.call=repair t=1796838820670
+w.call=quarantine t=1796838820670
+w.call=repair t=1796838823680
+w.call=quarantine t=1796838823680
+w.call=repair t=1796838826690
+w.call=quarantine t=1796838826690
+w.call=repair t=1796838829700
+w.call=quarantine t=1796838829700
+w.call=repair t=1796838832710
+w.call=quarantine t=1796838832710
+w.call=repair t=1796838835720
+w.call=quarantine t=1796838835720
+w.call=repair t=1796838838730
+w.call=quarantine t=1796838838730
+w.call=audit t=1796838838730

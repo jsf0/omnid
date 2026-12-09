@@ -6,16 +6,16 @@
 # Run from spark-core/:  sh tests/run_diff.sh
 set -e
 cd "$(dirname "$0")/.."
+. tests/golden_env.sh
 
 mkdir -p tests/out
-rustc -O tests/redact_ref.rs -o tests/out/redact_ref 2>/dev/null
 alr -n build >/dev/null
 
 PASS=0; FAIL=0
 for f in tests/corpus/*.in; do
     name=$(basename "$f" .in)
     ./bin/omnid_core redact "$f" "tests/out/$name.ada"
-    ./tests/out/redact_ref "$f" "tests/out/$name.rs"
+    python3 ../tools/golden_oracle.py redact_ref "$f" "tests/out/$name.rs"
     if cmp -s "tests/out/$name.ada" "tests/out/$name.rs"; then
         PASS=$((PASS+1)); echo "  PASS: $name"
     else
@@ -31,7 +31,7 @@ done
 for f in tests/corpus-diverge/*.in; do
     name=$(basename "$f" .in)
     ./bin/omnid_core redact "$f" "tests/out/$name.div-ada"
-    ./tests/out/redact_ref "$f" "tests/out/$name.div-rs"
+    python3 ../tools/golden_oracle.py redact_ref "$f" "tests/out/$name.div-rs"
     if cmp -s "tests/out/$name.div-ada" "tests/expected/$name.out" \
        && ! cmp -s "tests/out/$name.div-ada" "tests/out/$name.div-rs"; then
         PASS=$((PASS+1)); echo "  PASS(diverge): $name (L3)"

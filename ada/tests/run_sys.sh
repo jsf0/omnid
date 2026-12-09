@@ -20,11 +20,7 @@ T=$(cd "$(dirname "$0")" && pwd)
 A=$(cd "$T/.." && pwd)
 OUT="$T/out"
 mkdir -p "$OUT"
-
-echo "== building oracle (cargo --offline)"
-(cd "$T/sys_oracle" && cargo build --release --offline) \
-  > "$OUT/oracle-build.log" 2>&1 \
-  || { echo "oracle build FAILED:"; tail -20 "$OUT/oracle-build.log"; exit 1; }
+. "$T/golden_env.sh"
 
 echo "== building Ada side (GNAT 16, gnatmake)"
 sh "$A/build_r1.sh" > "$OUT/ada-build.log" 2>&1 \
@@ -35,7 +31,7 @@ FAIL=0
 
 for MODE in main harden-child harden-parent; do
   "$A/bin/w4_sys_test" "$MODE" > "$OUT/ada-$MODE.txt" 2> "$OUT/ada-$MODE.err"
-  "$T/sys_oracle/target/release/sys_oracle" "$MODE" \
+  python3 "$T/../../tools/golden_oracle.py" sys_oracle "$MODE" \
     > "$OUT/oracle-$MODE.txt" 2> "$OUT/oracle-$MODE.err"
 
   # the asserted divergence is excluded from the parity diff and
@@ -56,7 +52,7 @@ done
 # Regression: a background child with redirected stdio must release the
 # captured pipes immediately; it must not hold them via duplicate descriptors.
 "$A/bin/w4_sys_test" daemon-fds > "$OUT/ada-daemon-fds.txt" 2>&1
-"$T/sys_oracle/target/release/sys_oracle" daemon-fds \
+python3 "$T/../../tools/golden_oracle.py" sys_oracle daemon-fds \
   > "$OUT/oracle-daemon-fds.txt" 2>&1
 python3 -c 'import pathlib, sys
 ok = True
@@ -85,7 +81,7 @@ for SIDE in ada oracle; do
   if [ "$SIDE" = ada ]; then
     "$A/bin/w4_sys_test" iked-root-write > "$OUT/ada-iked-root.txt" 2>&1
   else
-    "$T/sys_oracle/target/release/sys_oracle" iked-root-write \
+    python3 "$T/../../tools/golden_oracle.py" sys_oracle iked-root-write \
       > "$OUT/oracle-iked-root.txt" 2>&1
   fi
 done

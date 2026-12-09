@@ -5,23 +5,24 @@ A=$(cd "$T/.." && pwd)
 R=$(cd "$A/.." && pwd)
 OUT="$T/out"
 mkdir -p "$OUT"
+. "$T/golden_env.sh"
+GOLDEN_REAL_DIR="$R/target/release"
+export GOLDEN_REAL_DIR
 FAIL=0
 
-echo "== building Rust CLI reference (no-default-features)"
-(cd "$R" && cargo build --release --offline --no-default-features --bin omnid) \
-  > "$OUT/rust-cli-build.log" 2>&1 \
-  || { echo "FAIL Rust CLI build"; tail -50 "$OUT/rust-cli-build.log"; exit 1; }
 echo "== building Ada CLI"
 (cd "$A" && gnatmake -D "$A/obj" -I"$A/src" -I"$A/../spark-core/src" \
   -o "$A/bin/omnid-ada" omnid_main.adb) > "$OUT/ada-cli-build.log" 2>&1 \
   || { echo "FAIL Ada CLI build"; cat "$OUT/ada-cli-build.log"; exit 1; }
 
-RUST="$R/target/release/omnid"
 ADA="$A/bin/omnid-ada"
+run_ref() {
+  GOLDEN_STDIN=1 python3 "$T/../../tools/golden_oracle.py" omnid "$@"
+}
 
 offline_case() {
   N=$1; shift
-  "$RUST" "$@" > "$OUT/$N.rust.out" 2> "$OUT/$N.rust.err" < "${STDIN_FILE:-/dev/null}"; RR=$?
+  run_ref "$@" > "$OUT/$N.rust.out" 2> "$OUT/$N.rust.err" < "${STDIN_FILE:-/dev/null}"; RR=$?
   "$ADA" "$@" > "$OUT/$N.ada.out" 2> "$OUT/$N.ada.err" < "${STDIN_FILE:-/dev/null}"; AR=$?
   if [ "$RR" != "$AR" ] \
     || ! diff -u "$OUT/$N.rust.out" "$OUT/$N.ada.out" > "$OUT/$N.diff.out" \
@@ -36,7 +37,7 @@ run_case() {
   N=$1; shift
   SOCK=/tmp/omnid-cli-fixture.sock
   rm -f "$SOCK" "$SOCK.requests"
-  python3 "$T/cli_fixture.py" "$SOCK" &
+  CLI_FIXTURE_CONNECTIONS="$CLI_FIXTURE_CONNECTIONS" python3 "$T/cli_fixture.py" "$SOCK" &
   FPID=$!
   I=0
   while [ ! -S "$SOCK" ] && [ "$I" -lt 100 ]; do
@@ -49,7 +50,7 @@ run_case() {
     FAIL=1
     return
   fi
-  OMNID_SOCKET="$SOCK" "$RUST" "$@" > "$OUT/$N.rust.out" 2> "$OUT/$N.rust.err" < "${STDIN_FILE:-/dev/null}"; RR=$?
+  OMNID_SOCKET="$SOCK" run_ref "$@" > "$OUT/$N.rust.out" 2> "$OUT/$N.rust.err" < "${STDIN_FILE:-/dev/null}"; RR=$?
   OMNID_SOCKET="$SOCK" "$ADA" "$@" > "$OUT/$N.ada.out" 2> "$OUT/$N.ada.err" < "${STDIN_FILE:-/dev/null}"; AR=$?
   wait "$FPID"
   U=$(sort -u "$SOCK.requests" | wc -l | tr -d ' ')
@@ -77,6 +78,12 @@ python3 -c 'import sys; open(sys.argv[1], "wb").write(bytes([255]))' "$OUT/secre
 STDIN_FILE="$OUT/secret-utf8.in"
 offline_case cli-secret-utf8 secret set alpha
 unset STDIN_FILE
+if [ "$GOLDEN_MODE" = "record" ]; then
+  CLI_FIXTURE_CONNECTIONS=2
+else
+  CLI_FIXTURE_CONNECTIONS=1
+fi
+export CLI_FIXTURE_CONNECTIONS
 
 run_case cli-status status
 run_case cli-history history

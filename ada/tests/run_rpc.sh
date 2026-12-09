@@ -6,17 +6,14 @@ T=$(cd "$(dirname "$0")" && pwd)
 A=$(cd "$T/.." && pwd)
 OUT="$T/out"
 mkdir -p "$OUT"
+. "$T/golden_env.sh"
 
-echo "== building oracle (cargo --offline)"
-(cd "$T/sys_oracle" && cargo build --release --offline) \
-  > "$OUT/oracle-build.log" 2>&1 \
-  || { echo "oracle build FAILED:"; tail -40 "$OUT/oracle-build.log"; exit 1; }
 echo "== building Ada RPC harness (GNAT 16)"
 (cd "$A" && gnatmake -D "$A/obj" -I"$A/src" -I"$A/../spark-core/src" \
   -o "$A/bin/w4_rpc_test" w4_rpc_test.adb) > "$OUT/ada-rpc-build.log" 2>&1 \
   || { echo "Ada build FAILED:"; cat "$OUT/ada-rpc-build.log"; exit 1; }
 
-"$T/sys_oracle/target/release/sys_oracle" rpc \
+python3 "$T/../../tools/golden_oracle.py" sys_oracle rpc \
   "$T/rpc_corpus.txt" "$T/rpc_invalid_corpus.txt" > "$OUT/oracle-rpc.txt"
 "$A/bin/w4_rpc_test" "$T/rpc_corpus.txt" "$T/rpc_invalid_corpus.txt" \
   > "$OUT/ada-rpc.txt" 2> "$OUT/ada-rpc.err"

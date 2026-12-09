@@ -14,11 +14,7 @@ T=$(cd "$(dirname "$0")" && pwd)
 A=$(cd "$T/.." && pwd)
 OUT="$T/out"
 mkdir -p "$OUT"
-
-echo "== building oracle (cargo --offline)"
-(cd "$T/sys_oracle" && cargo build --release --offline) \
-  > "$OUT/oracle-build.log" 2>&1 \
-  || { echo "oracle build FAILED:"; tail -30 "$OUT/oracle-build.log"; exit 1; }
+. "$T/golden_env.sh"
 
 echo "== building Ada side (GNAT 16, gnatmake)"
 sh "$A/build_r1.sh" > "$OUT/ada-build.log" 2>&1 \
@@ -29,7 +25,7 @@ AROOT=/tmp/omnid-route-ada
 rm -rf "$OROOT" "$AROOT"
 mkdir -p "$OROOT/routes" "$OROOT/ifaces" "$AROOT/routes" "$AROOT/ifaces"
 
-"$T/sys_oracle/target/release/sys_oracle" route "$OROOT" \
+python3 "$T/../../tools/golden_oracle.py" sys_oracle route "$OROOT" \
   > "$OUT/oracle-route.txt" 2> "$OUT/oracle-route.err"
 "$A/bin/w4_route_test" "$AROOT" \
   > "$OUT/ada-route.txt" 2> "$OUT/ada-route.err"

@@ -27,11 +27,7 @@ T=$(cd "$(dirname "$0")" && pwd)
 A=$(cd "$T/.." && pwd)
 OUT="$T/out"
 mkdir -p "$OUT"
-
-echo "== building oracle (cargo --offline)"
-(cd "$T/sys_oracle" && cargo build --release --offline) \
-  > "$OUT/oracle-build.log" 2>&1 \
-  || { echo "oracle build FAILED:"; tail -30 "$OUT/oracle-build.log"; exit 1; }
+. "$T/golden_env.sh"
 
 echo "== building Ada side (GNAT 16, gnatmake)"
 sh "$A/build_r1.sh" > "$OUT/ada-build.log" 2>&1 \
@@ -80,9 +76,14 @@ prep() {
 run_side() {
   side="$1"; root="$2"; log="$3"; driver="$4"
   rm -f "$log"
+  if [ "$side" = "oracle" ] && [ "$GOLDEN_MODE" != "record" ]; then
+    cp "$T/golden/watcher-${root##*/omnid-watch-}.txt" "$log" \
+      || { echo "FAIL missing watcher golden for $root"; return 1; }
+    return 0
+  fi
   if [ "$side" = "oracle" ]; then
     W4_WATCHER_LOG="$log" \
-      "$T/sys_oracle/target/release/sys_oracle" watcher "$root" &
+      "$GOLDEN_REAL_DIR/sys_oracle" watcher "$root" &
   else
     "$A/bin/w4_watcher_test" "$root" "$log" &
   fi

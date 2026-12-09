@@ -4,16 +4,16 @@
 # range, including the v1.0.1 attack values (2^63-1, 2^63, u64::MAX).
 set -e
 cd "$(dirname "$0")/.."
+. tests/golden_env.sh
 
 mkdir -p tests/out
-rustc -O tests/rollback_ref.rs -o tests/out/rollback_ref 2>/dev/null
 alr -n build >/dev/null
 
 PASS=0; FAIL=0
 check() {  # len n
     len=$1; n=$2
     ada_out=$(./bin/omnid_core rbidx "$len" "$n")
-    rs_out=$(./tests/out/rollback_ref "$len" "$n")
+    rs_out=$(python3 ../tools/golden_oracle.py rollback_ref "$len" "$n")
     if [ "$ada_out" = "$rs_out" ]; then
         PASS=$((PASS+1))
     else

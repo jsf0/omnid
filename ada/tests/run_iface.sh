@@ -21,11 +21,7 @@ T=$(cd "$(dirname "$0")" && pwd)
 A=$(cd "$T/.." && pwd)
 OUT="$T/out"
 mkdir -p "$OUT"
-
-echo "== building oracle (cargo --offline)"
-(cd "$T/sys_oracle" && cargo build --release --offline) \
-  > "$OUT/oracle-build.log" 2>&1 \
-  || { echo "oracle build FAILED:"; tail -30 "$OUT/oracle-build.log"; exit 1; }
+. "$T/golden_env.sh"
 
 echo "== building Ada side (GNAT 16, gnatmake)"
 sh "$A/build_r1.sh" > "$OUT/ada-build.log" 2>&1 \
@@ -110,7 +106,7 @@ printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n' > "$
 printf 'abc defg\n' > "$SEC/omnid-if-space"
 rm -f "$SEC/omnid-if-miss"
 
-W4_SVC_ROOT="$OROOT" "$T/sys_oracle/target/release/sys_oracle" iface "$OROOT" \
+W4_SVC_ROOT="$OROOT" python3 "$T/../../tools/golden_oracle.py" sys_oracle iface "$OROOT" \
   > "$OUT/oracle-iface.txt" 2> "$OUT/oracle-iface.err"
 "$A/bin/w4_iface_test" "$AROOT" \
   > "$OUT/ada-iface.txt" 2> "$OUT/ada-iface.err"

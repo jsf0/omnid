@@ -14,15 +14,15 @@
 #     Vecs are unbounded).
 set -e
 cd "$(dirname "$0")/.."
+. tests/golden_env.sh
 
 mkdir -p tests/out
-rustc -O tests/dhcpd_ref.rs -o tests/out/dhcpd_ref
 alr -n build >/dev/null
 
 PASS=0; FAIL=0
 check() {  # agreement: the two binaries must MATCH
     a=$(./bin/omnid_core vdhcpd "$@")
-    b=$(./tests/out/dhcpd_ref vdhcpd "$@")
+    b=$(python3 ../tools/golden_oracle.py dhcpd_ref vdhcpd "$@")
     if [ "$a" = "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -31,7 +31,7 @@ check() {  # agreement: the two binaries must MATCH
 }
 check_diverge() {  # L1/bound divergence: core REJECT, oracle OK
     a=$(./bin/omnid_core vdhcpd "$@")
-    b=$(./tests/out/dhcpd_ref vdhcpd "$@")
+    b=$(python3 ../tools/golden_oracle.py dhcpd_ref vdhcpd "$@")
     if [ "$a" = "REJECT" ] && [ "$b" = "OK" ]; then
         PASS=$((PASS+1))
     else

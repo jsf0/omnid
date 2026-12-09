@@ -23,11 +23,7 @@ T=$(cd "$(dirname "$0")" && pwd)
 A=$(cd "$T/.." && pwd)
 OUT="$T/out"
 mkdir -p "$OUT"
-
-echo "== building oracle (cargo --offline)"
-(cd "$T/sys_oracle" && cargo build --release --offline) \
-  > "$OUT/oracle-build.log" 2>&1 \
-  || { echo "oracle build FAILED:"; tail -30 "$OUT/oracle-build.log"; exit 1; }
+. "$T/golden_env.sh"
 
 echo "== building Ada side (GNAT 16, gnatmake)"
 sh "$A/build_r1.sh" > "$OUT/ada-build.log" 2>&1 \
@@ -37,7 +33,7 @@ PASS=0
 FAIL=0
 
 "$A/bin/w4_privsep_test" > "$OUT/ada-privsep.txt" 2> "$OUT/ada-privsep.err"
-"$T/sys_oracle/target/release/sys_oracle" privsep \
+python3 "$T/../../tools/golden_oracle.py" sys_oracle privsep \
   > "$OUT/oracle-privsep.txt" 2> "$OUT/oracle-privsep.err"
 
 # the asserted divergences are excluded from the parity diff and

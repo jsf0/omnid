@@ -12,13 +12,13 @@
 # unbounded and hashes fine).
 set -e
 cd "$(dirname "$0")/.."
+. tests/golden_env.sh
 
 mkdir -p tests/out
-rustc -O tests/sha256_ref.rs -o tests/out/sha256_ref
 alr -n build >/dev/null
 
 A=./bin/omnid_core
-B=./tests/out/sha256_ref
+B() { python3 ../tools/golden_oracle.py sha256_ref "$@"; }
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 
@@ -26,7 +26,7 @@ PASS=0; FAIL=0
 
 check_hash() {  # agreement: sha256file vs hashfile
     a=$($A sha256file "$1")
-    b=$($B hashfile "$1")
+    b=$(B hashfile "$1")
     if [ "$a" = "$b" ] && [ -n "$a" ]; then
         PASS=$((PASS+1))
     else
@@ -35,7 +35,7 @@ check_hash() {  # agreement: sha256file vs hashfile
 }
 check_state() {  # agreement: statehash both sides
     a=$($A statehash "$1")
-    b=$($B statehash "$1")
+    b=$(B statehash "$1")
     if [ "$a" = "$b" ] && [ -n "$a" ]; then
         PASS=$((PASS+1))
     else
@@ -44,7 +44,7 @@ check_state() {  # agreement: statehash both sides
 }
 check_diverge() {  # the recorded bound: Ada TOOBIG, oracle OK
     a=$($A "$2" "$1")
-    b=$($B "$3" "$1")
+    b=$(B "$3" "$1")
     if [ "$a" = "TOOBIG" ] && [ -n "$b" ] && [ "$b" != "TOOBIG" ]; then
         PASS=$((PASS+1))
     else
@@ -53,7 +53,7 @@ check_diverge() {  # the recorded bound: Ada TOOBIG, oracle OK
 }
 kat() {  # three-way FIPS golden: file, golden digest
     a=$($A sha256file "$1")
-    b=$($B hashfile "$1")
+    b=$(B hashfile "$1")
     if [ "$a" = "$2" ] && [ "$b" = "$2" ]; then
         PASS=$((PASS+1))
     else
@@ -75,7 +75,7 @@ kat "$T/million_a" cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112
 #     64-bit length encoding; includes NULs and high bytes) -------
 n=0
 while [ $n -le 135 ]; do
-    head -c $n /dev/urandom > "$T/len$n"
+    python3 ../tools/deterministic_bytes.py $n "$T/len$n"
     check_hash "$T/len$n"
     n=$((n+1))
 done
@@ -90,14 +90,14 @@ check_hash "$T/hilo"
 for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 \
          30 40 50 60 70 80 90 100 128 200 300 500 777 1000 1023 1024 1025 \
          2048 4095 4096 8191 8192 12000 16384 20000; do
-    head -c $n /dev/urandom > "$T/r$n"
+    python3 ../tools/deterministic_bytes.py $n "$T/r$n"
     check_hash "$T/r$n"
 done
 
 # --- sha256hex argv mode (NUL-free by construction) ---------------
 for s in "" "abc" "hello world" "The quick brown fox jumps over the lazy dog"; do
     a=$($A sha256hex "$s")
-    b=$($B hashargv "$s")
+    b=$(B hashargv "$s")
     if [ "$a" = "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -159,7 +159,7 @@ printf 'pass in quick proto tcp\npass quick from <omnid_m_dead0000beef> to <omni
 printf 'pass in quick proto tcp\nblock all\n' > "$T/rules_c"
 h1=$($A statehash "$T/rules_m")
 h2=$($A statehash "$T/rules_c")
-h3=$($B statehash "$T/rules_m")
+h3=$(B statehash "$T/rules_m")
 if [ "$h1" = "$h2" ] && [ "$h1" = "$h3" ]; then
     PASS=$((PASS+1))
 else

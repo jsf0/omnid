@@ -7,21 +7,19 @@
 # the REJECT expectation and must DIFFER from the oracle.
 set -e
 cd "$(dirname "$0")/.."
+. tests/golden_env.sh
 
-# BIN: the binary under test — the omnid_core CLI by default; the C-ABI
-# chain test (run_cabi.sh) points this at the Rust-through-C-ABI demo
-# (tests/rust_cabi_demo) so the SAME corpus drives both front doors.
+# BIN: the Ada binary under test — the omnid_core CLI by default.
 BIN=${BIN:-./bin/omnid_core}
 
 mkdir -p tests/out
-rustc -O tests/valid_ref.rs -o tests/out/valid_ref 2>/dev/null
 alr -n build >/dev/null
 
 PASS=0; FAIL=0
 check_mode() {  # mode then the arg — must MATCH the oracle
     mode=$1; shift
     a=$("$BIN" "$mode" "$@")
-    b=$(./tests/out/valid_ref "$mode" "$@")
+    b=$(python3 ../tools/golden_oracle.py valid_ref "$mode" "$@")
     if [ "$a" = "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -31,7 +29,7 @@ check_mode() {  # mode then the arg — must MATCH the oracle
 check_diverge() {  # mode expected arg — L1 divergence
     mode=$1; expected=$2; shift 2
     a=$("$BIN" "$mode" "$@")
-    b=$(./tests/out/valid_ref "$mode" "$@")
+    b=$(python3 ../tools/golden_oracle.py valid_ref "$mode" "$@")
     if [ "$a" = "$expected" ] && [ "$a" != "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -78,7 +76,7 @@ check_diverge vendpoint REJECT edge.lan:053
 check_diverge vendpoint REJECT +1.2.3.4:51820
 
 # --- vmd5: printable-ASCII password bound ---
-for s in "a" "pass word" 'p@ss"skip' 'p\ss' "pa$$w0rd!" \
+for s in "a" "pass word" 'p@ss"skip' 'p\ss' "pa\$\$w0rd!" \
          "$(python3 -c "print('a'*80)")" "$(python3 -c "print('a'*81)")" \
          " tab-in?here"; do
     check_mode vmd5 "$s"

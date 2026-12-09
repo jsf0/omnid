@@ -1,12 +1,10 @@
-# omnid ada/ — the W4 shell port (all-Ada end state)
+# omnid ada/ — the production all-Ada shell
 
-`src/sys.rs` (853 LOC, v1.0.4 bd1694b), `src/privsep.rs` (814
-production LOC), `src/store.rs` (340), `src/watcher.rs` (124) and
-eight of the nine adapters — `sysctl.rs` (214), `resolver.rs` (323),
-`route.rs` (350), `unbound.rs` (416), `dhcpd.rs` (420), `iked.rs`
-(445), `bgpd.rs` (585), `wg.rs` (685) — ported to plain Ada:
-**W4.1 + W4.2 + W4.3 + W4.4 + W4.5.1-8** — eight of the nine
-adapters done; one (iface 858) + the registry remain.
+This tree contains the complete plain-Ada runtime: the syscall/privsep/store/
+watcher layers, all nine adapters, the registry, daemon/CLI mains, and the
+authenticated control listener. Historical Rust predecessor paths in the
+milestone notes below refer to tag `v1.6.1`; those sources are removed in v2.0.
+The proved SPARK core is called in-language and is not a foreign-main bridge.
 
 ## W4.1 — the syscall layer (`omnid-csys.ads` + `omnid-sys.ad[sb]`)
 
@@ -21,18 +19,17 @@ adapters done; one (iface 858) + the registry remain.
 sh build_r1.sh     # gnatmake closure incl. ../spark-core/src, bind + link
 ```
 
-## Differential (the runtime check for an unprovable layer)
+## Golden differential (the runtime check for an unprovable layer)
 
 ```sh
 sh tests/run_sys.sh   # as root on r1
 ```
 
-Builds the **verbatim Rust oracle** — `tests/sys_oracle/src/main.rs`
-mounts the daemon's real `src/sys.rs` via `#[path = "../../../../src/sys.rs"]`
-(no copy can drift; `crate::sys` references inside it resolve because the
-module sits at the crate root) with cargo `--offline` against the cached
-libc/sha2 crates — and runs both binaries in the three original parity modes,
-plus two targeted regression modes:
+The driver runs the live Ada harness and replays byte-preserving reference
+results from `tests/golden/sys_oracle.json`, captured from the verbatim Rust
+`sys.rs` at tag `v1.6.1`. No Cargo build or Rust executable is used; a replay
+miss fails the suite. The three original parity modes and two targeted
+regression modes are preserved:
 
 * `main` — ~35 cases: sha256 KATs (`abc`, empty, the 1 MiB million-a
   cross-check of the **proved SPARK core against the sha2 crate**),

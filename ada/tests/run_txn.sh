@@ -19,11 +19,7 @@ A=$(cd "$T/.." && pwd)
 R=$(cd "$A/.." && pwd)
 OUT="$T/out"
 mkdir -p "$OUT"
-
-echo "== building oracle (cargo --offline; both bins)"
-(cd "$T/sys_oracle" && cargo build --release --offline) \
-  > "$OUT/oracle-build.log" 2>&1 \
-  || { echo "oracle build FAILED:"; tail -40 "$OUT/oracle-build.log"; exit 1; }
+. "$T/golden_env.sh"
 
 echo "== building Ada side (GNAT 16, gnatmake)"
 sh "$A/build_r1.sh" > "$OUT/ada-build.log" 2>&1 \
@@ -37,7 +33,7 @@ mkdir -p "$OROOT/log" "$AROOT/log"
 TXN_CHECK_CORPUS="$T/txn_corpus.txt" \
 TXN_SPARK_TESTS="$R/spark-core/tests" \
 OMNID_EVENT_LOG="$OROOT/log/events.jsonl" \
-  "$T/sys_oracle/target/release/txn_oracle" "$OROOT" \
+  python3 "$T/../../tools/golden_oracle.py" txn_oracle "$OROOT" \
   > "$OUT/oracle-txn.txt" 2> "$OUT/oracle-txn.err"
 
 TXN_CHECK_CORPUS="$T/txn_corpus.txt" \

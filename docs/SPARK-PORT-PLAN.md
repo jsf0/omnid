@@ -2,6 +2,29 @@
 
 ## PICKUP — start here in a new session (update this block first)
 
+**W6.2 V2.0 COMPLETE LIVE (2026-12-09):** all Rust and Cargo sources are
+removed: the legacy `src/` and `gateway/` trees, root and test Cargo files,
+`ada/tests/sys_oracle`, every `*_ref.rs`, and the migration-only
+`Omnid.Capi`/`libsparkcore.gpr` foreign-main bridge. Tag `v1.6.1` at `55e9544`
+preserves the final Rust-backed checkpoint. In v2.0, `tools/golden_oracle.py`
+replays byte-preserving checked-in reference results with hard failure on a
+miss; deterministic corpus controls replace Python/shell/OS randomness.
+Watcher lifecycle logs and the two-connection CLI fixture have dedicated
+replay paths. No oracle was replaced by self-comparison and no suite was
+dropped except the explicitly migration-only C-ABI gate.
+
+Verification before deletion: every converted suite matched its live Rust
+reference and then its golden replay. Verification after deletion: **11 host
+suites**, **22 r1 suites ALL-SUITES-GREEN**, and **399/399 integration checks**
+with zero Rust/Cargo source files and both tools denied. The installer
+completed twice with Cargo denied, preserving config/token hashes and clean
+convergence. Final proof is **4518/4518 with 0 unproved**; scoped production
+ktrace is **4/4**; Semgrep, Ruff, shell syntax, gitleaks, and `git diff --check`
+are clean. Two actual cold boots produced fresh daemon/watcher records at
+`2026-12-09T18:17:20Z` and `2026-12-09T18:20:17Z`; each preserved hashes,
+converged cleanly, passed DNS/TCP/man checks, and passed **26/26 live control
+checks**. W6.2 is CLOSED and tagged `v2.0.0`; TCP/TLS remains deferred.
+
 **W7.1 ALL-ADA VALIDATION COMPLETE LIVE (2026-12-09):** v1.6.1 fixes three
 runtime port bugs found by the final integration program and hardens installer
 seed paths. `Sys.Run` now closes the original stdout/stderr pipe descriptors
@@ -1133,28 +1156,28 @@ makes the swap incremental.
 
 ## 9. Definition of Done — omnid 2.0 (all-Ada)
 
-- [ ] Every provable module proved: `gnatprove --level=2` → **0
-      unproved**, no justified checks without written justification.
-- [ ] Every module with a Rust predecessor has a differential oracle
-      suite, green, and the oracle files re-verifiably verbatim.
-- [ ] No Rust anywhere in the shipped artifact; `cargo` not required
-      by install.sh.
-- [ ] Pledged/unveiled runtime ktrace-verified on r1 (v0.4 standard).
-- [ ] Boot-cycle convergence ×2 clean (v0.13.1 standard).
-- [ ] Pentest re-run: unpriv pass, compromised-child pass, interface
-      pass, 3am-reach pass — findings fixed or documented as ADVISORY
-      with the same discipline as v1.x.
-- [ ] mdoc man pages (omnid(8), omnidd(8), omnid.conf(5) — gateway
-      page retired), CHANGELOG, README, installer tested on a fresh
-      OpenBSD 8.0 box.
-- [ ] Committed, tagged `v2.0.0`, history intact.
+- [x] Every provable module proved: `gnatprove --level=3` → **4518/4518,
+      0 unproved**, no unjustified residual checks.
+- [x] Every module with a Rust predecessor has a green golden differential;
+      byte-preserving oracle provenance is re-verifiable at tag `v1.6.1`.
+- [x] No Rust/Cargo source in the repository or shipped artifact; neither
+      tool is required by install.sh or by the 11-host/22-target test program.
+- [x] Pledged/unveiled runtime ktrace-verified on r1 (v0.4 standard).
+- [x] Boot-cycle convergence ×2 clean, with fresh daemon/watcher records and
+      26/26 live control checks after each boot.
+- [x] Pentest re-run: 399/399 integration checks, including unprivileged,
+      compromised-child, interface, installer, and 3am-reach coverage.
+- [x] mdoc man pages, CHANGELOG, README, and installer validated on OpenBSD
+      8.0 r1; the deleted-tree installer completed twice with Cargo denied.
+- [x] Committed, tagged `v2.0.0`, history intact.
 
 ## 10. Appendix
 
 - Analysis of record: `docs/SPARK-FEASIBILITY.md` (verdict §1, decision
   §7/§8, risk §8).
-- Core + recipes: `spark-core/README.md` (proof, differential, and
-  linking recipes; lessons 1-5 + interop recipe).
+- Core + recipes: `spark-core/README.md` (proof and golden replay;
+  lessons 1-5) and `docs/GOLDEN-ORACLES.md` (oracle provenance and
+  regeneration).
 - Skills (reusable procedures): `spark-proof-spike` (proof tooling,
   17 live-hit pitfalls, proof workflow, OpenBSD target recipe in its
   references) and `differential-oracle-porting` (the verbatim-oracle +

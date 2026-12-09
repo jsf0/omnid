@@ -24,9 +24,9 @@
 # src/omnid-net.ads).
 set -e
 cd "$(dirname "$0")/.."
+. tests/golden_env.sh
 
 mkdir -p tests/out
-rustc -O tests/bgpd_ref.rs -o tests/out/bgpd_ref 2>/dev/null
 alr -n build >/dev/null
 
 PASS=0; FAIL=0
@@ -35,7 +35,7 @@ PASS=0; FAIL=0
 check() {
     ri=$1; la=$2; nw=$3; shift 3
     a=$(./bin/omnid_core vbgpd "$ri" "$la" "$nw" 0 "$@")
-    b=$(./tests/out/bgpd_ref vbgpd "$ri" "$la" "$nw" 0 "$@")
+    b=$(python3 ../tools/golden_oracle.py bgpd_ref vbgpd "$ri" "$la" "$nw" 0 "$@")
     if [ "$a" = "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -45,7 +45,7 @@ check() {
 check_diverge() {
     ri=$1; la=$2; nw=$3; shift 3
     a=$(./bin/omnid_core vbgpd "$ri" "$la" "$nw" 0 "$@")
-    b=$(./tests/out/bgpd_ref vbgpd "$ri" "$la" "$nw" 0 "$@")
+    b=$(python3 ../tools/golden_oracle.py bgpd_ref vbgpd "$ri" "$la" "$nw" 0 "$@")
     if [ "$a" = "REJECT" ] && [ "$b" = "OK" ]; then
         PASS=$((PASS+1))
     else
@@ -56,7 +56,7 @@ check_diverge() {
 checkv() {
     ri=$1; la=$2; nw=$3; nc=$4; shift 4
     a=$(./bin/omnid_core vbgpd "$ri" "$la" "$nw" "$nc" "$@")
-    b=$(./tests/out/bgpd_ref vbgpd "$ri" "$la" "$nw" "$nc" "$@")
+    b=$(python3 ../tools/golden_oracle.py bgpd_ref vbgpd "$ri" "$la" "$nw" "$nc" "$@")
     if [ "$a" = "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -66,7 +66,7 @@ checkv() {
 checkv_diverge() {
     ri=$1; la=$2; nw=$3; nc=$4; shift 4
     a=$(./bin/omnid_core vbgpd "$ri" "$la" "$nw" "$nc" "$@")
-    b=$(./tests/out/bgpd_ref vbgpd "$ri" "$la" "$nw" "$nc" "$@")
+    b=$(python3 ../tools/golden_oracle.py bgpd_ref vbgpd "$ri" "$la" "$nw" "$nc" "$@")
     if [ "$a" = "REJECT" ] && [ "$b" = "OK" ]; then
         PASS=$((PASS+1))
     else
@@ -77,7 +77,7 @@ checkv_diverge() {
 checkm() {
     m=$1; s=$2
     a=$(./bin/omnid_core "$m" "$s")
-    b=$(./tests/out/bgpd_ref "$m" "$s")
+    b=$(python3 ../tools/golden_oracle.py bgpd_ref "$m" "$s")
     if [ "$a" = "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -87,7 +87,7 @@ checkm() {
 checkm_diverge() {
     m=$1; s=$2
     a=$(./bin/omnid_core "$m" "$s")
-    b=$(./tests/out/bgpd_ref "$m" "$s")
+    b=$(python3 ../tools/golden_oracle.py bgpd_ref "$m" "$s")
     if [ "$a" = "REJECT" ] && [ "$b" = "OK" ]; then
         PASS=$((PASS+1))
     else

@@ -15,15 +15,15 @@
 #     Max_Ub_Fw = 8 / Max_Ub_Records = 128.
 set -e
 cd "$(dirname "$0")/.."
+. tests/golden_env.sh
 
 mkdir -p tests/out
-rustc -O tests/unbound_ref.rs -o tests/out/unbound_ref 2>/dev/null
 alr -n build >/dev/null
 
 PASS=0; FAIL=0
 check() {  # agreement: args must MATCH
     a=$(./bin/omnid_core vunbound "$@")
-    b=$(./tests/out/unbound_ref vunbound "$@")
+    b=$(python3 ../tools/golden_oracle.py unbound_ref vunbound "$@")
     if [ "$a" = "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -32,7 +32,7 @@ check() {  # agreement: args must MATCH
 }
 check_diverge() {  # L1/bound: core REJECT, oracle OK
     a=$(./bin/omnid_core vunbound "$@")
-    b=$(./tests/out/unbound_ref vunbound "$@")
+    b=$(python3 ../tools/golden_oracle.py unbound_ref vunbound "$@")
     if [ "$a" = "REJECT" ] && [ "$b" = "OK" ]; then
         PASS=$((PASS+1))
     else

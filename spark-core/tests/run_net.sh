@@ -8,16 +8,16 @@
 # Rust). Everything else must match byte-for-byte.
 set -e
 cd "$(dirname "$0")/.."
+. tests/golden_env.sh
 
 mkdir -p tests/out
-rustc -O tests/net_ref.rs -o tests/out/net_ref 2>/dev/null
 alr -n build >/dev/null
 
 PASS=0; FAIL=0
 check_mode() {  # mode then the args — must MATCH the v1.x oracle
     mode=$1; shift
     a=$(./bin/omnid_core "$mode" "$@")
-    b=$(./tests/out/net_ref "$mode" "$@")
+    b=$(python3 ../tools/golden_oracle.py net_ref "$mode" "$@")
     if [ "$a" = "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -28,7 +28,7 @@ check_diverge() {  # mode expected args... — L1 divergence: ada must
     #  equal `expected` and DIFFER from the v1.x Rust oracle.
     mode=$1; expected=$2; shift 2
     a=$(./bin/omnid_core "$mode" "$@")
-    b=$(./tests/out/net_ref "$mode" "$@")
+    b=$(python3 ../tools/golden_oracle.py net_ref "$mode" "$@")
     if [ "$a" = "$expected" ] && [ "$a" != "$b" ]; then
         PASS=$((PASS+1))
     else

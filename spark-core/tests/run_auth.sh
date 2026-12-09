@@ -5,15 +5,15 @@
 # exercises the runtime shape).
 set -e
 cd "$(dirname "$0")/.."
+. tests/golden_env.sh
 
 mkdir -p tests/out tests/corpus-ct
-rustc -O tests/ct_ref.rs -o tests/out/ct_ref 2>/dev/null
 alr -n build >/dev/null
 
 PASS=0; FAIL=0
 check() {  # fileA fileB
     a=$(./bin/omnid_core cteq "$1" "$2")
-    b=$(./tests/out/ct_ref "$1" "$2")
+    b=$(python3 ../tools/golden_oracle.py ct_ref "$1" "$2")
     if [ "$a" = "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -30,11 +30,11 @@ printf 'zbcdefghijklmnop' > "$C/t16-first-diff"
 printf 'abcdefghijklmnoz' > "$C/t16-last-diff"
 printf 'abcdefgh' > "$C/short"; printf 'abcdefghi' > "$C/short-plus1"
 head -c 256 /dev/zero > "$C/n256a"; cp "$C/n256a" "$C/n256b"
-head -c 256 /dev/urandom > "$C/r256a"; cp "$C/r256a" "$C/r256b"
-head -c 256 /dev/urandom > "$C/r256c"
-head -c 300 /dev/urandom > "$C/r300a"; head -c 300 /dev/urandom > "$C/r300b"
-head -c 300 /dev/urandom > "$C/r300c"; head -c 300 /dev/zero > "$C/r300d"
-head -c 255 /dev/urandom > "$C/r255"; head -c 256 /dev/urandom > "$C/r256d"
+python3 ../tools/deterministic_bytes.py 256 "$C/r256a"; cp "$C/r256a" "$C/r256b"
+python3 ../tools/deterministic_bytes.py 256 "$C/r256c"
+python3 ../tools/deterministic_bytes.py 300 "$C/r300a"; python3 ../tools/deterministic_bytes.py 300 "$C/r300b"
+python3 ../tools/deterministic_bytes.py 300 "$C/r300c"; head -c 300 /dev/zero > "$C/r300d"
+python3 ../tools/deterministic_bytes.py 255 "$C/r255"; python3 ../tools/deterministic_bytes.py 256 "$C/r256d"
 
 check "$C/empty"  "$C/empty"
 check "$C/empty"  "$C/a1"
@@ -53,9 +53,9 @@ check "$C/r300c"  "$C/r300d"
 check "$C/r255"   "$C/r256d"
 i=0
 while [ $i -lt 10 ]; do
-    head -c $((RANDOM % 300)) /dev/urandom > "$C/rand1"
-    head -c $((RANDOM % 300)) /dev/urandom > "$C/rand2"
-    head -c $((RANDOM % 100)) /dev/urandom > "$C/rand3"
+    python3 ../tools/deterministic_bytes.py $((RANDOM % 300)) "$C/rand1"
+    python3 ../tools/deterministic_bytes.py $((RANDOM % 300)) "$C/rand2"
+    python3 ../tools/deterministic_bytes.py $((RANDOM % 100)) "$C/rand3"
     cp "$C/rand3" "$C/rand3b"
     printf 'x' >> "$C/rand3b"
     check "$C/rand1" "$C/rand2"

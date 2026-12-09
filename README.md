@@ -347,13 +347,11 @@ security notes.
 
 ## Retired gNMI gateway (v1.x)
 
-W6.1 retires `omnid-gnmi` from the production artifact. The installer no
-longer builds or installs the gateway and removes its legacy binary, rc
-script, token, and manpage on upgrade. Use native SSH or the authenticated
-`omnid_control` fixed-text interface above. `gateway/` and its regeneration
-notes remain temporarily as **unshipped historical/test reference**, not as
-a supported production path; source-tree cleanup belongs to a later W6
-slice. The v1.x security history remains in `DESIGN.md` and `CHANGELOG.md`.
+W6.1 retires `omnid-gnmi` from the production artifact, and v2.0 removes the
+`gateway/` source and its regeneration notes entirely. Use native SSH or the
+authenticated `omnid_control` fixed-text interface above. The v1.x security
+history remains in `DESIGN.md` and `CHANGELOG.md`; the final Rust-backed source
+checkpoint is preserved at tag `v1.6.1`.
 
 See `DESIGN.md` for the architecture; the release docs are the man
 pages, installed by `install.sh` to /usr/local/man:
@@ -362,13 +360,15 @@ See `CHANGELOG.md` for the release history.
 
 ## Tests
 
-Cargo is used only for the unshipped Rust-reference oracles below; it is not
-a production build or runtime dependency since W6.1.
+v2.0 contains no Rust or Cargo sources and requires neither tool for its build
+or test program. Eleven host suites run under `spark-core/tests/run_*.sh`;
+`sh ada/tests/runall.sh` runs the 22-suite target battery on r1. Both replay
+checked-in golden behavior captured from the final verbatim Rust references at
+tag `v1.6.1`; replay misses fail loudly. See `docs/GOLDEN-ORACLES.md` for the
+provenance and regeneration procedure.
 
-- `cargo test` — unit tests (crypto RFC 7748 vectors, model, store,
-  adapters, privsep validators)
 - `tests/integration.sh` — root integration suite on a live pf system
-  (392 assertions); independently verifies via `pfctl`, `ifconfig`,
+  (399 assertions); independently verifies via `pfctl`, `ifconfig`,
   `route`, `sysctl` and `pgrep` that every claim holds — including
   end-to-end WireGuard key agreement against the wg(4) driver,
   interface-route renumber convergence, dhcpd works-or-reverts, unbound

@@ -10,11 +10,7 @@ T=$(cd "$(dirname "$0")" && pwd)
 A=$(cd "$T/.." && pwd)
 OUT="$T/out"
 mkdir -p "$OUT"
-
-echo "== building oracle (cargo --offline)"
-(cd "$T/sys_oracle" && cargo build --release --offline) \
-  > "$OUT/oracle-build.log" 2>&1 \
-  || { echo "oracle build FAILED:"; tail -30 "$OUT/oracle-build.log"; exit 1; }
+. "$T/golden_env.sh"
 
 echo "== building Ada side (GNAT 16, gnatmake)"
 sh "$A/build_r1.sh" > "$OUT/ada-build.log" 2>&1 \
@@ -76,7 +72,7 @@ printf 'dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=\n' > "$SEC/omnid-wg-privfil
 printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n' > "$SEC/omnid-wg-pskfile"
 rm -f "$SEC/omnid-wg-miss"
 
-"$T/sys_oracle/target/release/sys_oracle" wg "$OROOT" \
+python3 "$T/../../tools/golden_oracle.py" sys_oracle wg "$OROOT" \
   > "$OUT/oracle-wg.txt" 2> "$OUT/oracle-wg.err"
 "$A/bin/w4_wg_test" "$AROOT" \
   > "$OUT/ada-wg.txt" 2> "$OUT/ada-wg.err"

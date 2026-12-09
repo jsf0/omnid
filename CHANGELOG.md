@@ -3,6 +3,38 @@
 All notable changes to omnid. One section per release; the git
 history carries the full detail.
 
+## 2.0.0 — 2026-12-09
+
+**W6.2 completes the all-Ada end state and removes every Rust/Cargo source.**
+The retired `src/` daemon and `gateway/` trees, root and test Cargo manifests,
+`ada/tests/sys_oracle`, every `*_ref.rs`, and the migration-only
+`Omnid.Capi`/`libsparkcore.gpr` foreign-main bridge are deleted. Tag `v1.6.1`
+at commit `55e9544` preserves the final Rust-backed checkpoint and the exact
+oracle provenance. The production OpenBSD syscall bindings in
+`ada/src/omnid-csys.ads` remain; they are not the removed Rust bridge.
+
+The regression program now replays checked-in, byte-preserving golden results
+through `tools/golden_oracle.py`: 1,958 host reference entries, 21 r1
+shell/adapter entries, the transaction pipeline, 24 CLI cases, and four raw
+watcher transcripts. Replay includes argv and optional stdin keys,
+stdout/stderr, exit status, and redaction file outputs; misses fail loudly.
+Deterministic seed counters, fixed shell randomness, and deterministic byte
+generation make record/replay repeatable. Watcher lifecycle logs and CLI
+fixture connections have dedicated replay paths. The migration-only C-ABI
+suite is explicitly retired; all production suites remain, with no
+self-comparison or weakened oracle.
+
+Every converted suite passed against its live pre-v2.0 Rust reference and then
+against replay before deletion. Final deleted-tree gates: **11 host suites**,
+**22 r1 suites ALL-SUITES-GREEN**, **399/399 integration checks**, **4/4 scoped
+production ktrace checks**, and **4518/4518 SPARK obligations with zero
+unproved**. The installer completed twice with Cargo denied, preserving the
+committed config and control token. Two actual cold boots converged cleanly
+with fresh daemon/watcher records, preserved hashes, DNS/TCP/man checks, and
+**26/26 live control checks after each boot**. Ruff, Semgrep, shell syntax,
+gitleaks, and `git diff --check` are clean. Native SSH plus `omnid_control`
+remains the remote-management path; TCP/TLS stays deferred.
+
 ## 1.6.1 — 2026-12-09
 
 **W7.1 completes the all-Ada validation program and fixes three runtime port

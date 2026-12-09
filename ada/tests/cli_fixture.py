@@ -55,7 +55,8 @@ def response(req):
     return {"ok": True, "operation": op}
 
 with open(path + ".requests", "w") as log:
-    for _ in range(2):
+    connections = int(os.environ.get("CLI_FIXTURE_CONNECTIONS", "2"))
+    for _ in range(connections):
         conn, _ = server.accept()
         data = b""
         while not data.endswith(b"\n"):

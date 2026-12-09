@@ -11,19 +11,16 @@
 # == image (V), and image (V) == the std rendering.
 set -e
 cd "$(dirname "$0")/.."
+. tests/golden_env.sh
 
 mkdir -p tests/out
-rustc -O tests/model_ref.rs -o tests/out/model_ref 2>/dev/null
-rustc -O tests/peer_ref.rs -o tests/out/peer_ref 2>/dev/null
-rustc -O tests/host_ref.rs -o tests/out/host_ref 2>/dev/null
-rustc -O tests/subnet_ref.rs -o tests/out/subnet_ref 2>/dev/null
 alr -n build >/dev/null
 
 PASS=0; FAIL=0
 check_mode() {  # mode then the args — must MATCH the oracle
     mode=$1; shift
     a=$(./bin/omnid_core "$mode" "$@")
-    b=$(./tests/out/model_ref "$mode" "$@")
+    b=$(python3 ../tools/golden_oracle.py model_ref "$mode" "$@")
     if [ "$a" = "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -33,7 +30,7 @@ check_mode() {  # mode then the args — must MATCH the oracle
 check_diverge() {  # mode expected args... — L1 divergence
     mode=$1; expected=$2; shift 2
     a=$(./bin/omnid_core "$mode" "$@")
-    b=$(./tests/out/model_ref "$mode" "$@")
+    b=$(python3 ../tools/golden_oracle.py model_ref "$mode" "$@")
     if [ "$a" = "$expected" ] && [ "$a" != "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -44,7 +41,7 @@ check_fixed() {  # imgpfx <u32> <plen> — output must ALSO be a
     # fixed point: normalizing it again is the identity
     u32=$1; plen=$2
     a=$(./bin/omnid_core imgpfx "$u32" "$plen")
-    b=$(./tests/out/model_ref imgpfx "$u32" "$plen")
+    b=$(python3 ../tools/golden_oracle.py model_ref imgpfx "$u32" "$plen")
     key=${a#OK }
     n=$(./bin/omnid_core normpfx "$key")
     if [ "$a" = "$b" ] && [ "$n" = "$a" ]; then
@@ -118,11 +115,10 @@ done
 # --- MAC leaf type: the typed value's image (imgmac, bytes->text),
 #     the normalized key (normmac) and the verbatim Rust valid_mac
 #     must agree byte-for-byte; normalization is a fixed point.
-rustc -O tests/valid_ref.rs -o tests/out/valid_ref 2>/dev/null
 check_mac() {
     s=$1
     a=$(./bin/omnid_core imgmac "$s")
-    b=$(./tests/out/valid_ref vmac "$s")
+    b=$(python3 ../tools/golden_oracle.py valid_ref vmac "$s")
     c=$(./bin/omnid_core normmac "$s")
     fp=OK
     case "$a" in
@@ -159,7 +155,7 @@ done
 check_endp() {
     s=$1
     a=$(./bin/omnid_core normendp "$s")
-    b=$(./tests/out/valid_ref vendpoint "$s")
+    b=$(python3 ../tools/golden_oracle.py valid_ref vendpoint "$s")
     fp=OK
     case "$a" in
         "OK "*)
@@ -194,7 +190,7 @@ done
 for s in 1.2.3.4:+5 1.2.3.4:05 edge.lan:+53 edge.lan:053 \
          +1.2.3.4:51820; do
     a=$(./bin/omnid_core normendp "$s")
-    b=$(./tests/out/valid_ref vendpoint "$s")
+    b=$(python3 ../tools/golden_oracle.py valid_ref vendpoint "$s")
     if [ "$a" = "REJECT" ] && [ "$b" != "REJECT" ]; then
         PASS=$((PASS+1))
     else
@@ -219,7 +215,7 @@ done
 # verbatim peer_ref oracle.  "-" marks an absent optional field.
 check_peer() {  # key aips ep psk pskfile ka desc — must MATCH
     a=$(./bin/omnid_core wgpeer "$@")
-    b=$(./tests/out/peer_ref wgpeer "$@")
+    b=$(python3 ../tools/golden_oracle.py peer_ref wgpeer "$@")
     if [ "$a" = "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -229,7 +225,7 @@ check_peer() {  # key aips ep psk pskfile ka desc — must MATCH
 check_peer_diverge() {  # expected key aips ... — bound/L1 divergence
     expected=$1; shift
     a=$(./bin/omnid_core wgpeer "$@")
-    b=$(./tests/out/peer_ref wgpeer "$@")
+    b=$(python3 ../tools/golden_oracle.py peer_ref wgpeer "$@")
     if [ "$a" = "$expected" ] && [ "$a" != "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -286,7 +282,7 @@ check_peer_diverge REJECT "$GKEY" 10.0.0.0/+24 - - - - -
 # randomized agreement: valid keys, mixed valid aip sets
 i=0
 while [ $i -lt 25 ]; do
-    k=$(python3 -c 'import base64,os; print(base64.b64encode(os.urandom(32)).decode())')
+    k=$(python3 -c 'import base64,random; print(base64.b64encode(random.randbytes(32)).decode())')
     n=$(python3 -c 'import random; print(random.randint(1,4))')
     aps=$(python3 -c "import random; print(','.join('10.%d.%d.0/24' % (random.randint(0,255), random.randint(0,255)) for _ in range($n)))")
     ep=$(python3 -c 'import random; print("%d.%d.%d.%d:%d" % (random.randint(1,255),random.randint(0,255),random.randint(0,255),random.randint(0,255),random.randint(1,65535)) if random.random()<0.5 else "-")')
@@ -304,7 +300,7 @@ done
 #           <ownpub|-> <peerkeys|->; "-" marks absence.
 check_sect() {  # name ifaces priv privfile lp ownpub keys — MATCH
     a=$(./bin/omnid_core wgsect "$@")
-    b=$(./tests/out/peer_ref wgsect "$@")
+    b=$(python3 ../tools/golden_oracle.py peer_ref wgsect "$@")
     if [ "$a" = "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -314,7 +310,7 @@ check_sect() {  # name ifaces priv privfile lp ownpub keys — MATCH
 check_sect_diverge() {  # expected then the args — bound divergence
     expected=$1; shift
     a=$(./bin/omnid_core wgsect "$@")
-    b=$(./tests/out/peer_ref wgsect "$@")
+    b=$(python3 ../tools/golden_oracle.py peer_ref wgsect "$@")
     if [ "$a" = "$expected" ] && [ "$a" != "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -326,7 +322,7 @@ SKEY1=$(python3 -c 'import base64; print(base64.b64encode(bytes([1]*32)).decode(
 SKEY2=$(python3 -c 'import base64; print(base64.b64encode(bytes([2]*32)).decode())')
 SKEY3=$(python3 -c 'import base64; print(base64.b64encode(bytes([3]*32)).decode())')
 SPRIV=dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=   # RFC 7748 vector
-SPUB=$(./tests/out/peer_ref derive "$SPRIV")
+SPUB=$(python3 ../tools/golden_oracle.py peer_ref derive "$SPRIV")
 
 # the accept form, then one reject per section class
 check_sect wg0 wg0,wg1 - /var/omnid/secrets/k 51820 - "$SKEY1,$SKEY2"
@@ -373,8 +369,8 @@ while [ $i -lt 20 ]; do
     if python3 -c 'import random; exit(0 if random.random()<0.5 else 1)'; then
         priv="-"; pf="/var/omnid/secrets/k$((i%9))"; pub="-"
     else
-        priv=$(python3 -c 'import base64,os; print(base64.b64encode(os.urandom(32)).decode())')
-        pf="-"; pub=$(./tests/out/peer_ref derive "$priv")
+        priv=$(python3 -c 'import base64,random; print(base64.b64encode(random.randbytes(32)).decode())')
+        pf="-"; pub=$(python3 ../tools/golden_oracle.py peer_ref derive "$priv")
     fi
     lp=$(python3 -c 'import random; print(random.choice(["-","-","1","12345","65535"]))')
     keys=$(python3 -c "import base64,random
@@ -394,7 +390,7 @@ done
 # <hosts|->; hosts are name|mac|addr triples, comma-separated.
 check_hosts() {  # subnets hosts — MATCH
     a=$(./bin/omnid_core dhcphosts "$@")
-    b=$(./tests/out/host_ref dhcphosts "$@")
+    b=$(python3 ../tools/golden_oracle.py host_ref dhcphosts "$@")
     if [ "$a" = "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -404,7 +400,7 @@ check_hosts() {  # subnets hosts — MATCH
 check_hosts_diverge() {  # expected then the args — bound divergence
     expected=$1; shift
     a=$(./bin/omnid_core dhcphosts "$@")
-    b=$(./tests/out/host_ref dhcphosts "$@")
+    b=$(python3 ../tools/golden_oracle.py host_ref dhcphosts "$@")
     if [ "$a" = "$expected" ] && [ "$a" != "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -483,7 +479,7 @@ done
 # when rangecount is not 2.
 check_subnet() {  # key sn router rangecount lo hi dnscount [dns...]
     a=$(./bin/omnid_core vsubnet "$@")
-    b=$(./tests/out/subnet_ref vsubnet "$@")
+    b=$(python3 ../tools/golden_oracle.py subnet_ref vsubnet "$@")
     if [ "$a" = "$b" ]; then
         PASS=$((PASS+1))
     else
@@ -493,7 +489,7 @@ check_subnet() {  # key sn router rangecount lo hi dnscount [dns...]
 check_subnet_diverge() {  # expected key sn ... — L1/bound divergence
     expected=$1; shift
     a=$(./bin/omnid_core vsubnet "$@")
-    b=$(./tests/out/subnet_ref vsubnet "$@")
+    b=$(python3 ../tools/golden_oracle.py subnet_ref vsubnet "$@")
     if [ "$a" = "$expected" ] && [ "$a" != "$b" ]; then
         PASS=$((PASS+1))
     else

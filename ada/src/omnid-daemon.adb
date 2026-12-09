@@ -215,31 +215,41 @@ package body Omnid.Daemon is
                return Errv ("secret", "secret too large (max 4096 bytes)");
             end if;
             declare
-               W : constant Sys.Op_Status :=
-                 Sys.Atomic_Write (Txt (Path.Path), Content, 8#600#);
-            begin
-               if not W.Ok then
-                  return Errv ("secret", Txt (W.Err));
-               end if;
-               declare
-                  D : Jx.Json_Value := Jx.Jobjv;
-                  V : Jx.Json_Value := Jx.Jobjv;
-                  Size : constant Natural := Proto.Trim (Content)'Length;
+               Res : Jx.Json_Value := Jx.Jobjv;
+               procedure Locked is
+                  W : constant Sys.Op_Status :=
+                    Sys.Atomic_Write (Txt (Path.Path), Content, 8#600#);
                begin
-                  Jx.Set (D, "name", Jx.Jstrv (Name));
-                  Jx.Set (D, "bytes",
-                    Jx.Jintv (Interfaces.Unsigned_64 (Size)));
-                  Event.Emit ("SECRET_SET",
-                    "secret '" & Name & "' stored ("
-                    & U64_Text (Interfaces.Unsigned_64 (Size))
-                    & " bytes); rotate-dependent configs re-resolve at next commit or repair",
-                    Jx.To_Compact (D), Event.Info);
-                  Jx.Set (V, "ok", Jx.Jboolv (True));
-                  Jx.Set (V, "name", Jx.Jstrv (Name));
-                  Jx.Set (V, "bytes",
-                    Jx.Jintv (Interfaces.Unsigned_64 (Size)));
-                  return V;
-               end;
+                  if not W.Ok then
+                     Res := Errv ("secret", Txt (W.Err));
+                     return;
+                  end if;
+                  declare
+                     D : Jx.Json_Value := Jx.Jobjv;
+                     V : Jx.Json_Value := Jx.Jobjv;
+                     Size : constant Natural := Proto.Trim (Content)'Length;
+                  begin
+                     Jx.Set (D, "name", Jx.Jstrv (Name));
+                     Jx.Set (D, "bytes",
+                       Jx.Jintv (Interfaces.Unsigned_64 (Size)));
+                     Event.Emit ("SECRET_SET",
+                       "secret '" & Name & "' stored ("
+                       & U64_Text (Interfaces.Unsigned_64 (Size))
+                       & " bytes); rotate-dependent configs re-resolve at next commit or repair",
+                       Jx.To_Compact (D), Event.Info);
+                     Jx.Set (V, "ok", Jx.Jboolv (True));
+                     Jx.Set (V, "name", Jx.Jstrv (Name));
+                     Jx.Set (V, "bytes",
+                       Jx.Jintv (Interfaces.Unsigned_64 (Size)));
+                     Res := V;
+                  end;
+               end Locked;
+               R : constant Sys.Op_Status := St.With_Lock (S, Locked'Access);
+            begin
+               if not R.Ok then
+                  return Errv ("lock", Txt (R.Err));
+               end if;
+               return Res;
             end;
          end;
       elsif Op = "secret_ls" then
@@ -299,7 +309,17 @@ package body Omnid.Daemon is
                return Errv ("secret", "invalid secret name");
             end if;
             begin
-               Ada.Directories.Delete_File (Txt (Path.Path));
+               declare
+                  procedure Locked is
+                  begin
+                     Ada.Directories.Delete_File (Txt (Path.Path));
+                  end Locked;
+                  R : constant Sys.Op_Status := St.With_Lock (S, Locked'Access);
+               begin
+                  if not R.Ok then
+                     return Errv ("lock", Txt (R.Err));
+                  end if;
+               end;
             exception
                when E : others =>
                   return Errv ("secret", "remove " & Name & ": "

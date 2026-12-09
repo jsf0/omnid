@@ -19,10 +19,11 @@
 --      pipeline emits is the masked commit duration; the caller
 --      formats, the renderers print verbatim).
 --
---  Storage note: arrays/objects hold access values; the harness
---  (and the W4.6 mains) release a built document with Free_Json
---  once printed.  A leak here is bounded per-op and was accepted
---  after review — a document lives exactly one RPC round.
+--  Storage/ownership: arrays/objects hold access values. Every caller
+--  releases a built or parsed document with Free_Json exactly once;
+--  parser failures release partial trees and temporary RPC arrays are
+--  freed immediately after serialization. A document normally lives
+--  exactly one RPC round.
 with Ada.Containers.Indefinite_Ordered_Maps;
 with Ada.Containers.Indefinite_Vectors;
 with Ada.Strings.Unbounded;

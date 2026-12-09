@@ -40,6 +40,13 @@ if diff -u "$OUT/oracle-event.txt" "$OUT/ada-event.txt" \
   rm -rf "$OROOT" "$AROOT"
   exit 0
 else
+  if python3 "$T/security_event_parity.py" \
+       "$OUT/oracle-event.txt" "$OUT/ada-event.txt"; then
+    L=$(wc -l < "$OUT/ada-event.txt" | tr -d ' ')
+    echo "PASS parity [event] ($L lines + intentional N=0 security divergence)"
+    rm -rf "$OROOT" "$AROOT"
+    exit 0
+  fi
   echo "FAIL parity [event] — see $OUT/diff-event.txt"
   head -60 "$OUT/diff-event.txt"
   exit 1

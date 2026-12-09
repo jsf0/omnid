@@ -40,6 +40,7 @@ package Omnid.Csys is
    O_Excl      : constant Open_Flags_T := 16#800#;    --  0x0800
    O_Trunc     : constant Open_Flags_T := 16#400#;    --  0x0400
    O_Nonblock  : constant Open_Flags_T := 16#4#;     --  0x0004
+   O_Nofollow  : constant Open_Flags_T := 16#100#;   --  0x0100
 
    F_Setfd     : constant IC.int := 2;
    Fd_Cloexec  : constant IC.int := 1;
@@ -68,7 +69,9 @@ package Omnid.Csys is
    Sock_Stream_Cloexec : constant IC.int := 16#8001#;  --  probe: |0x8000
 
    Sigpipe : constant IC.int := 13;
+   Sigkill : constant IC.int := 9;
    Sigterm : constant IC.int := 15;
+   Wnohang : constant IC.int := 1;
 
    ----------------------------------------------------------------
    --  sys/stat.h (probe-verified: st_mode FIRST — the OpenBSD layout)
@@ -113,6 +116,20 @@ package Omnid.Csys is
    --  misc
    ----------------------------------------------------------------
    Clock_Realtime : constant IC.int := 0;
+   Clock_Monotonic : constant IC.int := 3;  --  OpenBSD sys/_time.h
+
+   type Pollfd_T is record
+      Fd      : IC.int;
+      Events  : IC.short;
+      Revents : IC.short;
+   end record;
+   for Pollfd_T use record
+      Fd      at 0 range 0 .. 31;
+      Events  at 4 range 0 .. 15;
+      Revents at 6 range 0 .. 15;
+   end record;
+   pragma Compile_Time_Error (Pollfd_T'Size /= 64, "pollfd layout drift");
+   Poll_In : constant IC.short := 1;
 
    ----------------------------------------------------------------
    --  C layouts (OpenBSD/amd64, probe-verified offsets)
@@ -239,11 +256,20 @@ package Omnid.Csys is
       Mode  : IC.int) return IC.int
    with Import, Convention => C, External_Name => "open";
 
+   function C_Openat
+     (Dir_Fd : IC.int; Path : IC.char_array;
+      Flags : Open_Flags_T; Mode : IC.int) return IC.int
+   with Import, Convention => C, External_Name => "openat";
+
    function C_Read
      (Fd    : IC.int;
       Buf   : System.Address;
       Nbyte : IC.size_t) return IC.long
    with Import, Convention => C, External_Name => "read";
+
+   function C_Poll
+     (Fds : System.Address; Count : IC.int; Timeout_Ms : IC.int) return IC.int
+   with Import, Convention => C, External_Name => "poll";
 
    function C_Write
      (Fd    : IC.int;
@@ -269,6 +295,9 @@ package Omnid.Csys is
    function C_Fstat (Fd : IC.int; Buf : out Stat_T) return IC.int
    with Import, Convention => C, External_Name => "fstat";
 
+   function C_Ftruncate (Fd : IC.int; Length : IC.long) return IC.int
+   with Import, Convention => C, External_Name => "ftruncate";
+
    function C_Lstat (Path : IC.char_array; Buf : out Stat_T)
      return IC.int
    with Import, Convention => C, External_Name => "lstat";
@@ -282,6 +311,9 @@ package Omnid.Csys is
    with Import, Convention => C, External_Name => "rename";
 
    procedure C_Unlink (Path : IC.char_array)
+   with Import, Convention => C, External_Name => "unlink";
+
+   function C_Unlink_Rc (Path : IC.char_array) return IC.int
    with Import, Convention => C, External_Name => "unlink";
 
    procedure C_Mkfifo (Path : IC.char_array; Mode : IC.int)
@@ -305,6 +337,9 @@ package Omnid.Csys is
 
    function C_Setuid (Uid : IC.unsigned) return IC.int
    with Import, Convention => C, External_Name => "setuid";
+
+   function C_Setpgid (Pid, Pgid : IC.int) return IC.int
+   with Import, Convention => C, External_Name => "setpgid";
 
    function C_Umask (Mode : IC.int) return IC.int
    with Import, Convention => C, External_Name => "umask";
@@ -399,7 +434,8 @@ package Omnid.Csys is
       Facility : IC.int)
    with Import, Convention => C, External_Name => "openlog";
 
-   procedure C_Syslog (Priority : IC.int; Message : IC.char_array)
+   procedure C_Syslog
+     (Priority : IC.int; Format : IC.char_array; Message : IC.char_array)
    with Import, Convention => C, External_Name => "syslog";
 
    procedure C_Closelog

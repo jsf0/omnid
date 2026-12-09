@@ -41,12 +41,10 @@ python3 "$T/../../tools/golden_oracle.py" sys_oracle privsep \
 grep -v '^DIV\.' "$OUT/oracle-privsep.txt" > "$OUT/oracle-privsep.f"
 grep -v '^DIV\.' "$OUT/ada-privsep.txt" > "$OUT/ada-privsep.f"
 
-if diff -u "$OUT/oracle-privsep.f" "$OUT/ada-privsep.f" \
-     > "$OUT/diff-privsep.txt"; then
-  echo "PASS parity [privsep]"
+if python3 "$T/security_privsep_parity.py" \
+     "$OUT/oracle-privsep.f" "$OUT/ada-privsep.f" "$OUT/diff-privsep.txt"; then
   PASS=$((PASS + 1))
 else
-  echo "FAIL parity [privsep] — see $OUT/diff-privsep.txt"
   FAIL=$((FAIL + 1))
 fi
 

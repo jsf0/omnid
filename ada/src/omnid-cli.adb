@@ -475,7 +475,19 @@ package body Omnid.Cli is
                            if E.Kind = Jx.J_Str
                              and then not Seen_Maps.Contains (State.Seen, Txt (E.S))
                            then
+                              --  Bounded overlap window: evict the oldest
+                              --  line before inserting a new distinct one.
+                              if Natural (State.Order.Length) >= 4096 then
+                                 declare
+                                    Oldest : constant String :=
+                                      State.Order.First_Element;
+                                 begin
+                                    Seen_Maps.Delete (State.Seen, Oldest);
+                                    State.Order.Delete_First;
+                                 end;
+                              end if;
                               Seen_Maps.Include (State.Seen, Txt (E.S), True);
+                              State.Order.Append (Txt (E.S));
                               US.Append (R.Stdout, Txt (E.S) & ASCII.LF);
                            end if;
                         end;

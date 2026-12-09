@@ -1,0 +1,375 @@
+# omnid SPARK/Ada security audit
+
+## STATUS / pickup guide
+
+- **Audit target:** `/home/joe/workspace/omnid`
+- **Revision:** `86abfe3b35b6bfa037eadcaf06462e80b3e36940` (`master`, tag `v2.0.0`), initially clean.
+- **Started and completed:** 2026-12-09.
+- **Current phase:** **COMPLETE**. The audit, all 23 remediations plus authenticator hardening, focused regressions, full screened suites, proof, scans, and final review are complete; this verified tree is ready for its release commit.
+- **Result:** 23 confirmed findings: **1 HIGH, 10 MEDIUM, 12 LOW**, plus one informational generated-code timing observation. No CRITICAL finding, authentication bypass, or unauthenticated remote compromise path was established.
+- **Method:** exposure × impact ranked system dives; full reads of security-critical traced paths; scoped vulnerability-class passes; existing proof/golden suites plus independent hostile probes. Old v1.x audit results were treated as leads only, not current evidence.
+- **Live-system scope:** no configuration mutation, service control, or live-router pentest was performed. r1 was used only for read-only identity checks, isolated fixture tests, record-only/mocked helpers, and parse-only `pfctl -n`; there was no `omnid load/commit`, service restart, pf load, or real interface mutation.
+- **Baseline workspace at audit completion:** production sources were unchanged at the audited revision and `FINDINGS.md` was the only untracked path. Subsequent remediation is explicitly maintained on `fix/security-audit-v2`; final verification and commit status are recorded below.
+
+## Remediation priority
+
+1. **F22 first:** stop recursive installer ownership changes over child-writable trees and move privileged installation writes into a root-owned staging island.
+2. **Credential and secrecy controls:** F16 (WireGuard PSK rotation), F17 (BGP MD5 reset), and F21 (quoted-key redaction).
+3. **Privileged availability/containment:** F1/F2/F5, then the JSON parent/parser defects F7/F8.
+4. **State integrity:** F11/F12, followed by event/mutation serialization F10/F13/F14/F15.
+5. **Remaining parser, resource-lifetime, and deployment-health issues:** F3/F4/F6/F9/F18/F19/F20/F23.
+
+## Remediation ledger
+
+All 23 findings and the authenticator timing-hardening item are implemented on branch `fix/security-audit-v2`. The entries below describe the remediated behavior; the original finding text is retained above/below as the audit record. Focused regressions use isolated r1 fixtures, record-only helpers, syscall interception, or host differential tests—never live router configuration mutation.
+
+| Item | Implemented remediation | Focused regression evidence |
+|---|---|---|
+| F1 | Privileged source paths are opened component-by-component with `openat`, rejecting symlink/`.`/`..` components; the opened inode is fstat-validated as regular, single-link, and capped. Helper inputs are copied into root-owned `0700` staging and cleaned after use. | `run_security_privfile.sh`, including final- and parent-symlink, FIFO, hardlink, cap, ownership, and mode fixtures; `run_security_dispatch.sh` verifies staged paths and cleanup. |
+| F2 | `IkedShow` uses the same anchored, capped read and additionally requires root ownership and `0600`. The iked writer validates its opened inode before truncation. | Privileged-file matrix plus read-only dispatch composition and successful normal controls. |
+| F3 | Every failed-fork arm closes all six pipe descriptors. | Forced `RLIMIT_NPROC=0`: three failures preserve descriptor count `3 → 3`; `/usr/bin/true` positive control passes. |
+| F4 | Follow deduplication is a 4,096-entry FIFO/map window; evicted events may legitimately recur. | 4,097 unique fixture events emit, then the evicted first event emits again. |
+| F5 | Helpers have monotonic deadlines, bounded output, concurrent stdout/stderr draining, parent+child process-group setup, kill/reap fallback, and 30-second RPC socket deadlines. | Direct `sleep 30` times out in about 206 ms; output caps, normal exits, descriptor counts, and process-group source invariants pass. |
+| F6 | Temporary WireGuard/dhcpd RPC JSON arrays are freed after compact serialization. | Alternating RPC peak RSS is 2,436 KiB near the 2,204 KiB ping baseline (baseline leak: 233,384 KiB). |
+| F7 | JSON failures release partial trees and duplicate object keys are rejected; replacement frees superseded values safely. | Malformed-input peak RSS returns to valid-baseline range; duplicate rejection and valid controls pass. |
+| F8 | JSON parsing uses one owned input string and a 64-container nesting limit instead of recursive whole-document copies. | Depth 64 accepted, 65/5,000 rejected safely, wide 10,000-element input accepted. |
+| F9 | Dynamic syslog text is data passed through fixed `%s`; openlog/syslog/closelog is serialized. | `LD_PRELOAD` interceptor verifies fixed format and literal `%s %n %%` data without contacting syslog. |
+| F10 | Temporary-name generation is one protected fetch-add. | Structural gate and 1,600-write stress preserve valid final content with no leftover temporary files. |
+| F11 | Pending persistence precedes `COMMIT_OK`; pending-write failure engages revert; clear/confirmation requires verified removal; ignored terminal cleanup failures fail closed. | Denied-unlink, successful-removal, and state composition controls pass. |
+| F12 | Loads over 1 MiB are rejected before candidate creation; legacy hash failure raises `Hash_Unavailable` rather than an empty identity. | Two oversized-load and candidate-not-written assertions pass. No streaming-SHA claim is made. |
+| F13 | Event tail keeps a newest-line ring, caps output at 4,096, and returns immediately for `N=0`. | 4,096/4,097-line and zero-request cases pass. |
+| F14 | Append/rotation and tail reads share an exception-safe lock; complaint claiming is atomic. | 1,600/1,600 concurrent events remain unique and parseable; reader-fence structural gate passes. |
+| F15 | Candidate loads and secret set/delete use the store mutation lock. | State suite and complete daemon compilation pass. |
+| F16 | Every PSK-bearing peer is conservatively reapplied because `wg(8)` exposes presence, not secret equality. | PSK-only rotation now produces delete/add/description updates; keepalive positive control passes. |
+| F17 | MD5 reset RPC failure or nonzero exit makes `Apply` return a detailed error. | Mocked reset failures return `err:<detail>`; successful rotation remains `ok`. Golden parity allows exactly these two reviewed divergences. |
+| F18 | Complete TOML parse/diagnostic operations are serialized around legacy shared error state. | 40,000 concurrent diagnostic responses match their baselines without aborts. |
+| F19 | TOML nesting is capped at 64 containers. | Depth 64 accepted; 65 and 20,000 reject safely. |
+| F20 | TOML failure paths free partial arrays/tables with explicit ownership transfer on attachment. | Malformed peak RSS is 3,456 KiB near the approximately 3,300 KiB valid baseline (baseline leak: 115,240 KiB). |
+| F21 | Redaction understands bare, basic/literal-quoted, and tested Unicode-escaped secret keys while preserving `_file` references. | All 23 differential/security redaction cases pass. |
+| F22 | Installer stops writers, removes symlink/non-regular entries without following them, rejects hardlinks before ownership changes, rebuilds fresh trees with backups/restore-on-failure, creates root staging, and covers `resolv.conf`. | Isolated valid, hardlink, symlink, FIFO, and top-level-link fixtures preserve external sentinels; static boundary gate passes. |
+| F23 | Installer requires restart results, rc checks, both sockets, `omnid status`, and authenticated control status; failure restores previous binaries and exits nonzero. | Static health/rollback gate and ksh syntax checks pass. The real installer was not run against the live router. |
+| Authenticator | Token comparison uses numeric accumulation rather than data-dependent ghost-counter branching. | 35 functional cases pass; generated-code gate finds no `jne` instructions. This is a specific gate, not a blanket constant-time proof on every platform. |
+
+## Trust boundaries to verify
+
+1. Root operator → root-owned `omnid_control` Unix socket/token → fixed-text SPARK parser/authenticator → daemon JSON call.
+2. Root CLI → `/var/omnid/sock` → unprivileged `_omnid` child parsers and transaction engine.
+3. `_omnid` child → typed privileged RPC → pledged root parent → exec'd OpenBSD helpers.
+4. Root parent → separately revalidating unpledged sysctl setter.
+5. Child-writable `/var/omnid` and `/etc/omnid` → root-consumed artifacts, WAL/history/pending files, secret files, and helper input.
+6. TOML/JSON/tool output → model validation → generated daemon configuration → root helper execution.
+7. Installer/root shell → users, directories, credentials, rc scripts, installed binaries, symlink/non-regular-file handling.
+8. SPARK-proved pure core → plain-Ada OS shell; proof claims do not automatically cover deployment, I/O, concurrency, or trust placement.
+
+## Findings index
+
+- **F1 — MEDIUM:** child-mutable path re-open races can wedge the privileged parent; the WireGuard PSK path lacks even the initial file-type gate.
+- **F2 — MEDIUM:** `Rq_IkedShow` performs an uncapped root-parent read of a replaceable artifact.
+- **F3 — LOW:** `Sys.Run` leaks six descriptors on `fork()` failure.
+- **F4 — LOW:** every log-follow connection retains every distinct line forever.
+- **F5 — MEDIUM:** privileged helper execution and internal RPC have no deadlines, turning one stuck helper into a full control-plane wedge.
+- **F6 — LOW:** WireGuard peer and dhcpd-start RPC array encoding leaks its JSON tree.
+- **F7 — MEDIUM:** malformed and duplicate-key JSON inputs leak heap in the privileged parser processes.
+- **F8 — MEDIUM:** recursive JSON parsing combines unbounded depth with repeated whole-document copies, enabling stack/CPU exhaustion.
+- **F9 — LOW:** dynamic messages are passed to `syslog(3)` as the format string, invoking undefined variadic behavior for `%` conversions.
+- **F10 — LOW:** the temp-name counter is not an atomic fetch-add, allowing concurrent same-target writes to collide.
+- **F11 — MEDIUM:** commit-confirm state transitions are not fail-safe; a commit can be live with no timer, and confirmation can succeed without disarming it.
+- **F12 — MEDIUM:** configurations over the 1 MiB SHA bound silently acquire empty/falsely-equal blob hashes.
+- **F13 — LOW:** event-log tail reads fail once the log exceeds fixed 4096-line arrays.
+- **F14 — LOW:** event emission and rotation have no inter-task serialization, risking torn or lost audit records.
+- **F15 — LOW:** candidate loads and secret mutations bypass the advertised global mutation lock.
+- **F16 — MEDIUM:** WireGuard PSK-only changes are treated as already applied, skipping peer updates, verification, and drift.
+- **F17 — MEDIUM:** BGP MD5 neighbor-reset failures still produce successful `Apply`/commit results.
+- **F18 — LOW:** package-global TOML error state can cross-contaminate concurrent diagnostics.
+- **F19 — LOW:** unbounded TOML nesting crashes the parser on roughly 40 KB documents.
+- **F20 — LOW:** malformed nested TOML abandons allocated value trees and grows process memory.
+- **F21 — MEDIUM:** valid quoted TOML secret keys bypass show/diff redaction.
+- **F22 — HIGH:** installer hardlink/symlink handling crosses the root/child filesystem boundary.
+- **F23 — LOW:** installation reports success without verifying daemon health.
+
+Detailed entries below are retained in discovery order; identifiers above are canonical.
+
+## Coverage ledger
+
+| Dive | Files / scope | Read tier | Dynamic evidence | Status |
+|---|---|---|---|---|
+| Inventory | tracked source/docs, revision, module sizes, architecture | inventoried | `pygount`; git identity | complete |
+| Control plane | `omnid-controlsrv`, `omnid-control`, `omnid-auth`, CLI forwarding, streaming | full line reads of security-critical paths | control/auth suites; generated-code comparison inspection | complete |
+| Daemon/privsep | `omnidd`, `omnid-daemon`, `omnid-proto`, `omnid-privops`, `omnid-privsep`, `omnid-sys`, `omnid-csys`, RPC/JSON codec | full line reads of production paths | standalone JSON probes confirm F7/F8; F1/F2/F3/F5/F6 remain source-derived | complete |
+| State/filesystem | store, txn, watcher, event, secrets, lock/WAL/history | full line reads of store/txn/watcher/event/diff/registry | real-primitive probes confirm F11/F12/F13/F14; F4/F10/F15 remain source-derived | complete |
+| Parsers/adapters | TOML/JSON/config/model and all nine adapters | full line reads of all nine adapters and traced parser/validator/render paths | TOML depth/RSS probes F19/F20; WireGuard record-only probe F16; BGP mock transcript F17; redaction/parser probe F21 | complete |
+| SPARK core | auth/control/redact/history/ladder/net/model/valid/sha256/wgcrypt | full line reads of security-relevant core modules | 4,518 proved checks; 2,524 independent differential cases; 100/100 X25519 vectors | complete |
+| Installer/rc | `install.sh`, generated rc scripts, non-regular tests, upgrade and permissions | full installer and relevant rc/test reads | privilege-dropped hardlink and symlink fixtures confirm F22; F23 source-derived | complete |
+| Scans | current/history secrets; generic static rules; dependency applicability; final dirty tree | complete | gitleaks 24+24 triaged hits; 17/17 individually clean changed paths; Semgrep 293 rules/141 files/0 findings; no package manifests | complete |
+
+## Confirmed findings
+
+### F11 — MEDIUM: commit-confirm persistence is not fail-safe
+
+**Locations:** `ada/src/omnid-txn.adb:848-913`, especially `860-863` (success event before timer persistence) and `874-879` (pending-write failure returns without a revert); `ada/src/omnid-store.adb:1158-1162` (`Clear_Pending` discards unlink's result and always returns success); confirmation at `ada/src/omnid-txn.adb:924-966`, with rollback/expiry cleanup at `1000-1004, 1047-1050, 1141-1145, 1263-1268, 1311-1315`.
+
+**Reachability and impact:** after `Run_Deploy` has applied and recorded the new config and emitted `COMMIT_OK`, failure to write `pending.json` merely returns a store error. A path-specific failure (for example a directory at `pending.json`, after earlier store writes succeeded) leaves the new config committed and live with no requested auto-revert timer; no revert ladder runs. Separately, `Clear_Pending` reports success even when unlink fails, so `omnid confirm` can emit `CONFIRM_ACK` while the stale deadline remains and later auto-reverts a confirmed change. Ignored cleanup failures can also re-fire the terminal expiry ladder the old fix intended to close.
+
+**Dynamic confirmation:** an isolated r1 fixture used the real `Store.Write_Pending`, `Read_Pending`, and `Clear_Pending`. Running as `_omnid` with a valid readable pending file in a non-writable directory produced `before-present=TRUE clear-ok=TRUE path-exists=TRUE after-present=TRUE`: unlink failure was reported as success and the armed record survived. After making the fixture directory writable, the positive control produced `path-exists=FALSE after-present=FALSE`. The probe did not call the syslog-emitting `Txn.Confirm` wrapper; its source at `omnid-txn.adb:941-957` proceeds directly from this false success to `CONFIRM_ACK`. See `omnid-audit-pending-clear-r1.log`.
+
+**Fix sketch:** treat pending-state durability as part of the transaction, not a post-success accessory. On pending-write failure, immediately run the verified revert ladder to the old blob and return the appropriate failure/revert result; emit `COMMIT_OK` only after the timer is durable. Make clear/unlink return success only for `ENOENT` or confirmed removal, propagate all other errors, and verify the file is absent before emitting confirmation. Add path-specific pending-write and pending-unlink failure injection for commit, confirm, rollback, and expiry.
+
+### F12 — MEDIUM: over-bound blobs get empty and falsely-equal SHA identities
+
+**Locations:** `ada/src/omnid-sys.adb:422-432` refuses input over 1 MiB; `ada/src/omnid-txn.adb:112-121` converts that refusal to `""`; history/WAL at `385-394, 498-503`; status at `1617-1645`; state repair at `1801-1808`; drift prefix slicing at `2052-2059`. The live-state hash path correctly returns an error instead (`ada/src/omnid-registry.adb:548-572`), making the empty-string fallback an inconsistent trust decision.
+
+**Reachability and impact:** the external daemon accepts roughly 4 MiB requests and `Read_Regfile` has no store-size cap. A concrete reachable case is an otherwise tiny valid TOML document with more than 1 MiB of comments: parsing/model state and the live preimage remain small, but the original blob exceeds the SHA wrapper. Two different such committed/candidate blobs both hash to `""`, so `candidate_differs` becomes false. A successful deploy can also persist empty history/blob SHAs, and oversized expected/actual artifacts can turn the fixed 12-character slices into exceptions rather than a controlled error. The claim in the source that the bound is unreachable for config blobs is therefore false.
+
+**Dynamic confirmation:** an isolated r1 probe passed two distinct 1,048,577-byte strings through the real `Sys.Sha256_Hex` and the exact `Txn.Sha` fallback logic. Both hash results were `Ok=FALSE`, both fallback strings had length zero, and `fallback-equal=TRUE`; two small distinct inputs produced distinct hashes in the positive control. See `omnid-audit-hash-bound-r1.log`.
+
+**Fix sketch:** implement a streaming public SHA-256 API and remove the 1 MiB production limitation, or reject over-bound configs/artifacts explicitly before any status/commit/repair path. Never encode hash failure as an ordinary string. Return a typed error and propagate it through history, status, WAL, and state writes; add two different >1 MiB comment-heavy configs and >1 MiB artifact fixtures.
+
+### F13 — LOW: `Event.Tail` exceeds its fixed arrays on ordinary large logs
+
+**Locations:** `ada/src/omnid-event.adb:609-737`. `Count` counts every input line, but only `Lines_A(1..4096)` is populated (`628-657`); the reverse walk uses `1..Count` (`663-665`). `Out_N` is bounded only by the caller's arbitrary `N`, not by `Out_Lines'Length` (`688-715`).
+
+**Reachability and impact:** with more than 4096 log lines—feasible within the 1 MiB active file for ordinary short events—the reverse walk reads outside the initialized/array range. With enough qualifying events and `N > 4096`, the output write also exceeds its array. `N = 0` still emits one event because the `>= N` check occurs after insertion. The daemon's outer handler catches the resulting exception and closes the request, so `omnid log` and authenticated follow fail precisely when their history is most needed.
+
+**Dynamic confirmation:** an isolated r1 probe called the real `Event.Tail` on generated JSONL files. The 4,096-line control returned `ok=TRUE`; 4,097 lines produced `CONSTRAINT_ERROR: omnid-event.adb:665 index check failed`. On a two-line file, `N=0` returned one rendered event (`result-bytes=30`) instead of an empty result. See `omnid-audit-event-tail-r1.log`.
+
+**Fix sketch:** use a ring of the newest at-most-4096 entries, independently cap or explicitly reject excessive `N`, and handle `N = 0` before scanning. Add 4096/4097-line fixtures, `N = 0/4096/4097/u64-max`, and follow recovery checks.
+
+### F14 — LOW: event JSONL append/rotation is unsynchronized across tasks
+
+**Locations:** `ada/src/omnid-event.adb:322-419, 563-604`. There is no protected object/flock around rotation, append, or the one-time `Complained` flag. The daemon starts eight client workers plus watcher and timer tasks (`ada/src/omnid-daemon.adb:821-829`).
+
+**Reachability and impact:** concurrent ordinary events can rotate the same files, rename over one another, or append to different generations; each line's text and LF are separate stream writes (`412-416`), allowing interleaving unless every lower-layer call happens to serialize them. Lost or malformed JSONL undermines the authoritative event stream used to distinguish real events from forgeable syslog. The syslog mirror does not repair that integrity loss.
+
+**Dynamic confirmation:** an isolated r1 probe ran eight real `Event.Append_Rotated` writers, 200 events each, against one file with a 100 MB rotation bound (so rotation could not explain loss). All eight tasks reported append failures; only 336 of 1,600 expected lines remained, just 312 event IDs survived, and 24 retained lines were malformed JSON. This was the append-only control, not a rotation-stress artifact; the validation failure stopped the run before the rotation phase. See `omnid-audit-event-race-r1.log`.
+
+**Fix sketch:** serialize the complete emit/rotate/append operation in a protected event writer (including `Complained`), or use one dedicated event-writer task with a bounded queue. Add concurrent emit+rotation stress and require every generated event exactly once in parseable JSONL.
+
+### F15 — LOW: the global mutation lock does not cover all mutations
+
+**Locations:** `ada/src/omnid-txn.adb:2308-2332` writes candidates without `With_Lock`; `ada/src/omnid-daemon.adb:200-244` and `291-320` write/delete secrets without it. This contradicts the serialization contract stated at `ada/src/omnid-store.ads:152-157`.
+
+**Reachability and impact:** a load can replace the candidate while a commit is reading/applying/recording it, after which the commit writes its older candidate back; concurrent secret set/rm operations can race each other and dependent renders. Combined with F10, same-target temporary-name collisions can turn these races into failed or lost updates. These are root/authenticated operations rather than an unprivileged remote attack, but the resulting committed/candidate and secret state can violate operator intent.
+
+**Fix sketch:** route every candidate and secret mutation through the same bounded `With_Lock`, and define read semantics for status/diff while writes are in flight. Add concurrent load+commit and set+rm/apply tests that assert the final serialized state matches a legal operation order.
+
+### F9 — LOW: `Sys.Syslog` treats dynamic text as a C format string
+
+**Locations:** `ada/src/omnid-csys.ads:396-403` binds variadic C `syslog` with only `(priority, message)`; `ada/src/omnid-sys.adb:894-901` passes `Msg` directly as that parameter. `ada/src/omnid-event.adb:595-603` builds messages from event text/data, and other call sites include helper/exception text.
+
+**Reachability and impact:** C `syslog(priority, format, ...)` interprets `%` conversions. A dynamic message containing `%s`, `%n`, `%p`, or similar therefore reads nonexistent variadic arguments and, for `%n`, may attempt a write through an unintended pointer. This can crash the process or disclose unintended memory into logs. Current direct root-parent log calls are predominantly fixed strings, while rich operator/event text is emitted by the confined child, so the demonstrated security impact is limited and this is not rated as a root-memory disclosure primitive. It is still undefined behavior in a long-lived service and can turn ordinary percent-bearing diagnostics into a child outage.
+
+**Fix sketch:** bind/call `syslog(priority, "%s", message)` with a fixed literal format and the dynamic text as the third argument. Add `%s`, `%n`, `%p`, `%x`, and `%%` fixtures asserting byte-accurate log text and process survival. Protect the global openlog/closelog sequence if concurrent emits are retained.
+
+### F10 — LOW: `Tmpnew_Counter` does not implement an atomic fetch-add
+
+**Locations:** `ada/src/omnid-sys.adb:700-704, 858-864`. `with Atomic` makes the individual read and write atomic, but another task can run between `Slot := Tmpnew_Counter` and `Tmpnew_Counter := Slot + 1`. On a temp-name collision, `Atomic_Write_Inner` at `815-824` unlinks the existing path and retries, even if that path belongs to another live writer.
+
+**Reachability and impact:** the child runs eight client workers plus watcher and timer tasks. Two same-target atomic writes (for example concurrent `secret_set` requests for one name, or a state/artifact write racing a background repair) can receive the same PID/counter name. One can unlink the other's active temporary file, producing failed or lost writes and undermining the atomic-state guarantee. The usual transaction flock reduces some state-path concurrency but does not cover direct secret writes or prove all event/repair callers safe.
+
+**Fix sketch:** use a protected fetch-add (or another genuinely unique per-task component), and never unlink an `EEXIST` path merely because it collided—generate a fresh name instead. Add a multithreaded same-target stress test that forces the interleaving and verifies every caller's final result and cleanup.
+
+### F6 — LOW: RPC array encoding leaks every generated JSON tree
+
+**Locations:** `ada/src/omnid-rpc.adb:100-109`; called for WireGuard `aips` at line 175 and dhcpd `ifaces` at line 190. The ownership contract is explicit in `ada/src/omnid-jsonx.ads:22-25, 124-126`, and `Append` allocates each member at `ada/src/omnid-jsonx.adb:79-85`.
+
+**Reachability and impact:** `String_Array` builds an access-backed `J_Arr`, serializes it, and returns without `Free_Json(A)`. Every WireGuard-peer and dhcpd-start request encoding therefore leaks the array and all its string members in the long-lived child. Ordinary repeated applies cause monotonic child-memory growth; no attacker sophistication is needed, although a compromised child only crashes itself if it does not also exploit a parent-side issue.
+
+**Fix sketch:** bind the rendered text, call `Jx.Free_Json(A)`, and then return the text. Add repeated-encode memory/ownership instrumentation for both call sites. A broader scoped sweep should reject future `Jarrv`/`Jobjv` temporaries that are serialized without an owning return or explicit free.
+
+### F7 — MEDIUM: JSON error and duplicate-key paths abandon allocated nodes
+
+**Locations:** `ada/src/omnid-jsonx.adb:87-94` (`Set` uses `Include` without freeing a replaced reference), `533-624` (object/array parse errors abandon partially built containers), and `664-683` (`Parse_Ok` discards the parsed value without freeing it on `P.Bad` or trailing garbage). These paths are reached by privileged RPC decoding at `ada/src/omnid-rpc.adb:360-365, 631-637` in both the root parent and unpledged sysctl setter (`ada/src/omnid-daemon.adb:410-527`).
+
+**Reachability and impact:** a compromised child can repeatedly send a large valid JSON document followed by trailing garbage. `Parse_Ok` builds the full document and then loses it on the trailing-garbage return. Duplicate keys similarly replace the old reference without releasing it, and nested syntax errors abandon partial containers. The privileged-line cap limits bytes per request but not the cumulative leak across requests, allowing eventual root-parent/setter memory exhaustion and supervisor respawn loops.
+
+**Fix sketch:** make ownership explicit on every return: free partial containers and child values on every parse-error arm, and free the completed value before either `Parse_Ok` failure return. Reject duplicate keys during parsing (matching the store's stated format contract) or free the replaced value safely; rejecting them is less error-prone. Add repeated malformed/duplicate/trailing-garbage probes against parent and setter with stable-RSS assertions.
+
+### F8 — MEDIUM: JSON nesting and whole-input copying enable stack/CPU exhaustion
+
+**Locations:** `ada/src/omnid-jsonx.adb:281-298, 300-415, 417-520, 522-662`. Every `Skip_WS`, string-body, number, and `Parse_One` call converts the entire `Unbounded_String` to a fresh `String`; `Parse_One` recursively calls itself for each nested array/object with no depth counter.
+
+**Reachability and impact:** the privileged parent and setter accept up to 1 MiB per RPC line (`ada/src/omnid-daemon.ads:9`, used at `ada/src/omnid-daemon.adb:416, 483`). A compromised child can send deeply nested arrays to exhaust the process stack, or a broad array to force quadratic copying/CPU consumption. This occurs before `Decode_Req` can reject the shape and before `Privsep.Validate` can help. The external daemon's larger JSON cap makes the same algorithmic problem available to root-originated requests, but the security-relevant path is the compromised-child-to-root-parent boundary.
+
+**Fix sketch:** impose a small explicit nesting cap (and enforce it during cleanup as well), index the normalized buffer without re-copying it per token, and prefer iterative container parsing. Add deep-nesting, wide-array, and arbitrary-byte robustness corpora with wall-clock and memory bounds.
+
+### F5 — MEDIUM: no privileged-helper or internal-RPC deadline exists
+
+**Locations:** `ada/src/omnid-sys.adb:276-285, 378-414` drains both helper streams to EOF and then waits with no deadline; `ada/src/omnid-privops.adb:43-77` opens the RPC connection without `Set_Socket_Timeouts` and performs blocking write/read calls; `ada/src/omnid-daemon.adb:575-611` relies on that same protected RPC for its parent-liveness ping; `ada/src/omnid-daemon.adb:1009-1011` leaves the supervisor in blocking waits.
+
+**Reachability and impact:** any helper that stops closing stdout/stderr or never exits blocks `Sys.Run`; F1 supplies concrete attacker-controlled ways to reach that state with FIFO-consuming helpers. The root parent is then stuck inside its serial loop. The child worker remains in the protected `Client.Call`, the timer task cannot complete its ping, and the supervisor continues waiting for the parent rather than respawning it. Thus the documented parent-liveness recovery handles process death but not a live-wedged parent. Unbounded helper output also has no byte cap, although concrete helper-specific amplification requires separate evidence.
+
+**Fix sketch:** implement concurrent stdout/stderr draining with `poll(2)`, explicit output caps, and a wall-clock deadline that terminates and reaps the helper on expiry. Add bounded internal RPC read/write timeouts and a supervisor watchdog that kills a parent which has not answered a liveness request within a deadline. Test a helper that sleeps, one that emits over-cap output, and the F1 FIFO case; require respawn and a successful status/audit afterward.
+
+### F1 — MEDIUM: child-mutable path re-open races can wedge the root parent
+
+**Status:** source-confirmed at this revision; isolated runtime reproduction is still required. The finding does **not** claim arbitrary root filesystem access.
+
+**Primary locations:**
+
+- `ada/src/omnid-privsep.adb:128-142` — `Valid_Regfile` performs a standalone `lstat`, returns a Boolean, and leaves later consumers to reopen the same path by name.
+- `ada/src/omnid-privsep.adb:254-255, 285-299, 331-363, 392-400` — pf, WireGuard key, dhcpd, unbound, bgpd, WLAN, and resolver requests rely on that pre-check. The WireGuard PSK arm at lines 298-299 checks only `Valid_Path`, not even `Valid_Regfile`.
+- `ada/src/omnid-privsep.adb:763-789, 862-887, 896-943` — those names are subsequently passed to `pfctl`, `wg`, `dhcpd`, `unbound-checkconf`, or `bgpd`, which open them independently.
+- `ada/src/omnid-privsep.adb:1023-1071` — WLAN/resolver paths are rechecked only before a separate blocking `Read_File_Capped` open (`ada/src/omnid-sys.adb:573-629`).
+- `ada/src/omnid-sys.adb:1028-1069` — iked writes use separate `lstat`/`stat`/`open` operations; the `EEXIST` fallback at lines 1050-1054 opens with `O_TRUNC` and no no-follow/fstat validation.
+
+**Reachability:** the documented attacker is a compromised `_omnid` child. That uid owns/writes `/var/omnid`, including the artifact/tmp directories, and can issue the same typed RPCs as `Omnid.Privops`. Directory write permission is enough to rename or replace even a root-owned file entry.
+
+- For `Rq_WgSetPeer`, a FIFO at a lexically valid PSK path passes lines 298-299 directly; no race is needed before root `wg(8)` tries to read it.
+- For the `Valid_Regfile` consumers, the child swaps a validated regular file for a FIFO/symlink after `lstat` and before the consumer's independent open.
+- For iked writes, after the parent's unlink, a child can plant a symlink before `O_EXCL`; the `EEXIST` fallback then follows that link with `O_TRUNC`. Pledge/unveil limits targets to paths the parent can write, but that still includes sensitive locations such as `/var/unbound/db`, `/var/db`, and `/etc/resolv.conf`.
+
+**Impact:** a planted FIFO can block the single privileged-parent request loop indefinitely, taking all privileged operations and the parent-liveness path with it; planted files survive restart. Symlink races also create constrained confused-deputy reads/writes within the parent's veil. The child already has broad network-misconfiguration capability by design, so this is triaged as a privileged availability/containment failure, not as a new arbitrary-root-code-execution primitive.
+
+**Fix sketch:** stop passing names in child-writable directories directly to privileged consumers. Copy content through a race-resistant, nonblocking, no-follow open plus `fstat` regular/owner/mode checks and an explicit size cap into a root-owned `0700` staging directory outside `/var/omnid`, then invoke helpers only on that staged file. Apply `Valid_Regfile` to PSK paths as a necessary pre-check, but not as a sufficient race fix. Remove iked's unchecked `O_TRUNC` fallback; recreate only in the root-owned staging directory and revalidate the opened descriptor. Add deterministic swap/FIFO tests for every path-consuming RPC.
+
+### F2 — MEDIUM: `Rq_IkedShow` performs an uncapped root-parent read
+
+**Locations:** `ada/src/omnid-sys.adb:631-677` (`Read_Regfile` reads to EOF without a byte cap), called by `Iked_Artifact_Read` at `1087-1105`; exposed by `ada/src/omnid-privsep.adb:990-1004`.
+
+**Reachability and impact:** `Iked_Artifact_Read` checks only that the path is regular, not that it remains root-owned or within a safe size bound. The child can rename the root-owned artifact aside and plant an arbitrarily large regular file at the same path. The root parent then reads and buffers the entire file before the child-side 16 MiB response cap can help. A compromised child can therefore drive root-parent memory exhaustion without winning a race.
+
+**Fix sketch:** use a race-resistant regular-file open with a hard 64 KiB cap (matching `Rq_IkedTest`/`Deploy`) and verify root ownership and `0600` on the opened descriptor. Treat over-cap, owner, type, and read failures as loud errors. The root-owned staging/island design in F1 closes the replacement race as well.
+
+### F3 — LOW: `Sys.Run` leaks all six pipe descriptors on `fork()` failure
+
+**Location:** `ada/src/omnid-sys.adb:301-319`.
+
+**Reachability and impact:** the three pipe pairs are successfully created before `C_Fork`. When `C_Fork` returns `< 0`, lines 318-319 return immediately without closing `Out_Fds`, `Err_Fds`, or `Sync_Fds`. Under process/fd resource pressure, each failed helper launch therefore leaks six descriptors in the long-lived privileged parent, accelerating the outage and preventing recovery. A compromised child can repeatedly request helper-launching RPCs once resource pressure exists.
+
+**Fix sketch:** close both ends of all three pairs in the `Pid < 0` arm before returning. Add an injected-fork-failure regression test that measures descriptor count before/after repeated failures.
+
+### F4 — LOW: log-follow state grows without bound and suppresses future duplicates forever
+
+**Locations:** `ada/src/omnid-cli.ads:52-57` (unbounded `Seen_Maps.Map`); `ada/src/omnid-cli.adb:443-492`, especially `475-479` (every emitted line is inserted and no entry is ever removed). The state persists for the entire loops at `ada/src/omnid-cli.adb:494-509` and `ada/src/omnid-controlsrv.adb:368-389`.
+
+**Reachability and impact:** follow is explicitly designed to stream indefinitely. Every distinct event line is retained for the life of the local CLI process or root `omnid_control` service worker, so normal long-running collectors cause monotonic heap growth. A line identical to one seen earlier is also suppressed even when it is a genuinely new event, rather than merely overlap from the polling window. Exploitation requires the authenticated/root interface, so this is an availability/correctness finding rather than an unauthenticated DoS.
+
+**Fix sketch:** replace content-keyed global deduplication with a bounded overlap cursor (ideally an event sequence number) or a small bounded LRU tied to the maximum poll window. Test both stable memory over many unique lines and re-emission of a legitimate repeated event outside the overlap window.
+
+### F16 — MEDIUM: WireGuard PSK changes are treated as “already applied”
+
+**Locations:** `ada/src/omnid-wg.adb:860-901` resolves the desired PSK value, but `Peer_Matches` at `921-933` compares only `Live.Psk = Want.PsK_Present`; `Apply_One` at `1085-1092` skips the delete/re-add whenever that predicate is true; `Verify` at `1393-1438` uses the same predicate. `secret_set` merely stores the new file and says dependents re-resolve at the next commit/repair (`ada/src/omnid-daemon.adb:200-244`), so it does not provide an independent application mechanism.
+
+**Reachability and impact:** rotate a peer's embedded `preshared_key`, or rewrite a referenced `preshared_key_file`, without changing the peer public key, allowed IPs, endpoint, keepalive, or description. The resolved `Want.Psk` changes, but both old and new configurations have `PsK_Present = True`. The existing kernel peer therefore compares as matched: no `Wg_Peer_Del`/`Wg_Peer_Add` request is issued, and verification can still return success. The committed configuration or secret store then names a new PSK while the kernel continues using the old one indefinitely; ordinary drift output also contains only live PSK presence, not an applied secret version. This silently defeats credential rotation and can prolong use of a compromised key. It is a security-control integrity failure on an authenticated/root configuration path, not a remote key-recovery primitive.
+
+**Dynamic confirmation:** `/home/joe/.hermes/cache/scratch/omnid-audit-wg-psk-probe-r1.log` records an isolated r1/GNAT-16 run of the real adapter with record-only helper callbacks and source hashes matching this checkout. A PSK-only change produced `ok=TRUE del=0 add=0 descr=0`; `Verify` then returned `ok=TRUE` and `Drift` returned `[]`. The positive-control keepalive change produced `del=1 add=1 descr=1`, proving that the mocked update path was live. The probe used `/tmp/omnid-wg-psk-audit-v2`, synthetic corpus keys, no real secret, no service control, and no router helper execution.
+
+**Fix sketch:** do not use kernel-reported PSK presence as proof of secret equality. Track a digest/version of the desired PSK and of the last successfully applied PSK per interface/peer, and force a peer delete/re-add whenever they differ. Embedded values and file contents must both participate; advance the applied version only after the helper succeeds. A simpler conservative fix is to reapply every PSK-bearing peer on every commit/repair, with explicit documentation that live verification cannot compare secret content. Add mock-helper tests proving that embedded-value and file-content-only rotations each issue a peer update and that helper failure cannot be reported as success.
+
+### F17 — MEDIUM: BGP MD5 session-reset failure still produces a successful commit
+
+**Locations:** `ada/src/omnid-bgpd.adb:749-799` identifies changed MD5 peers after reload, but every `Neighbor_Reset` failure is only sent to syslog; the loop and `Apply` then return success. `Verify` at `819-860` checks only the generated artifact and whether some bgpd process is running, not whether the changed sessions were reset.
+
+**Reachability and impact:** after an MD5 key/password rotation, the new secret is installed in the artifact and bgpd is signalled. If `bgpctl reset <peer>` fails or returns nonzero, the existing session can remain up with its previous TCP-MD5 state—the source comment itself says the reset is required for the change to take effect. The failure is explicitly non-fatal, the artifact matches, and the process check passes, so commit/audit can report convergence while the old authentication secret remains operational. A transient helper error therefore becomes a silent failed credential rotation rather than a rollback or persistent drift condition.
+
+**Dynamic evidence:** the isolated r1 `run_bgpd.sh` suite passed its 73-line golden transcript, which explicitly records `a.md5_reset_fail=ok` and `a.md5_reset_err=ok` after mocked reset attempts (`ada/tests/out/ada-bgpd.txt:45,48` on r1). This confirms that both a nonzero reset result and an RPC error still produce successful `Apply` results. It does not establish the exact post-failure state of a real BGP session; no live BGP session was manipulated.
+
+**Fix sketch:** treat RPC failure or a nonzero reset exit as transaction failure, not a log-only event; ensure the revert path restores and resets the old peer state as well. Persist any per-peer convergence work that cannot be verified synchronously so later audit/repair retries it. Add nonzero and RPC-error `Neighbor_Reset` mocks and assert that `Apply` fails rather than returning `Ok`; also test successful revert/reset behavior.
+
+### F18 — LOW: TOML error reporting uses shared mutable package state
+
+**Locations:** `ada/src/omnid-toml.adb:789-812` stores every failure in the package-global `The_Fail`; `Wrap_Header_Fail` also mutates it at `2046-2058`; `Parse` reads it after unwinding at `3424-3448`.
+
+**Reachability and impact:** the daemon runs eight concurrent client workers. Two failing `Toml.Parse` calls can interleave between `Fail_At`, exception unwinding, and `Format_Error`, causing one request to receive the other request's position/message or a corrupted wrapped message. Successful parses do not consult this record, and invalid input does not become valid, so this is diagnostic cross-request interference rather than a validation bypass. It can still mislead an operator during incident recovery and demonstrates that this parser is not task-safe.
+
+**Fix sketch:** make failure state part of each parse invocation and pass it through the parser call chain, or temporarily serialize the entire `Parse` operation with a protected lock until that refactor is practical. Add concurrent distinct-error stress tests that require every response to match its own sequential baseline.
+
+### F19 — LOW: unbounded TOML recursion crashes on modestly sized nested documents
+
+**Locations:** recursive array parsing at `ada/src/omnid-toml.adb:1582-1613, 1944-2024`, inline-table recursion at `1631-1727`, and recursive cleanup at `935-966`; no depth counter or nesting limit exists.
+
+**Reachability and impact:** an authenticated configuration load can supply deeply nested arrays under an ignored top-level key. In the isolated r1 probe, depth 10,000 succeeded, but depth 20,000 terminated with `Illegal instruction (core dumped)` for both a syntactically complete nested array and an unterminated one. The complete document is only about 40 KB, well below the external request cap. In the real service this is a root/authenticated availability input, not an unprivileged network attack, but a modest malformed document can crash the standalone parser process instead of returning a controlled error.
+
+**Dynamic evidence:** `/home/joe/.hermes/cache/scratch/omnid-audit-toml-depth-r1.log`; source hashes matched the audited checkout and the probe used no daemon/service operations.
+
+**Fix sketch:** enforce a small nesting limit during parsing, before recursive descent, and make cleanup safe at that same bound. Add valid and invalid fixtures immediately below/above the limit and test the actual daemon worker, not only a standalone parser.
+
+### F20 — LOW: malformed nested TOML abandons allocated value trees
+
+**Locations:** `Parse_Array` allocates its `Val_Ref` before recursively parsing members (`ada/src/omnid-toml.adb:1588-1613`), and `Parse_Inline` does the same at `1631-1727`. `Parse_Document` receives a child only after `Parse_Value` returns (`2301-2303`). If nested parsing raises `Parse_Fail`, the outer partial value is not attached to `R`; `Parse` can therefore free only the document root at `3431-3436`, not the abandoned nested chain.
+
+**Reachability and impact:** repeated malformed authenticated loads cause monotonic process-heap growth. The isolated r1 comparison over 1,000 depth-100 parses measured 2,992 KiB maximum RSS for the valid baseline versus 20,112 KiB for malformed nesting (`/usr/bin/time -l`, recorded in `/home/joe/.hermes/cache/scratch/omnid-audit-toml-memory-r1.log`). The path requires authenticated configuration input, so this is rated below the privileged-parent JSON leak, but it is a direct resource-exhaustion primitive in the long-lived parser process.
+
+**Fix sketch:** give every allocated value an owner before parsing its children, and free partial arrays/inline tables on every exception exit. Add repeated malformed nested/inline fixtures with stable-RSS assertions; the depth cap in F19 reduces but does not replace correct ownership.
+
+### F21 — MEDIUM: valid quoted TOML keys bypass secret redaction
+
+**Locations:** `spark-core/src/omnid-redact.adb:29-50` recognizes only an unquoted key token, and `76-84` redacts only when that classifier matches; `ada/src/omnid-txn.adb:157-174` is the production show/diff wrapper. The TOML key scanner accepts quoted keys and `Map_Wg_Section`/`Map_Wg_Peer` then process their decoded names, so the semantic and output layers disagree.
+
+**Reachability and impact:** TOML permits `"private_key" = ...`, `'preshared_key' = ...`, and quoted `wpakey` forms. These are valid configuration assignments, not comments or unknown fields. `Txn.Redact_Secrets` returns their complete lines verbatim, exposing private keys, PSKs, and WPA secrets through ordinary `omnid show`/`diff` and authenticated control responses. An operator using a valid alternate TOML spelling can therefore leak credentials into a terminal, captured transcript, or log collector despite the stated guarantee that these values cannot pass through unredacted. The output channel is authenticated/root-facing, which limits the blast radius but does not satisfy the secrecy contract.
+
+**Dynamic confirmation:** `spark-core/bin/omnid_core redact` left double-quoted private/PSK and single-quoted WPA lines byte-for-byte unchanged in `/home/joe/.hermes/cache/scratch/omnid-quoted-secrets.redacted`. Independently, the real r1 TOML parser accepted the quoted private-key assignment and set `Private_Key_Present = TRUE` (`omnid-audit-quoted-key-r1.log`). Only synthetic public corpus keys were used.
+
+**Fix sketch:** teach the classifier the TOML quoted-key grammar (both basic and literal quotes, with diff markers and optional whitespace) while keeping `private_key_file` and other reference fields unredacted; alternatively canonicalize semantically before display, but never at the cost of losing raw diff fidelity. Add double/single-quoted, no-space, indented, and `+`/`-` diff-marker cases, and assert raw secret counts are zero and `<redacted>` is present.
+
+### F22 — HIGH: the installer follows child-planted hardlinks and symlinks outside the managed tree
+
+**Locations:** `install.sh:93` recursively chowns the child-writable `/var/omnid` and `/etc/omnid` before any seed validation. The seed safety helper at `install.sh:5-12` is applied to the list at `224-227`, but that list omits `resolv.conf` itself. The later operations at `319-327` chmod that path and, when `[ ! -f ]` succeeds, copy the child-writable `resolv.conf.seed` through it. Parent directories are also not required to be real non-symlink directories before writes/ownership changes (`77, 217, 223, 393-398`). The existing non-regular regression covers only `artifacts/iked.conf` (`tests/installer-nonregular.sh:8, 50-67`).
+
+**Reachability and impact:** `/var/omnid` is deliberately `_omnid`-writable. On every installer run, a compromised child can hardlink an external file into that tree; the recursive chown then changes the external inode's owner. Hardlinks need no symlink handling and bypass every `prepare_artifact_path` check. Independently, before an upgrade the child can replace `artifacts/resolv.conf` with a symlink. The line-323 `chmod` follows that link to an arbitrary target and changes its mode. If the link is dangling, the guard at lines 324-326 copies attacker-controlled seed bytes through it and creates the target as root. A concurrent replacement between the guard and copy also creates an overwrite race for an existing target. A symlinked `artifacts`, `secrets`, or `log` directory similarly redirects later writes/chown/chmod outside the intended tree. Unlike F1, these operations are not bounded by pledge/unveil. The result is a privilege-boundary escape from the child account to arbitrary root file ownership/mode changes and file creation, with raced overwrite potential; a follow-up install/upgrade is required, and this audit does not claim a demonstrated arbitrary-command-execution chain.
+
+**Dynamic confirmation:** in a privilege-dropped r1 fixture, `_omnid` successfully hardlinked a root-owned external file into the managed-tree analogue; the installer-equivalent recursive chown changed that external file from `root:wheel` to `_omnid:_omnid` (`omnid-audit-installer-hardlink-r1.log`). A second isolated fixture executing the exact unchecked primitives changed a symlink target from `0644` to `0600`, then used a dangling artifact symlink to create `new-target` containing `child-controlled-seed` with mode `0600` (`omnid-audit-installer-symlink-r1.log`). No production artifact was touched.
+
+**Fix sketch:** never run recursive chown/chmod over a child-writable tree. Stop the daemon before changing ownership, move the existing tree aside under `/var` using root-only operations, and create a fresh root-owned staging island with explicitly constructed directories/files; carry forward only expected regular content after lstat, ownership, and single-link checks, then restore the intended ownership without following links. Include `resolv.conf` in the non-regular preparation, immediately revalidate every final entry with lstat semantics rather than `[ -f ]`, and reject symlinks for every ancestor (`/var/omnid`, `artifacts`, `secrets`, `log`). Checking alone is insufficient while the child can replace entries: stage writes in a separate root-owned `0700` island and atomically install entries after the daemon is stopped. Extend the non-regular matrix to every seed path, hardlinks, dangling links, parent-directory symlinks, and sentinel content/mode/owner preservation.
+
+### F23 — LOW: installation reports success without verifying daemon health
+
+**Locations:** `install.sh:417-424` enables both services, runs `rcctl restart omnid 2>/dev/null || true`, restarts the control listener, and then prints `installed` and `start with: omnid status` without executing a readiness or status check.
+
+**Reachability and impact:** a new daemon binary that fails to start is silently accepted, potentially leaving the enabled control listener without a functioning backend and the router without omnid's convergence/safety tasks. The control listener's restart return code alone is also not a durable readiness check when a background process can fail immediately after launch. The administrator receives a success message despite a failed or degraded upgrade, delaying restoration of the intended control plane.
+
+**Fix sketch:** remove the `|| true`, capture every restart result, and require post-restart `rcctl check`, socket/readiness checks, and a successful `omnid status` plus authenticated control status before printing success. On any failure, restore the saved `*.previous` binaries and restart/verify that generation, or leave a conspicuous failed-install state with actionable logs. Add a deliberately broken-binary upgrade test.
+
+## Hardening observations / informational
+
+- **Authenticator timing claim:** the emitted host `omnid__auth__ct_equal` machine code contains a byte-comparison `jne` back through additional loop work, so the source-level claim of a data-independent instruction shape is not true at this revision. The control socket is inside a root-owned `0700` directory and also checks root peer credentials, so there is no demonstrated unprivileged token oracle; this is hardening/documentation debt, not an authentication bypass. Use a reviewed constant-time primitive where practical and include generated-code inspection in release checks. The same review found the X25519 `cswap` branch-free with respect to its swap bit.
+
+## Rejected candidates
+
+- **Empty management network list:** `Cfg.Check` accepts `[management] protect=true, ports=[22], nets=[]`, and `Pf.Generate` emits `from {  }`. An isolated `pfctl -n -v -f <fixture>` on r1 rejected that exact generated rule with `management.pf:8: syntax error`, so the normal validate-before-load path fails closed rather than installing a match-none or permissive management rule. This is not a lockout vulnerability. Rejecting an empty list in `Cfg.Check` would still provide a clearer, earlier diagnostic; the fixture and output are in `/tmp/omnid-wg-psk-audit-v2/management.{out,pf}` on r1.
+
+## Baseline audit verification ledger
+
+- **Repository identity:** audited `master` at `86abfe3b35b6bfa037eadcaf06462e80b3e36940`, tag `v2.0.0`. Production sources were not edited; the final `git status --short` is `?? FINDINGS.md` only. Audit-generated GNAT binder intermediates were scanned and removed.
+- **Source inventory:** 45,733 Ada code lines reported by pygount (including tests and proof harnesses); 56,610 physical lines in the explicitly enumerated production/test source set.
+- **SPARK proof:** `alr -n gnatprove --level=3 -j16 --timeout=120` completed from `spark-core` with **4,518 checks proved, 0 unproved, across 10 units**. This is evidence for the proved runtime-check properties, not for deployment or security-policy correctness.
+- **Host SPARK suites:** `run_auth.sh`, `run_bgpd.sh`, `run_control.sh`, `run_dhcpd.sh`, `run_diff.sh`, `run_model.sh`, `run_sha256.sh`, `run_unbound.sh`, and `run_valid.sh` exited zero. `run_net.sh` was stopped/skipped on a missing old-oracle corpus key; `run_rbidx.sh` exited 97 on a missing `rollback_ref.json` key. The overall suite runner therefore correctly retained a nonzero result. These are not reported as full-suite passes.
+- **Independent core differential:** `omnid_core_independent_probe.py` passed **2,524/2,524** cases against Python IP/prefix/IPv6 and rollback arithmetic oracles, including strict malformed forms and full-width unsigned values. This supplements, but does not rewrite, the incomplete golden results.
+- **Screened r1 Ada suites:** the selected fixture-based suites were mostly green. `run_privsep.sh` had one parity failure; line-by-line triage found its sole mismatch was a hash of live `pfctl -sr` output, while the strict-grammar divergences and other lines passed. This is classified as fixture nondeterminism, not a security regression or a clean full-suite pass. `run_ktrace_live.sh`, `run_control_live.sh`, and `run_sys.sh` were excluded because of their live-system side effects.
+- **Targeted probes:** real-code isolated probes confirmed JSON F7/F8, pending-state F11, hash-bound F12, event-tail F13, event-concurrency F14, WireGuard F16, mocked BGP F17, TOML F19/F20, redaction F21, and installer F22. Logs are under `/home/joe/.hermes/cache/scratch/omnid-audit-*.log`; probe sources are preserved in the same scratch area.
+- **WireGuard cryptography:** 100/100 fresh random private keys matched Python `cryptography` public-key results, in addition to the project RFC vector. Generated r1 `cswap` code was branch-free with respect to its swap bit. No X25519 correctness finding was filed.
+- **Gitleaks:** history and current-tree scans each returned **exit 1 with 24 `generic-api-key` hits**. All were triaged: 18 in `ada/tests/txn_corpus.txt`, five in `ada/w4_privsep_test.adb`, and one identifier-shaped match in `spark-core/src/omnid-model.adb`. The historical hits map to the same checked-in test/public-corpus material; no deployed credential was established. The final explicit changed/untracked-path scan was **17/17 clean with no scanner errors**. The background wrapper's own exit zero was not mistaken for the scanner verdict; the appended `EXIT=1` was used.
+- **Semgrep:** `auto` completed with **293 rules, 141 files, zero findings, and zero errors** (`EXIT=0`). Ada files received generic/multilanguage coverage, not a comprehensive Ada-specific security ruleset; manual review, SPARK proof, and targeted probes remain the substantive Ada analysis.
+- **Dependency applicability:** no Python requirements/lockfiles, Node/Go manifests, or production Rust/Cargo sources exist in this revision. The Alire manifests declare GNATprove tooling, not a production third-party library dependency set; a generic package-CVE scan would not provide meaningful coverage of the Ada code.
+
+## Baseline limitations at audit completion
+
+- **Source-derived findings:** F1, F2, F3, F4, F5, F6, F10, F15, F18, and F23 do not have full production-process runtime reproductions. Their source paths and reachable consequences are documented, but no invented dynamic confirmation is attached. F1 explicitly still needs deterministic privileged-parent swap/FIFO tests.
+- **BGP impact boundary:** F17's mocked golden evidence confirms that reset failure/RPC error still returns success; the exact state of a real post-failure BGP session was not tested.
+- **Concurrency coverage:** F14's append-only control failed decisively before the rotation phase, so no separate rotation-stress result is claimed. F18's concurrent diagnostic interleaving was not dynamically reproduced.
+- **Golden coverage:** missing pre-v2 reference material prevented complete Net and rollback-index replay. Independent Python oracles were used instead of recording the Ada implementation as its own reference.
+- **r1 identity:** remote `git` was unavailable (`ksh: git: not found`). Six security-critical source files matched the audited checkout by SHA-256, but the entire remote checkout was not proven identical to the commit.
+- **Review scope:** production trust boundaries and security-critical paths received priority; test harnesses were selectively screened/read and exercised, not all given production-grade line-by-line review. This was a targeted audit, not exhaustive fuzzing or a mathematical proof of the plain-Ada OS shell.
+- **Live-system scope:** no live configuration mutation, service-control attack, real credential, or production secret was used. Standalone/fixture results are not represented as live-router exploit demonstrations.
+
+## Remediation verification ledger
+
+- **Focused r1 security suite:** `run_security_event.sh`, `run_security_sys.sh`, `run_security_syslog.sh`, `run_security_json.sh`, `run_security_toml.sh`, `run_security_privfile.sh`, `run_security_dispatch.sh`, `run_security_state.sh`, `run_security_follow.sh`, `run_security_wg.sh`, and `run_security_bgpd.sh` all passed. Installer tree fixtures and the static health/boundary gate also passed. Subsequent review regressions added and passed parent-symlink `openat` coverage, parent-side process-group/deadline cleanup, event reader locking, and event ordering.
+- **Post-remediation SPARK proof:** `alr -n gnatprove --level=3 -j16 --timeout=120` reports **4,567 total checks: 4,536 prover results plus 31 flow checks, zero unproved, across 10 units**. The first modified-tree run exposed nine new redaction obligations; explicit decoded-key bounds discharged them and the differential suite remained green.
+- **Post-remediation host SPARK suites:** `run_auth_machinecode.sh`, `run_auth.sh`, `run_bgpd.sh`, `run_control.sh`, `run_dhcpd.sh`, `run_diff.sh`, `run_model.sh`, `run_sha256.sh`, `run_unbound.sh`, and `run_valid.sh` all exited zero. `run_net.sh` remained explicitly skipped for its old-oracle corpus miss; `run_rbidx.sh` remained exit 97 for its missing rollback oracle key. Overall runner exit 1 therefore reflects those known coverage limits, not a failed runnable case.
+- **Changed-path secret gate:** every changed file was enumerated and scanned individually with gitleaks: **73/73 clean**, with no scanner errors. The whole-tree scan again returned the same 24 baseline `generic-api-key` matches in the same three paths and no new path/rule pairs; their synthetic-corpus/identifier triage is retained above.
+- **Changed-path static scan:** explicit Semgrep discovery over all changed targets completed with **297 rules, 73 targets, zero findings, zero errors, EXIT=0**. A forced unknown-extension experiment was rejected as evidence because it misclassified Ada/Markdown as OCaml and produced parser errors plus two `/tmp`-in-report false positives. Ada security semantics are still primarily established by manual review, compilation, tests, and GNATprove.
+- **Syntax/lint/diff checks:** new Python files pass AST parsing and Ruff fatal-error rules; installer ksh syntax checks pass; `git diff --check` passes.
+- **Screened full r1 Ada suite:** 22 fixture-based suites ran. Twenty passed in the main run; `run_privsep.sh` and `run_wg.sh` then passed complete integrated reruns after narrowly scoped oracle handling. The final WireGuard transcript permits only 32 exact additional PSK operations and the reviewed first-peer add-failure target. Privsep normalizes only the live `pfctl -sr` SHA after validating `code=0` plus a 64-hex digest on both sides; its four strict-grammar divergences remain separately asserted. BGP permits exactly two reset-failure errors and event permits exactly the `N=0` empty-tail correction. `run_ktrace_live.sh`, `run_control_live.sh`, and `run_sys.sh` were excluded as live-mutating; the 11 security suites ran separately and passed.
+- **Commit:** all required gates and the final staged-diff review are complete; the remediation and this report are ready for one release commit on `fix/security-audit-v2`.
+
+## Residual limits after remediation
+
+- No production daemon was restarted, no real installer upgrade was performed, and no live pf state, interface, route, service configuration, or router configuration was changed. F23 therefore has static/fixture verification, not a live broken-binary upgrade drill.
+- Isolated harnesses establish the behavior of the real production units under fixtures, record-only callbacks, and syscall interception. They do not prove every production-process interleaving or live-router consequence.
+- WireGuard still cannot compare PSK content through `wg(8)`; the remediation deliberately reapplies every PSK-bearing peer. `Verify` cannot prove secret equality.
+- The exact live BGP session state after a real reset failure remains untested. The source and mocked harness establish fail-closed transaction behavior only.
+- The authenticator gate targets generated conditional `jne` branches on the tested toolchain. It is not an unqualified proof of constant-time execution on every platform.
+- Net and rollback-index golden coverage remains limited by missing pre-v2 oracle material. Independent baseline differential evidence is retained, but missing golden cases are not counted as passes.
+- The 1 MiB load cap and 64-container parser limits are deliberate fail-closed compatibility changes, not claims that streaming SHA or unbounded safe parsing was implemented.
+- No live-system or service-control test was added merely to improve the appearance of coverage.

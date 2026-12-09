@@ -24,6 +24,41 @@ package body Omnid.Event is
    function Txt (U : US.Unbounded_String) return String
      renames US.To_String;
 
+   --  Entry-based mutual exclusion: the actual filesystem I/O remains
+   --  outside protected actions (and is therefore legal/blocking), while
+   --  every rotate+append sequence is serialized across daemon tasks.
+   protected Append_Lock is
+      entry Acquire;
+      procedure Release;
+   private
+      Busy : Boolean := False;
+   end Append_Lock;
+
+   protected body Append_Lock is
+      entry Acquire when not Busy is
+      begin
+         Busy := True;
+      end Acquire;
+      procedure Release is
+      begin
+         Busy := False;
+      end Release;
+   end Append_Lock;
+
+   protected Complaint_Lock is
+      procedure Claim (First : out Boolean);
+   private
+      Complained : Boolean := False;
+   end Complaint_Lock;
+
+   protected body Complaint_Lock is
+      procedure Claim (First : out Boolean) is
+      begin
+         First := not Complained;
+         Complained := True;
+      end Claim;
+   end Complaint_Lock;
+
    ----------------------------------------------------------------
    --  Sev (event.rs:52)
    ----------------------------------------------------------------
@@ -319,10 +354,10 @@ package body Omnid.Event is
    ----------------------------------------------------------------
    --  append_rotated (event.rs:130)
    ----------------------------------------------------------------
-   procedure Append_Rotated (Path : String;
-                              Line : String;
-                              Max  : Interfaces.Unsigned_64;
-                              Kep  : Interfaces.Unsigned_32)
+   procedure Append_Rotated_Unlocked (Path : String;
+                                      Line : String;
+                                      Max  : Interfaces.Unsigned_64;
+                                      Kep  : Interfaces.Unsigned_32)
    is
       use Ada.Directories;
 
@@ -416,6 +451,23 @@ package body Omnid.Event is
          end;
          Close (F);
       end;
+   end Append_Rotated_Unlocked;
+
+   procedure Append_Rotated (Path : String;
+                             Line : String;
+                             Max  : Interfaces.Unsigned_64;
+                             Kep  : Interfaces.Unsigned_32)
+   is
+   begin
+      Append_Lock.Acquire;
+      begin
+         Append_Rotated_Unlocked (Path, Line, Max, Kep);
+      exception
+         when others =>
+            Append_Lock.Release;
+            raise;
+      end;
+      Append_Lock.Release;
    end Append_Rotated;
 
    ----------------------------------------------------------------
@@ -560,8 +612,6 @@ package body Omnid.Event is
    ----------------------------------------------------------------
    --  emit (event.rs:102)
    ----------------------------------------------------------------
-   Complained : Boolean := False;
-
    procedure Emit (Ev  : String;
                    Msg : String;
                    Data : String;
@@ -585,12 +635,16 @@ package body Omnid.Event is
             --  best effort: complain once per process, retaining the
             --  filesystem exception needed to diagnose an observability
             --  failure without exposing event content.
-            if not Complained then
-               Complained := True;
-               Sys.Syslog (4, "event log append failed: "
-                 & Ada.Exceptions.Exception_Message (E)
-                 & " (further failures silent)");
-            end if;
+            declare
+               First : Boolean;
+            begin
+               Complaint_Lock.Claim (First);
+               if First then
+                  Sys.Syslog (4, "event log append failed: "
+                    & Ada.Exceptions.Exception_Message (E)
+                    & " (further failures silent)");
+               end if;
+            end;
       end;
       --  the syslog mirror: EV=<token> <msg> [k=v ...]
       declare
@@ -606,9 +660,8 @@ package body Omnid.Event is
    ----------------------------------------------------------------
    --  tail (event.rs:189)
    ----------------------------------------------------------------
-   function Tail (N      : Natural;
-                  Min    : Sev;
-                  Raw    : Boolean) return Tail_Result
+   function Tail_Unlocked
+     (N : Natural; Min : Sev; Raw : Boolean) return Tail_Result
    is
       use type Sev;
       Rr : constant Sys.Read_Result :=
@@ -617,6 +670,10 @@ package body Omnid.Event is
         (if Rr.Kind = Sys.Read_Ok then Txt (Rr.Content) else "");
       --  absent or non-regular (planted FIFO) reads as EMPTY
    begin
+      if N = 0 then
+         return (Ok => True, Err => US.Null_Unbounded_String,
+                 Lines => US.Null_Unbounded_String);
+      end if;
       if Rr.Kind /= Sys.Read_Ok then
          return (Ok => True, Err => US.Null_Unbounded_String,
                  Lines => US.Null_Unbounded_String);
@@ -627,11 +684,16 @@ package body Omnid.Event is
       declare
          Max_Lines_C : constant := 4096;
          Count : Natural := 0;
+         Stored : Natural := 0;
+         --  Ring of the newest retained lines.  Slot is derived from the
+         --  absolute sequence number, so Count may exceed the ring.
          Lines_A : array (1 .. Max_Lines_C) of US.Unbounded_String;
          Pos : Integer := Text'First;
          Out_Lines : array (1 .. Max_Lines_C)
            of US.Unbounded_String;
          Out_N : Natural := 0;
+         Wanted : constant Natural :=
+           (if N < Max_Lines_C then N else Max_Lines_C);
       begin
          while Pos <= Text'Last loop
             declare
@@ -652,17 +714,18 @@ package body Omnid.Event is
                      else Raw_L);
                begin
                   Count := Count + 1;
-                  if Count <= Max_Lines_C then
-                     Lines_A (Count) := +Core;
-                  end if;
+                  Lines_A ((Count - 1) mod Max_Lines_C + 1) := +Core;
                end;
                Pos := Endl + 1;
             end;
          end loop;
 
-         for K in reverse 1 .. Count loop
+         Stored := (if Count < Max_Lines_C then Count else Max_Lines_C);
+         for K in 1 .. Stored loop
             declare
-               L : constant String := Txt (Lines_A (K));
+               Seq : constant Natural := Count - K + 1;
+               Slot : constant Positive := (Seq - 1) mod Max_Lines_C + 1;
+               L : constant String := Txt (Lines_A (Slot));
                Trimmed : constant String := Trim_Ws (L);
             begin
                if Trimmed'Length = 0 then
@@ -712,7 +775,7 @@ package body Omnid.Event is
                         Out_Lines (Out_N) := S;
                      end;
                   end if;
-                  exit when Out_N >= N;
+                  exit when Out_N >= Wanted;
                end;
             end;
             <<Continue>>
@@ -734,6 +797,26 @@ package body Omnid.Event is
                     Lines => Acc);
          end;
       end;
+   end Tail_Unlocked;
+
+   function Tail (N : Natural; Min : Sev; Raw : Boolean) return Tail_Result
+   is
+      Result : Tail_Result;
+   begin
+      if N = 0 then
+         return (Ok => True, Err => US.Null_Unbounded_String,
+                 Lines => US.Null_Unbounded_String);
+      end if;
+      Append_Lock.Acquire;
+      begin
+         Result := Tail_Unlocked (N, Min, Raw);
+      exception
+         when others =>
+            Append_Lock.Release;
+            raise;
+      end;
+      Append_Lock.Release;
+      return Result;
    end Tail;
 
 

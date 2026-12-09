@@ -797,6 +797,28 @@ package body Omnid.Toml is
 
    The_Fail : Fail_T;
 
+   --  The parser's failure record is package-global for compatibility
+   --  with its pinned formatting code.  Serialize complete parse calls
+   --  until that state is moved into each invocation; concurrent callers
+   --  must never assign/format the same Fail_T or Unbounded_String.
+   protected Parse_Lock is
+      entry Acquire;
+      procedure Release;
+   private
+      Busy : Boolean := False;
+   end Parse_Lock;
+
+   protected body Parse_Lock is
+      entry Acquire when not Busy is
+      begin
+         Busy := True;
+      end Acquire;
+      procedure Release is
+      begin
+         Busy := False;
+      end Release;
+   end Parse_Lock;
+
    procedure Fail_At (Pos, Len : Natural; Msg : String) is
    begin
       The_Fail := (Pos, Len, US.To_Unbounded_String (Msg));
@@ -1580,14 +1602,15 @@ package body Omnid.Toml is
    end Normalize_Flt_Lex;
 
    --  Parse_Value: one TOML value at P; returns a fresh value.
-   function Parse_Value (S : String; P : in out Natural)
-     return Val_Ref;
+   function Parse_Value
+     (S : String; P : in out Natural; Depth : Natural) return Val_Ref;
 
    --  arrays: values, newlines, comments and trailing commas inside;
    --  "invalid array / expected `]`" at the offender (probe-pinned)
-   function Parse_Array (S : String; P : in out Natural) return Val_Ref is
+   function Parse_Array
+     (S : String; P : in out Natural; Depth : Natural) return Val_Ref is
       VStart : constant Natural := P;      --  the '['
-      V      : constant Val_Ref := New_Value (V_Arr, VStart, 1);
+      V      : Val_Ref := New_Value (V_Arr, VStart, 1);
    begin
       P := P + 1;   --  '['
       loop
@@ -1596,7 +1619,7 @@ package body Omnid.Toml is
          if P > S'Last then
             Fail_At (P, 1, "invalid array", "expected `]`");
          end if;
-         Val_Vecs.Append (V.Arr, Parse_Value (S, P));
+         Val_Vecs.Append (V.Arr, Parse_Value (S, P, Depth + 1));
          V.Len := P - VStart;
          Skip_WS_NL (S, P);
          if Cur (S, P) = ',' then
@@ -1610,6 +1633,10 @@ package body Omnid.Toml is
       P := P + 1;   --  the ']'
       V.Len := P - VStart;
       return V;
+   exception
+      when others =>
+         Free (V);
+         raise;
    end Parse_Array;
 
    --  the TOML type name in "attempted to extend non-table type (X)"
@@ -1628,9 +1655,10 @@ package body Omnid.Toml is
    --  inline table: entries separated by ','; NO trailing comma
    --  ("invalid inline table / expected `}`" AT the comma);
    --  the table value's span is the {} region (probe-pinned)
-   function Parse_Inline (S : String; P : in out Natural) return Val_Ref is
+   function Parse_Inline
+     (S : String; P : in out Natural; Depth : Natural) return Val_Ref is
       VStart : constant Natural := P;
-      V      : constant Val_Ref := New_Value (V_Tbl, VStart, 1);
+      V      : Val_Ref := New_Value (V_Tbl, VStart, 1);
    begin
       P := P + 1;   --  the '{'
       Skip_WS (S, P);
@@ -1645,12 +1673,12 @@ package body Omnid.Toml is
          end if;
          declare
             Path : Seg_Vecs.Vector;
-            Last : Val_Ref;
+            Last : Val_Ref := null;
          begin
             Scan_Key_Path (S, P, '=', Path);
             P := P + 1;   --  the '='
             Skip_WS (S, P);
-            Last := Parse_Value (S, P);
+            Last := Parse_Value (S, P, Depth + 1);
             --  dotted keys inside inline tables nest
             declare
                Node : Val_Ref := V;
@@ -1699,8 +1727,15 @@ package body Omnid.Toml is
                   end if;
                   Ent_Vecs.Append (Node.Tbl,
                           (Key => Last_Seg.Key, Ref => Last));
+                  Last := null;  -- ownership transferred to Node.Tbl
                end;
             end;
+         exception
+            when others =>
+               if Last /= null then
+                  Free (Last);
+               end if;
+               raise;
          end;
          Skip_WS (S, P);
          if Cur (S, P) = ',' then
@@ -1724,6 +1759,10 @@ package body Omnid.Toml is
       P := P + 1;   --  the '}'
       V.Len := P - VStart;
       return V;
+   exception
+      when others =>
+         Free (V);
+         raise;
    end Parse_Inline;
 
    --  numbers and dates
@@ -1941,14 +1980,17 @@ package body Omnid.Toml is
       end;
    end Parse_Number_Or_Date;
 
-   function Parse_Value (S : String; P : in out Natural)
-     return Val_Ref
+   function Parse_Value
+     (S : String; P : in out Natural; Depth : Natural) return Val_Ref
    is
       VStart : constant Natural := P;
       C      : constant Character := Cur (S, P);
       B      : US.Unbounded_String;
       V      : Val_Ref;
    begin
+      if (C = '[' or else C = '{') and then Depth >= 64 then
+         Fail_At (P, 1, "invalid nesting", "maximum depth 64 exceeded");
+      end if;
       case C is
          when '"' =>
             if P + 2 <= S'Last
@@ -1977,9 +2019,9 @@ package body Omnid.Toml is
             V.Str := B;
             return V;
          when '[' =>
-            return Parse_Array (S, P);
+            return Parse_Array (S, P, Depth);
          when '{' =>
-            return Parse_Inline (S, P);
+            return Parse_Inline (S, P, Depth);
          when 't' | 'f' =>
             if P + 3 <= S'Last and then S (P .. P + 3) = "true" then
                P := P + 4;
@@ -2299,7 +2341,7 @@ package body Omnid.Toml is
                   P := P + 1;   --  the '='
                   Skip_WS (S, P);
                   declare
-                     Val : constant Val_Ref := Parse_Value (S, P);
+                     Val : Val_Ref := Parse_Value (S, P, 0);
                      N : constant Natural := Natural (Seg_Vecs.Length (Path));
                   begin
                      if N = 0 then
@@ -2370,7 +2412,14 @@ package body Omnid.Toml is
                         end if;
                         Ent_Vecs.Append
                           (Node.Tbl, (Key => Seg.Key, Ref => Val));
+                        Val := null;  -- ownership transferred to Node.Tbl
                      end;
+                  exception
+                     when others =>
+                        if Val /= null then
+                           Free (Val);
+                        end if;
+                        raise;
                   end;
                   Expect_Eol (S, P);
                end;
@@ -3421,7 +3470,7 @@ package body Omnid.Toml is
    end Map_Config;
 
    --  ---------- Parse (the spec entry) ----------
-   function Parse (S : String) return Parse_Result_T is
+   function Parse_Unlocked (S : String) return Parse_Result_T is
       T : String (1 .. S'Length) := S;
       R : Val_Ref := New_Value (V_Tbl, 1, 1);
       C : Cfg.Config_T;
@@ -3460,6 +3509,23 @@ package body Omnid.Toml is
                   & Exception_Name (E) & ": "
                   & Exception_Message (E) & "]"));
          end;
+   end Parse_Unlocked;
+
+   function Parse (S : String) return Parse_Result_T is
+   begin
+      Parse_Lock.Acquire;
+      begin
+         declare
+            R : constant Parse_Result_T := Parse_Unlocked (S);
+         begin
+            Parse_Lock.Release;
+            return R;
+         end;
+      exception
+         when others =>
+            Parse_Lock.Release;
+            raise;
+      end;
    end Parse;
 
 end Omnid.Toml;

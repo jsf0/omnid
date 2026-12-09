@@ -12,6 +12,7 @@ prepare_artifact_path() {
 }
 
 cd "$(dirname "$0")"
+. ./install-tree.sh
 
 # wg(8) (wireguard-tools) is omnid's ONE package dependency: it is the
 # only file-based way to apply WireGuard private keys/PSKs (wg(8)
@@ -74,6 +75,22 @@ sh ada/build_release_r1.sh
 install -m 0755 ada/bin/omnidd-ada /usr/local/sbin/omnidd
 install -m 0755 ada/bin/omnid-ada  /usr/local/bin/omnid
 install -m 0755 ada/bin/omnid-control-ada /usr/local/sbin/omnid_control
+
+rollback_on_exit() {
+    _rc=$?
+    if [ "$_rc" != 0 ]; then
+        echo "ERROR: installation failed; restoring previous Ada binaries" >&2
+        [ ! -f /usr/local/sbin/omnidd.previous ] || \
+            install -m 0755 /usr/local/sbin/omnidd.previous /usr/local/sbin/omnidd
+        [ ! -f /usr/local/bin/omnid.previous ] || \
+            install -m 0755 /usr/local/bin/omnid.previous /usr/local/bin/omnid
+        [ ! -f /usr/local/sbin/omnid_control.previous ] || \
+            install -m 0755 /usr/local/sbin/omnid_control.previous /usr/local/sbin/omnid_control
+        rcctl restart omnid 2>/dev/null || true
+        rcctl restart omnid_control 2>/dev/null || true
+    fi
+}
+trap rollback_on_exit EXIT
 mkdir -p /var/omnid
 
 # W6.1: retire the old Rust rollback pair and the gNMI gateway from the
@@ -90,7 +107,19 @@ if ! id _omnid >/dev/null 2>&1; then
     useradd -c "omnid unprivileged child" -d /nonexistent -s /sbin/nologin _omnid
     echo "created _omnid user"
 fi
-chown -R _omnid:_omnid /var/omnid /etc/omnid 2>/dev/null || true
+# Stop every writer before validating or changing ownership. Never recurse
+# chown over the old child-writable tree: hardlinks would escape it.
+rcctl stop omnid_control 2>/dev/null || true
+rcctl stop omnid 2>/dev/null || true
+rebuild_child_tree /var/omnid _omnid:_omnid /tmp/omnid-install-var.check
+rebuild_child_tree /etc/omnid _omnid:_omnid /tmp/omnid-install-etc.check
+if [ -L /var/omnid-priv ]; then
+    echo "ERROR: /var/omnid-priv must not be a symlink."
+    exit 1
+fi
+mkdir -p /var/omnid-priv
+chown root:wheel /var/omnid-priv
+chmod 0700 /var/omnid-priv
 
 # v1.4.0/W5.3: authentication tokens are ROOT ownership islands, normalized
 # AFTER the recursive chown above.  The new control socket and token live in
@@ -222,7 +251,7 @@ chmod 0750 /var/omnid /var/omnid/artifacts /etc/omnid 2>/dev/null
 # preserved because rc loads /etc/pf.conf which follows the symlink.
 mkdir -p /var/omnid/artifacts
 for _seed_name in pf-boot.conf dhcpd.conf unbound.conf sysctl.conf \
-        dhcpleased.conf resolv.conf.seed bgpd.conf iked.conf; do
+        dhcpleased.conf resolv.conf.seed resolv.conf bgpd.conf iked.conf; do
     prepare_artifact_path "/var/omnid/artifacts/${_seed_name}"
 done
 if [ ! -f /var/omnid/artifacts/pf-boot.conf ]; then
@@ -416,10 +445,33 @@ fi
 
 rcctl enable omnid
 rcctl enable omnid_control
-rcctl restart omnid 2>/dev/null || true
+rcctl restart omnid
 # The control listener fails closed: a startup refusal must fail the install,
 # never be hidden behind a best-effort restart.
 rcctl restart omnid_control
+
+_ready=0
+_i=0
+while [ "$_i" -lt 40 ]; do
+    if rcctl check omnid >/dev/null 2>&1 \
+       && rcctl check omnid_control >/dev/null 2>&1 \
+       && [ -S /var/omnid/sock ] \
+       && [ -S /var/omnid-control/sock ] \
+       && timeout 15 /usr/local/bin/omnid status >/dev/null 2>&1 \
+       && timeout 15 python3 ada/tests/control_client.py \
+            /var/omnid-control/sock /var/omnid-control/token 0 status \
+            >/dev/null 2>&1; then
+        _ready=1
+        break
+    fi
+    sleep 0.25
+    _i=$((_i + 1))
+done
+if [ "$_ready" != 1 ]; then
+    echo "ERROR: post-install daemon/control health checks failed." >&2
+    exit 1
+fi
+trap '' EXIT
 echo "installed: all-Ada omnidd daemon + omnid client + omnid_control listener (W6.1; no Cargo/Rust/gNMI)"
 echo "rollback: previous Ada defaults at *.previous"
 echo "start with: omnid status"

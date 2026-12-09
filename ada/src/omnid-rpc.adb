@@ -105,7 +105,12 @@ package body Omnid.Rpc is
          Jx.Append (A, Jx.Jstrv (Omnid.Sys.String_Vectors.Element (C)));
          Omnid.Sys.String_Vectors.Next (C);
       end loop;
-      return Jx.To_Compact (A);
+      declare
+         Text : constant String := Jx.To_Compact (A);
+      begin
+         Jx.Free_Json (A);
+         return Text;
+      end;
    end String_Array;
 
    function U64_Json (N : Interfaces.Unsigned_64) return String is

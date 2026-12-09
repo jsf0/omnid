@@ -77,19 +77,36 @@ package body Omnid.Jsonx is
      (Kind => J_Obj, O => <>);
 
    procedure Append (A : in out Json_Value; V : Json_Value) is
-      Ref : constant Json_Ref := new Json_Value'(V);
    begin
       if A.Kind = J_Arr then
-         Json_Vectors.Append (A.A, Ref);
+         declare
+            Ref : constant Json_Ref := new Json_Value'(V);
+         begin
+            Json_Vectors.Append (A.A, Ref);
+         end;
       end if;
    end Append;
 
    procedure Set (O : in out Json_Value; Key : String;
-                 V : Json_Value) is
-      Ref : constant Json_Ref := new Json_Value'(V);
+                 V : Json_Value)
+   is
+      procedure Release is new Ada.Unchecked_Deallocation
+        (Json_Value, Json_Ref);
    begin
       if O.Kind = J_Obj then
-         Json_Object_Maps.Include (O.O, Key, Ref);
+         declare
+            Ref : constant Json_Ref := new Json_Value'(V);
+         begin
+            if Json_Object_Maps.Contains (O.O, Key) then
+               declare
+                  Old : Json_Ref := Json_Object_Maps.Element (O.O, Key);
+               begin
+                  Free_Json (Old.all);
+                  Release (Old);
+               end;
+            end if;
+            Json_Object_Maps.Include (O.O, Key, Ref);
+         end;
       end if;
    end Set;
 
@@ -278,14 +295,16 @@ package body Omnid.Jsonx is
    ----------------------------------------------------------------
    --  Parse
    ----------------------------------------------------------------
+   type Json_String_Ref is access all String;
+
    type P_State is record
-      S   : US.Unbounded_String;   --  the text
-      Pos : Natural := 0;           --  cursor (1-based index)
+      S   : Json_String_Ref := null;  -- one heap-owned input copy
+      Pos : Natural := 0;              -- cursor (1-based index)
       Bad : Boolean := False;
    end record;
 
    procedure Skip_WS (P : in out P_State) is
-      T : constant String := US.To_String (P.S);
+      T : String renames P.S.all;
    begin
       while P.Pos < T'Last
         and then (T (P.Pos + 1) = ' '
@@ -297,10 +316,10 @@ package body Omnid.Jsonx is
       end loop;
    end Skip_WS;
 
-   function Parse_One (P : in out P_State) return Json_Value;
+   function Parse_One (P : in out P_State; Depth : Natural) return Json_Value;
 
    function Hex4 (P : in out P_State) return Natural is
-      T : constant String := US.To_String (P.S);
+      T : String renames P.S.all;
       V : Natural := 0;
    begin
       if P.Pos + 4 > T'Last then
@@ -332,7 +351,7 @@ package body Omnid.Jsonx is
 
    function Parse_String_Body (P : in out P_State)
      return US.Unbounded_String is
-      T : constant String := US.To_String (P.S);
+      T : String renames P.S.all;
       Acc : US.Unbounded_String;
    begin
       --  cursor sits BEFORE the opening quote; advance INSIDE
@@ -418,7 +437,7 @@ package body Omnid.Jsonx is
      return Json_Value is
       use type Interfaces.Unsigned_64;
       use type Interfaces.Integer_64;
-      T       : constant String := US.To_String (P.S);
+      T       : String renames P.S.all;
       First   : constant Natural := P.Pos + 1;
       J       : Natural := First;
       Neg     : Boolean := False;
@@ -519,8 +538,17 @@ package body Omnid.Jsonx is
       end;
    end Parse_Number;
 
-   function Parse_One (P : in out P_State) return Json_Value is
-      T : constant String := US.To_String (P.S);
+   function Parse_Fail
+     (P : in out P_State; V : in out Json_Value) return Json_Value
+   is
+   begin
+      P.Bad := True;
+      Free_Json (V);
+      return Jnullv;
+   end Parse_Fail;
+
+   function Parse_One (P : in out P_State; Depth : Natural) return Json_Value is
+      T : String renames P.S.all;
    begin
       Skip_WS (P);
       if P.Pos >= T'Last then
@@ -530,49 +558,55 @@ package body Omnid.Jsonx is
       declare
          C : constant Character := T (P.Pos + 1);
       begin
+         if (C = '{' or else C = '[') and then Depth >= 64 then
+            P.Bad := True;
+            return Jnullv;
+         end if;
          if C = '{' then
             P.Pos := P.Pos + 1;
             declare
                O : Json_Value := Jobjv;
             begin
                Skip_WS (P);
-               if P.Pos < T'Last
-                 and then T (P.Pos + 1) = '}'
-               then
+               if P.Pos < T'Last and then T (P.Pos + 1) = '}' then
                   P.Pos := P.Pos + 1;
                   return O;
                end if;
                loop
                   Skip_WS (P);
-                  if P.Pos >= T'Last
-                    or else T (P.Pos + 1) /= '"'
-                  then
-                     P.Bad := True;
-                     return Jnullv;
+                  if P.Pos >= T'Last or else T (P.Pos + 1) /= '"' then
+                     return Parse_Fail (P, O);
                   end if;
                   declare
-                     K : constant US.Unbounded_String :=
-                       Parse_String_Body (P);
+                     K : constant US.Unbounded_String := Parse_String_Body (P);
                      V : Json_Value;
                   begin
+                     if P.Bad then
+                        return Parse_Fail (P, O);
+                     end if;
                      Skip_WS (P);
-                     if P.Pos >= T'Last
-                       or else T (P.Pos + 1) /= ':'
-                     then
-                        P.Bad := True;
-                        return Jnullv;
+                     if P.Pos >= T'Last or else T (P.Pos + 1) /= ':' then
+                        return Parse_Fail (P, O);
                      end if;
                      P.Pos := P.Pos + 1;
-                     V := Parse_One (P);
+                     V := Parse_One (P, Depth + 1);
                      if P.Bad then
-                        return Jnullv;
+                        Free_Json (V);
+                        return Parse_Fail (P, O);
                      end if;
-                     Set (O, US.To_String (K), V);
+                     declare
+                        Key : constant String := US.To_String (K);
+                     begin
+                        if Json_Object_Maps.Contains (O.O, Key) then
+                           Free_Json (V);
+                           return Parse_Fail (P, O);
+                        end if;
+                        Set (O, Key, V);
+                     end;
                   end;
                   Skip_WS (P);
                   if P.Pos >= T'Last then
-                     P.Bad := True;
-                     return Jnullv;
+                     return Parse_Fail (P, O);
                   end if;
                   if T (P.Pos + 1) = ',' then
                      P.Pos := P.Pos + 1;
@@ -580,8 +614,7 @@ package body Omnid.Jsonx is
                      P.Pos := P.Pos + 1;
                      return O;
                   else
-                     P.Bad := True;
-                     return Jnullv;
+                     return Parse_Fail (P, O);
                   end if;
                end loop;
             end;
@@ -591,25 +624,23 @@ package body Omnid.Jsonx is
                A : Json_Value := Jarrv;
             begin
                Skip_WS (P);
-               if P.Pos < T'Last
-                 and then T (P.Pos + 1) = ']'
-               then
+               if P.Pos < T'Last and then T (P.Pos + 1) = ']' then
                   P.Pos := P.Pos + 1;
                   return A;
                end if;
                loop
                   declare
-                     V : constant Json_Value := Parse_One (P);
+                     V : Json_Value := Parse_One (P, Depth + 1);
                   begin
                      if P.Bad then
-                        return Jnullv;
+                        Free_Json (V);
+                        return Parse_Fail (P, A);
                      end if;
                      Append (A, V);
                   end;
                   Skip_WS (P);
                   if P.Pos >= T'Last then
-                     P.Bad := True;
-                     return Jnullv;
+                     return Parse_Fail (P, A);
                   end if;
                   if T (P.Pos + 1) = ',' then
                      P.Pos := P.Pos + 1;
@@ -617,14 +648,12 @@ package body Omnid.Jsonx is
                      P.Pos := P.Pos + 1;
                      return A;
                   else
-                     P.Bad := True;
-                     return Jnullv;
+                     return Parse_Fail (P, A);
                   end if;
                end loop;
             end;
          elsif C = '"' then
-            return Jstrv
-              (US.To_String (Parse_String_Body (P)));
+            return Jstrv (US.To_String (Parse_String_Body (P)));
          elsif C = 't' then
             if P.Pos + 4 <= T'Last
               and then T (P.Pos + 1 .. P.Pos + 4) = "true"
@@ -662,24 +691,36 @@ package body Omnid.Jsonx is
    end Parse_One;
 
    function Parse_Ok (S : String) return Parse_Result is
+      procedure Free_Text is new Ada.Unchecked_Deallocation
+        (String, Json_String_Ref);
       P : P_State;
    begin
-      P.S := US.To_Unbounded_String (S);
-      --  Unbounded_String normalizes to a 1-based copy even when S is
-      --  a slice whose own 'First is greater than 1.
+      --  Exactly one 1-based input copy; every reader renames this string
+      --  rather than copying the whole document at each token.
+      P.S := new String(1 .. S'Length);
+      P.S.all := S;
       P.Pos := 0;
       declare
-         V : constant Json_Value := Parse_One (P);
+         V : Json_Value := Parse_One (P, 0);
       begin
          if P.Bad then
+            Free_Json (V);
+            Free_Text (P.S);
             return (Ok => False, Value => Jnullv);
          end if;
          Skip_WS (P);
-         --  trailing garbage => not well-formed
-         if P.Pos < US.Length (P.S) then
+         if P.Pos < P.S.all'Length then
+            Free_Json (V);
+            Free_Text (P.S);
             return (Ok => False, Value => Jnullv);
          end if;
+         Free_Text (P.S);
          return (Ok => True, Value => V);
+      exception
+         when others =>
+            Free_Json (V);
+            Free_Text (P.S);
+            raise;
       end;
    end Parse_Ok;
 

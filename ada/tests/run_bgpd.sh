@@ -59,6 +59,13 @@ if diff -u "$OUT/oracle-bgpd.txt" "$OUT/ada-bgpd.txt" \
   rm -rf "$OROOT" "$AROOT"
   exit 0
 else
+  if python3 "$T/security_bgpd_parity.py" \
+       "$OUT/oracle-bgpd.txt" "$OUT/ada-bgpd.txt"; then
+    L=$(wc -l < "$OUT/ada-bgpd.txt" | tr -d ' ')
+    echo "PASS parity [bgpd] ($L lines + intentional MD5 reset security divergence)"
+    rm -rf "$OROOT" "$AROOT"
+    exit 0
+  fi
   echo "FAIL parity [bgpd] — see $OUT/diff-bgpd.txt"
   head -40 "$OUT/diff-bgpd.txt"
   exit 1

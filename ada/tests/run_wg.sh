@@ -102,6 +102,13 @@ if diff -u "$OUT/oracle-wg.txt" "$OUT/ada-wg.txt" \
   rm -rf "$OROOT" "$AROOT"
   exit 0
 else
+  if python3 "$T/security_wg_parity.py" \
+       "$OUT/oracle-wg.txt" "$OUT/ada-wg.txt" "$OUT/diff-wg.txt"; then
+    L=$(wc -l < "$OUT/ada-wg.txt" | tr -d ' ')
+    echo "PASS parity [wg] ($L lines + intentional PSK-reapply security divergence)"
+    rm -rf "$OROOT" "$AROOT"
+    exit 0
+  fi
   echo "FAIL parity [wg] — see $OUT/diff-wg.txt"
   head -60 "$OUT/diff-wg.txt"
   exit 1

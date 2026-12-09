@@ -1083,9 +1083,14 @@ package body Omnid.Wg is
                  US.To_String (Peer.Public_Key);
                Found : constant Boolean :=
                  Live.St.Peers.Contains (Pub);
+               --  wg(8) reports PSK presence, not its value.  Conservatively
+               --  reapply every PSK-bearing peer so embedded and file-based
+               --  rotations always reach the kernel; Verify still documents
+               --  that live secret equality cannot be observed.
                Matched : constant Boolean :=
                  Found and then Peer_Matches
-                   (Live.St.Peers.Element (Pub), PR.Plan);
+                   (Live.St.Peers.Element (Pub), PR.Plan)
+                   and then not PR.Plan.PsK_Present;
             begin
                if Matched and then not Hostname_Ep then
                   null;   --  continue: nothing to do

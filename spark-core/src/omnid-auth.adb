@@ -22,7 +22,7 @@ package body Omnid.Auth with SPARK_Mode is
       X := Ldiff;
       D := Natural (Ldiff);
       for J in 1 .. Max_Token_Length loop
-         pragma Loop_Invariant (D <= J);
+         pragma Loop_Invariant (D <= 255);
          pragma Loop_Invariant ((X = 0) = (D = 0));
          pragma Loop_Invariant
            ((D = 0)
@@ -33,9 +33,9 @@ package body Omnid.Auth with SPARK_Mode is
            or (Byte (Character'Pos (A.Bytes (J)))
                xor Byte (Character'Pos (B.Bytes (J))))
            or Ldiff;
-         if A.Bytes (J) /= B.Bytes (J) or else A.Len /= B.Len then
-            D := D + 1;
-         end if;
+         --  Ghost copy for the prover: numeric conversion only, with no
+         --  token-dependent branch in the emitted comparison loop.
+         D := Natural (X);
       end loop;
       return X = 0;
    end Ct_Equal;

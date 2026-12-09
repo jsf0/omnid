@@ -109,15 +109,18 @@ package body Omnid.Txn is
       return "t" & Buf;
    end New_Txn_Id;
 
-   --  sha256 text over the PROVED core; "" on the recorded size
-   --  bound (unreachable for config blobs)
+   --  sha256 text over the PROVED core.  Never encode hash failure as
+   --  an ordinary string: two failures are not the same blob identity.
+   Hash_Unavailable : exception;
+   Pending_Clear_Failed : exception;
+
    function Sha (Text : String) return String is
       R : constant Sys.Hash_Result := Sys.Sha256_Hex (Text);
    begin
       if R.Ok then
          return R.Hex;
       end if;
-      return "";
+      raise Hash_Unavailable with "blob exceeds the 1 MiB SHA input bound";
    end Sha;
 
    --  store read collapse: the store.rs read_candidate/
@@ -857,10 +860,6 @@ package body Omnid.Txn is
             Set_Str (Dv, "state_hash", Txt (D.Post_Hash));
             Jx.Set (Dv, "duration_s",
               Jx.Jfloat_Img (F1 (Dur_S)));
-            Ev.Emit ("COMMIT_OK",
-              "commit seq " & U64_Img (D.Seq)
-              & " applied and verified in " & F1 (Dur_S) & "s",
-              Jx.To_Compact (Dv), Ev.Note);
             if Confirm_Present then
                declare
                   P : constant St.Pending_T :=
@@ -871,12 +870,37 @@ package body Omnid.Txn is
                        (if Old.Ok then Old.Text else +""),
                      Ts              => Sys.Now);
                begin
-                  if not St.Write_Pending (S, P).Ok then
-                     Res := Errv_Json
-                       ("store",
-                        Txt (St.Write_Pending (S, P).Err));
-                     return;
-                  end if;
+                  declare
+                     W : constant Sys.Op_Status := St.Write_Pending (S, P);
+                  begin
+                     if not W.Ok then
+                        declare
+                           Rungs : Rung_Vectors.Vector;
+                           Rb : Revert_R;
+                        begin
+                           if Old.Ok and then Txt (Old.Text) /= "" then
+                              Rung_Vectors.Append (Rungs,
+                                (Desired => Old.Text,
+                                 Old => Cand.Text,
+                                 Expect_Present => False,
+                                 Expect => +"",
+                                 Labelv => +"previous"));
+                           end if;
+                           Rb := Revert_Ladder
+                             (S, Ops, Rungs, "pending timer persistence failed");
+                           Res := Errv_Json
+                             ("store", Txt (W.Err)
+                              & "; automatic revert: " & Txt (Rb.Detail));
+                           return;
+                        end;
+                     end if;
+                  end;
+                  --  COMMIT_OK is emitted only after the requested
+                  --  commit-confirm timer is durably armed.
+                  Ev.Emit ("COMMIT_OK",
+                    "commit seq " & U64_Img (D.Seq)
+                    & " applied and verified in " & F1 (Dur_S) & "s",
+                    Jx.To_Compact (Dv), Ev.Note);
                   declare
                      Dv2 : Jx.Json_Value := Jx.Jobjv;
                   begin
@@ -899,11 +923,18 @@ package body Omnid.Txn is
                   Set_Int (O, "confirm_secs", Confirm_Secs);
                end;
             else
-               if not St.Clear_Pending (S).Ok then
-                  Res := Errv_Json
-                    ("store", Txt (St.Clear_Pending (S).Err));
-                  return;
-               end if;
+               declare
+                  W : constant Sys.Op_Status := St.Clear_Pending (S);
+               begin
+                  if not W.Ok then
+                     Res := Errv_Json ("store", Txt (W.Err));
+                     return;
+                  end if;
+               end;
+               Ev.Emit ("COMMIT_OK",
+                 "commit seq " & U64_Img (D.Seq)
+                 & " applied and verified in " & F1 (Dur_S) & "s",
+                 Jx.To_Compact (Dv), Ev.Note);
                Set_Bool (O, "ok", True);
                Set_Int (O, "seq", D.Seq);
                Set_Str (O, "txn_id", Txt (D.Txn_Id));
@@ -938,11 +969,14 @@ package body Omnid.Txn is
               ("confirm", "no pending commit-confirm");
             return;
          end if;
-         if not St.Clear_Pending (S).Ok then
-            Res := Errv_Json
-              ("store", Txt (St.Clear_Pending (S).Err));
-            return;
-         end if;
+         declare
+            W : constant Sys.Op_Status := St.Clear_Pending (S);
+         begin
+            if not W.Ok then
+               Res := Errv_Json ("store", Txt (W.Err));
+               return;
+            end if;
+         end;
          declare
             Dv : Jx.Json_Value := Jx.Jobjv;
          begin
@@ -999,7 +1033,7 @@ package body Omnid.Txn is
          if D.Ok then
             begin
                if not St.Clear_Pending (S).Ok then
-                  null;
+                  raise Pending_Clear_Failed with "pending clear failed";
                end if;
             end;
             declare
@@ -1045,7 +1079,7 @@ package body Omnid.Txn is
                   "rollback of pending commit failed");
                begin
                   if not St.Clear_Pending (S).Ok then
-                     null;
+                     raise Pending_Clear_Failed with "pending clear failed";
                   end if;
                end;
                declare
@@ -1140,7 +1174,7 @@ package body Omnid.Txn is
                   if D.Ok then
                      begin
                         if not St.Clear_Pending (S).Ok then
-                           null;
+                           raise Pending_Clear_Failed with "pending clear failed";
                         end if;
                      end;
                      declare
@@ -1263,7 +1297,7 @@ package body Omnid.Txn is
          if D.Ok then
             begin
                if not St.Clear_Pending (S).Ok then
-                  null;
+                  raise Pending_Clear_Failed with "pending clear failed";
                end if;
             end;
             declare
@@ -1310,7 +1344,7 @@ package body Omnid.Txn is
                --  pending so it never re-fires every tick
                begin
                   if not St.Clear_Pending (S).Ok then
-                     null;
+                     raise Pending_Clear_Failed with "pending clear failed";
                   end if;
                end;
                declare
@@ -2305,13 +2339,17 @@ package body Omnid.Txn is
       return Res;
    end Quarantine_Canonical;
 
-   function Load
+   function Load_Unlocked
      (S : St.Store_T; Content : String) return Jx.Json_Value is
       O : Jx.Json_Value := Jx.Jobjv;
    begin
       if Content'Length = 0 then
          return Errv_Json
            ("load", "no config content provided");
+      end if;
+      if Content'Length > Sys.Max_Hash_Input then
+         return Errv_Json
+           ("load", "config exceeds the 1 MiB blob identity bound");
       end if;
       declare
          P : constant Parse_Cfg_R := Parse_Cfg (Content);
@@ -2329,6 +2367,21 @@ package body Omnid.Txn is
            "omnid commit to apply (or omnid diff to review)");
          return O;
       end;
+   end Load_Unlocked;
+
+   function Load
+     (S : St.Store_T; Content : String) return Jx.Json_Value is
+      Res : Jx.Json_Value := Jx.Jobjv;
+      procedure Locked is
+      begin
+         Res := Load_Unlocked (S, Content);
+      end Locked;
+      R : constant Sys.Op_Status := St.With_Lock (S, Locked'Access);
+   begin
+      if not R.Ok then
+         return Errv_Json ("lock", Txt (R.Err));
+      end if;
+      return Res;
    end Load;
 
    ----------------------------------------------------------------

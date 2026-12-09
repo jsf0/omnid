@@ -747,9 +747,8 @@ package body Omnid.Bgpd is
                         end if;
                      end;
                      --  v0.11.1: `tcp md5sig` changes only take
-                     --  effect at session reset — reset the
-                     --  affected peers via bgpctl.  Best-effort:
-                     --  failures are logged, never fatal.
+                     --  effect at session reset.  A failed reset is
+                     --  fatal to Apply so the commit cannot claim convergence.
                      declare
                         Peers : constant Cfg.Str_Vector.Vector :=
                           Changed_Md5_Peers
@@ -765,10 +764,10 @@ package body Omnid.Bgpd is
                                 Neighbor_Reset (Peer);
                            begin
                               if not RR.Ok then
-                                 Sys.Syslog (4,
-                                   "bgpd: md5 changed for " & Peer
-                                   & " but session reset failed: "
-                                   & US.To_String (RR.Rpc));
+                                 return Err
+                                   ("bgpd: md5 changed for " & Peer
+                                    & " but session reset failed: "
+                                    & US.To_String (RR.Rpc));
                               elsif RR.Code = 0 then
                                  Sys.Syslog (5,
                                    "bgpd: md5 changed for " & Peer
@@ -784,14 +783,11 @@ package body Omnid.Bgpd is
                                          +Trim_Ws
                                            (US.To_String (RR.Outp));
                                     end if;
-                                    Sys.Syslog (4,
-                                      "bgpd: md5 changed for "
-                                      & Peer
-                                      & " but session reset failed "
-                                      & "(exit "
-                                      & Img (RR.Code) & ": "
-                                      & US.To_String (Detail)
-                                      & ")");
+                                    return Err
+                                      ("bgpd: md5 changed for " & Peer
+                                       & " but session reset failed (exit "
+                                       & Img (RR.Code) & ": "
+                                       & US.To_String (Detail) & ")");
                                  end;
                               end if;
                            end;

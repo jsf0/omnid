@@ -295,7 +295,7 @@ package body Omnid.Privsep is
             then
                return False;
             end if;
-            if R.Has_Psk and then not Valid_Path (U (R.Psk_Path))
+            if R.Has_Psk and then not Valid_Regfile (U (R.Psk_Path))
             then
                return False;
             end if;
@@ -667,6 +667,18 @@ package body Omnid.Privsep is
       end if;
    end Run_Rsp;
 
+   function Stage_Error (S : Sys.Stage_Result) return Rsp_T is
+   begin
+      return Rsp_T'(Kind => Rsp_Error, Detail => S.Err, others => <>);
+   end Stage_Error;
+
+   procedure Cleanup_Stage (S : Sys.Stage_Result) is
+   begin
+      if S.Ok then
+         Csys.C_Unlink (IC.To_C (U (S.Path)));
+      end if;
+   end Cleanup_Stage;
+
    function Stop_Service (Name : String) return Rsp_T is
       Args : String_Vector;
       Rr   : Sys.Run_Result;
@@ -761,31 +773,53 @@ package body Omnid.Privsep is
             return Rsp_T'(Kind => Rsp_Ok, others => <>);
 
          when Rq_PfValidate =>
-            Args.Append ("-n");
-            Args.Append ("-f");
-            Args.Append (U (R.Path));
-            return Run_Rsp (PFCTL, Args);
+            declare
+               S : constant Sys.Stage_Result :=
+                 Sys.Stage_Privileged (U (R.Path), "pf.conf", 4 * 1024 * 1024);
+            begin
+               if not S.Ok then
+                  return Stage_Error (S);
+               end if;
+               Args.Append ("-n");
+               Args.Append ("-f");
+               Args.Append (U (S.Path));
+               declare
+                  Result : constant Rsp_T := Run_Rsp (PFCTL, Args);
+               begin
+                  Cleanup_Stage (S);
+                  return Result;
+               end;
+            end;
          when Rq_PfLoad =>
             --  load, then best-effort enable ("already enabled" is
             --  a nonzero exit and fine)
-            Args.Append ("-f");
-            Args.Append (U (R.Path));
             declare
-               First : constant Rsp_T := Run_Rsp (PFCTL, Args);
-               Eargs : String_Vector;
+               S : constant Sys.Stage_Result :=
+                 Sys.Stage_Privileged (U (R.Path), "pf.conf", 4 * 1024 * 1024);
             begin
-               if First.Kind = Rsp_Output and then First.Code = 0
-               then
-                  Eargs.Append ("-e");
-                  declare
-                     Ign : constant Sys.Run_Result :=
-                       Sys.Run (PFCTL, Eargs);
-                     pragma Unreferenced (Ign);
-                  begin
-                     null;
-                  end;
+               if not S.Ok then
+                  return Stage_Error (S);
                end if;
-               return First;
+               Args.Append ("-f");
+               Args.Append (U (S.Path));
+               declare
+                  First : constant Rsp_T := Run_Rsp (PFCTL, Args);
+                  Eargs : String_Vector;
+               begin
+                  Cleanup_Stage (S);
+                  if First.Kind = Rsp_Output and then First.Code = 0
+                  then
+                     Eargs.Append ("-e");
+                     declare
+                        Ign : constant Sys.Run_Result :=
+                          Sys.Run (PFCTL, Eargs);
+                        pragma Unreferenced (Ign);
+                     begin
+                        null;
+                     end;
+                  end if;
+                  return First;
+               end;
             end;
          when Rq_PfRules =>
             Args.Append ("-sr");
@@ -860,11 +894,24 @@ package body Omnid.Privsep is
                Route_Argv ("delete", U (R.Addr), "", False, False));
 
          when Rq_WgSetKey =>
-            Args.Append ("set");
-            Args.Append (U (R.Iface));
-            Args.Append ("private-key");
-            Args.Append (U (R.Path));
-            return Run_Rsp (Sys.WG, Args);
+            declare
+               S : constant Sys.Stage_Result :=
+                 Sys.Stage_Privileged (U (R.Path), "wg-private.key", 4096);
+            begin
+               if not S.Ok then
+                  return Stage_Error (S);
+               end if;
+               Args.Append ("set");
+               Args.Append (U (R.Iface));
+               Args.Append ("private-key");
+               Args.Append (U (S.Path));
+               declare
+                  Result : constant Rsp_T := Run_Rsp (Sys.WG, Args);
+               begin
+                  Cleanup_Stage (S);
+                  return Result;
+               end;
+            end;
          when Rq_WgSetPort =>
             Args.Append ("set");
             Args.Append (U (R.Iface));
@@ -872,6 +919,27 @@ package body Omnid.Privsep is
             Args.Append (Dec (R.Port));
             return Run_Rsp (Sys.WG, Args);
          when Rq_WgSetPeer =>
+            if R.Has_Psk then
+               declare
+                  S : constant Sys.Stage_Result :=
+                    Sys.Stage_Privileged (U (R.Psk_Path), "wg-peer.psk", 4096);
+               begin
+                  if not S.Ok then
+                     return Stage_Error (S);
+                  end if;
+                  declare
+                     Result : constant Rsp_T := Run_Rsp
+                       (Sys.WG,
+                        Wg_Set_Peer_Argv
+                          (U (R.Iface), U (R.Peer), U (S.Path),
+                           R.Has_Psk, U (R.Ep_Host), R.Port, R.Has_Endpoint,
+                           R.Aips, R.Pka, R.Has_Pka));
+                  begin
+                     Cleanup_Stage (S);
+                     return Result;
+                  end;
+               end;
+            end if;
             return Run_Rsp
               (Sys.WG,
                Wg_Set_Peer_Argv
@@ -894,10 +962,23 @@ package body Omnid.Privsep is
             return Run_Rsp (IFCONFIG, Args);
 
          when Rq_DhcpdTest =>
-            Args.Append ("-n");
-            Args.Append ("-c");
-            Args.Append (U (R.Path));
-            return Run_Rsp (DHCPD, Args);
+            declare
+               S : constant Sys.Stage_Result :=
+                 Sys.Stage_Privileged (U (R.Path), "dhcpd.conf", 4 * 1024 * 1024);
+            begin
+               if not S.Ok then
+                  return Stage_Error (S);
+               end if;
+               Args.Append ("-n");
+               Args.Append ("-c");
+               Args.Append (U (S.Path));
+               declare
+                  Result : constant Rsp_T := Run_Rsp (DHCPD, Args);
+               begin
+                  Cleanup_Stage (S);
+                  return Result;
+               end;
+            end;
          when Rq_DhcpdRunning =>
             Args.Append ("-x");
             Args.Append ("dhcpd");
@@ -910,8 +991,21 @@ package body Omnid.Privsep is
             return Run_Rsp (DHCPD, R.Ifaces);
 
          when Rq_UnboundTest =>
-            Args.Append (U (R.Path));
-            return Run_Rsp (UNBOUNDCHECKCONF, Args);
+            declare
+               S : constant Sys.Stage_Result :=
+                 Sys.Stage_Privileged (U (R.Path), "unbound.conf", 4 * 1024 * 1024);
+            begin
+               if not S.Ok then
+                  return Stage_Error (S);
+               end if;
+               Args.Append (U (S.Path));
+               declare
+                  Result : constant Rsp_T := Run_Rsp (UNBOUNDCHECKCONF, Args);
+               begin
+                  Cleanup_Stage (S);
+                  return Result;
+               end;
+            end;
          when Rq_UnboundRunning =>
             Args.Append ("-x");
             Args.Append ("unbound");
@@ -936,10 +1030,23 @@ package body Omnid.Privsep is
                   Detail => +"bgpd: /var/bgpd is missing",
                   others => <>);
             end if;
-            Args.Append ("-n");
-            Args.Append ("-f");
-            Args.Append (U (R.Path));
-            return Run_Rsp (BGPD, Args);
+            declare
+               S : constant Sys.Stage_Result :=
+                 Sys.Stage_Privileged (U (R.Path), "bgpd.conf", 4 * 1024 * 1024);
+            begin
+               if not S.Ok then
+                  return Stage_Error (S);
+               end if;
+               Args.Append ("-n");
+               Args.Append ("-f");
+               Args.Append (U (S.Path));
+               declare
+                  Result : constant Rsp_T := Run_Rsp (BGPD, Args);
+               begin
+                  Cleanup_Stage (S);
+                  return Result;
+               end;
+            end;
          when Rq_BgpdRunning =>
             Args.Append ("-x");
             Args.Append ("bgpd");
@@ -1023,7 +1130,7 @@ package body Omnid.Privsep is
          when Rq_IfWlanApply =>
             --  audit v0.9.1 M-1: capped read — never allocate
             --  unbounded for a child-supplied file
-            Rd := Sys.Read_File_Capped (U (R.Path), 64 * 1024);
+            Rd := Sys.Read_Privileged_Capped (U (R.Path), 64 * 1024, False);
             if Rd.Kind /= Sys.Read_Ok then
                return Rsp_T'
                  (Kind   => Rsp_Error,
@@ -1050,7 +1157,7 @@ package body Omnid.Privsep is
 
          when Rq_ResolvDeploy =>
             --  capped read, then the in-place write
-            Rd := Sys.Read_File_Capped (U (R.Path), 64 * 1024);
+            Rd := Sys.Read_Privileged_Capped (U (R.Path), 64 * 1024, False);
             if Rd.Kind /= Sys.Read_Ok then
                return Rsp_T'
                  (Kind   => Rsp_Error,

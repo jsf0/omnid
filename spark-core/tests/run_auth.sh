@@ -64,4 +64,5 @@ while [ $i -lt 10 ]; do
 done
 
 echo "cteq differential: $PASS pass, $FAIL fail"
+sh tests/run_auth_machinecode.sh
 [ "$FAIL" -eq 0 ]

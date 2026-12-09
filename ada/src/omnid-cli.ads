@@ -5,6 +5,7 @@ with Ada.Containers.Indefinite_Ordered_Maps;
 with Ada.Strings.Unbounded;
 with Interfaces;
 with Omnid.Jsonx;
+with Omnid.Sys;
 
 package Omnid.Cli is
    package US renames Ada.Strings.Unbounded;
@@ -54,5 +55,6 @@ private
      (Key_Type => String, Element_Type => Boolean);
    type Log_Follow_State is record
       Seen : Seen_Maps.Map;
+      Order : Sys.String_Vector;
    end record;
 end Omnid.Cli;

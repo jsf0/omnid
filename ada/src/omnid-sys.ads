@@ -35,9 +35,10 @@ package Omnid.Sys is
    PFCTL             : constant String := "/sbin/pfctl";
    SYSCTL            : constant String := "/sbin/sysctl";
    WG                : constant String := "/usr/local/bin/wg";
+   PRIV_STAGE_DIR    : constant String := "/var/omnid-priv";
    IKED_ARTIFACT     : constant String := "/var/omnid/artifacts/iked.conf";
    IKED_VALIDATE_TMP : constant String :=
-     "/var/omnid/tmp/iked-validate.conf";
+     "/var/omnid-priv/iked-validate.conf";
 
    --  mirrors Omnid.Sha256.Max_Hash_Input (the recorded bound)
    Max_Hash_Input : constant := 2**20;
@@ -63,6 +64,9 @@ package Omnid.Sys is
    end record;
 
    function Run (Cmd : String; Args : String_Vector) return Run_Result;
+   function Run_With_Limits
+     (Cmd : String; Args : String_Vector;
+      Timeout_Ms, Output_Cap : Interfaces.Unsigned_64) return Run_Result;
 
    ----------------------------------------------------------------
    --  hashing (sys.rs:41 sha256_hex) — PROVED core underneath
@@ -132,6 +136,14 @@ package Omnid.Sys is
 
    function Read_Regfile (Path : String) return Read_Result;
 
+   --  Privileged source-file read: anchored openat traversal rejects
+   --  symlink components, then fstat on the opened inode enforces
+   --  regular/single-link and a hard byte cap. Root_Secret additionally
+   --  requires uid 0 and mode 0600.
+   function Read_Privileged_Capped
+     (Path : String; Cap : Interfaces.Unsigned_64;
+      Root_Secret : Boolean) return Read_Result;
+
    function Read_File_Or_Default (Path : String) return US.Unbounded_String;
 
    --  UTF-8 validation shared with CLI secret stdin (read_to_string
@@ -153,6 +165,20 @@ package Omnid.Sys is
      (Path    : String;
       Content : String;
       Mode    : Interfaces.C.unsigned) return Op_Status;
+
+   type Stage_Result is record
+      Ok   : Boolean := False;
+      Path : US.Unbounded_String;
+      Err  : US.Unbounded_String;
+   end record;
+
+   --  Stage a validated source file in a root-owned 0700 directory. The
+   --  _At form supports isolated fixtures; production uses PRIV_STAGE_DIR.
+   function Stage_Privileged_At
+     (Path, Stage_Dir, Leaf : String;
+      Cap : Interfaces.Unsigned_64) return Stage_Result;
+   function Stage_Privileged
+     (Path, Leaf : String; Cap : Interfaces.Unsigned_64) return Stage_Result;
 
    ----------------------------------------------------------------
    --  syslog (sys.rs:335, the OpenBSD branch)

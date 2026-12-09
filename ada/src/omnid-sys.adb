@@ -273,18 +273,19 @@ package body Omnid.Sys is
    --  W4.6 adapter ever needs megabyte captures.
    ----------------------------------------------------------------
 
-   procedure Drain (Fd : IC.int; Into : out US.Unbounded_String) is
-      Buf : String (1 .. 4096);
-      N   : IC.long;
+   function Monotonic_Ms return Interfaces.Unsigned_64 is
+      T : Csys.Timespec_T;
    begin
-      loop
-         N := Csys.C_Read (Fd, Buf'Address, Buf'Length);
-         exit when N <= 0;
-         US.Append (Into, Buf (1 .. Integer (N)));
-      end loop;
-   end Drain;
+      if Csys.C_Clock_Gettime (Csys.Clock_Monotonic, T) /= 0 then
+         return 0;
+      end if;
+      return Interfaces.Unsigned_64 (T.Sec) * 1000
+        + Interfaces.Unsigned_64 (T.Nsec) / 1_000_000;
+   end Monotonic_Ms;
 
-   function Run (Cmd : String; Args : String_Vector) return Run_Result is
+   function Run_With_Limits
+     (Cmd : String; Args : String_Vector;
+      Timeout_Ms, Output_Cap : Interfaces.Unsigned_64) return Run_Result is
       Out_Fds, Err_Fds, Sync_Fds : Csys.Fd_Pair_T;
       Pid : IC.int;
    begin
@@ -316,8 +317,19 @@ package body Omnid.Sys is
 
       Pid := Csys.C_Fork;
       if Pid < 0 then
+         Csys.C_Close (Out_Fds (0));
+         Csys.C_Close (Out_Fds (1));
+         Csys.C_Close (Err_Fds (0));
+         Csys.C_Close (Err_Fds (1));
+         Csys.C_Close (Sync_Fds (0));
+         Csys.C_Close (Sync_Fds (1));
          return Run_Result'(False, +("exec " & Cmd & ": fork failed"));
       elsif Pid = 0 then
+         --  child: a dedicated process group lets deadline cleanup kill
+         --  both the helper and any descendants retaining its pipes.
+         if Csys.C_Setpgid (0, 0) /= 0 then
+            Csys.C_Exit (126);
+         end if;
          --  child: no stdio, just the raw descriptor dance
          Csys.C_Close (Out_Fds (0));
          Csys.C_Close (Err_Fds (0));
@@ -364,55 +376,139 @@ package body Omnid.Sys is
             return Run_Result'(False, +("unreachable"));   --  flow
          end;
       else
-         --  parent
+         --  Establish the group in the parent too, closing the race where
+         --  a deadline fires before the child's own setpgid executes.
+         if Csys.C_Setpgid (Pid, Pid) /= 0 then
+            null;  -- child may already have exec'd after setting its group
+         end if;
+         --  parent: poll both streams plus the exec sync channel, cap
+         --  output, and reap without ever entering an unbounded wait.
          Csys.C_Close (Out_Fds (1));
          Csys.C_Close (Err_Fds (1));
          Csys.C_Close (Sync_Fds (1));
          declare
-            Ebuf : String (1 .. 1);
-            N    : IC.long;
+            type Poll_Array is array (Natural range 0 .. 2)
+              of aliased Csys.Pollfd_T;
+            pragma Convention (C, Poll_Array);
+            use type IC.short;
+            Fds : Poll_Array;
+            Open : array (Natural range 0 .. 2) of Boolean := (others => True);
+            Buf : String (1 .. 4096);
+            N : IC.long;
+            Rc, W : IC.int;
             Stdout_B, Stderr_B : US.Unbounded_String;
             Status : IC.int := 0;
-            Code   : Integer;
+            Code : Integer;
+            Reaped : Boolean := False;
+            Started : constant Interfaces.Unsigned_64 := Monotonic_Ms;
+            Failed : US.Unbounded_String;
          begin
-            loop
-               N := Csys.C_Read (Sync_Fds (0), Ebuf'Address, 1);
-               exit when N <= 0;   --  EOF: exec succeeded (CLOEXEC fired)
-               --  exec failed: drain, reap, Err (std's error path)
-               Drain (Out_Fds (0), Stdout_B);
-               Drain (Err_Fds (0), Stderr_B);
-               Csys.C_Close (Out_Fds (0));
-               Csys.C_Close (Err_Fds (0));
-               Csys.C_Close (Sync_Fds (0));
+            Fds (0).Fd := Out_Fds (0);
+            Fds (1).Fd := Err_Fds (0);
+            Fds (2).Fd := Sync_Fds (0);
+            while not Reaped or else Open (0) or else Open (1) or else Open (2) loop
+               if Monotonic_Ms - Started >= Timeout_Ms then
+                  Failed := +("exec " & Cmd & ": timed out");
+                  exit;
+               end if;
+               for I in 0 .. 2 loop
+                  Fds (I).Events := (if Open (I) then Csys.Poll_In else 0);
+                  Fds (I).Revents := 0;
+               end loop;
+               if Open (0) or else Open (1) or else Open (2) then
+                  Rc := Csys.C_Poll (Fds (0)'Address, 3, 100);
+               else
+                  Rc := 0;
+                  delay 0.05;
+               end if;
+               if Rc < 0 then
+                  Failed := +("exec " & Cmd & ": poll failed");
+                  exit;
+               end if;
+               if Rc > 0 then
+                  for I in 0 .. 2 loop
+                     if Open (I) and then Fds (I).Revents /= 0 then
+                        N := Csys.C_Read (Fds (I).Fd, Buf'Address, Buf'Length);
+                        if N > 0 then
+                           if I = 2 then
+                              Failed := +("exec " & Cmd & ": errno "
+                                & Integer'Image (Character'Pos (Buf (1))));
+                              exit;
+                           elsif I = 0 then
+                              if Interfaces.Unsigned_64 (US.Length (Stdout_B))
+                                + Interfaces.Unsigned_64 (N) > Output_Cap
+                              then
+                                 Failed := +("exec " & Cmd & ": stdout too large");
+                                 exit;
+                              end if;
+                              US.Append (Stdout_B, Buf (1 .. Integer (N)));
+                           else
+                              if Interfaces.Unsigned_64 (US.Length (Stderr_B))
+                                + Interfaces.Unsigned_64 (N) > Output_Cap
+                              then
+                                 Failed := +("exec " & Cmd & ": stderr too large");
+                                 exit;
+                              end if;
+                              US.Append (Stderr_B, Buf (1 .. Integer (N)));
+                           end if;
+                        elsif N = 0 then
+                           Csys.C_Close (Fds (I).Fd);
+                           Open (I) := False;
+                        elsif Csys.C_Errno.all /= Csys.E_Again then
+                           Failed := +("exec " & Cmd & ": read failed");
+                           exit;
+                        end if;
+                     end if;
+                  end loop;
+               end if;
+               exit when US.Length (Failed) > 0;
+               if not Reaped then
+                  W := Csys.C_Waitpid (Pid, Status, Csys.Wnohang);
+                  if W = Pid then
+                     Reaped := True;
+                  elsif W < 0 then
+                     Failed := +("exec " & Cmd & ": waitpid failed");
+                  end if;
+               end if;
+            end loop;
+            for I in 0 .. 2 loop
+               if Open (I) then
+                  Csys.C_Close (Fds (I).Fd);
+               end if;
+            end loop;
+            if US.Length (Failed) > 0 then
+               --  The direct child may already be reaped while a
+               --  descendant retains a pipe; always kill the group.
+               if Csys.C_Kill (-Pid, Csys.Sigkill) /= 0 then
+                  if Csys.C_Kill (Pid, Csys.Sigkill) /= 0 then
+                     null;  -- already exited; waitpid below collects it
+                  end if;
+               end if;
+            end if;
+            if not Reaped then
                if Csys.C_Waitpid (Pid, Status, 0) < 0 then
                   null;
                end if;
-               return Run_Result'
-                 (False,
-                  +("exec " & Cmd & ": errno "
-                    & Integer'Image (Character'Pos (Ebuf (1)))));
-            end loop;
-            --  exec succeeded: capture both streams, reap
-            Drain (Out_Fds (0), Stdout_B);
-            Drain (Err_Fds (0), Stderr_B);
-            Csys.C_Close (Out_Fds (0));
-            Csys.C_Close (Err_Fds (0));
-            Csys.C_Close (Sync_Fds (0));
-            if Csys.C_Waitpid (Pid, Status, 0) < 0 then
-               null;
+            end if;
+            if US.Length (Failed) > 0 then
+               return Run_Result'(False, Failed);
             end if;
             if (Interfaces.Unsigned_32 (Status) and 16#7F#) = 0 then
                Code := Integer ((Status / 256) mod 256);
             else
-               Code := -1;   --  killed by a signal (status.code() = None)
+               Code := -1;
             end if;
             return Run_Result'
-              (True,
-               Code,
+              (True, Code,
                +Utf8_Lossy (US.To_String (Stdout_B)),
                +Utf8_Lossy (US.To_String (Stderr_B)));
          end;
       end if;
+   end Run_With_Limits;
+
+   function Run (Cmd : String; Args : String_Vector) return Run_Result is
+   begin
+      return Run_With_Limits (Cmd, Args, 30_000, 16 * 2**20);
    end Run;
 
    ----------------------------------------------------------------
@@ -676,6 +772,144 @@ package body Omnid.Sys is
       end;
    end Read_Regfile;
 
+   function Split_Path
+     (Path : String;
+      Dir  : out US.Unbounded_String;
+      Name : out US.Unbounded_String) return Boolean;
+
+   --  Open a path by walking each component from /.  Directory symlinks
+   --  are rejected and the opened parent descriptor anchors the final
+   --  file operation even if a child subsequently renames directories.
+   function Openat_Path
+     (Path : String; Flags : Csys.Open_Flags_T; Mode : IC.int) return IC.int
+   is
+      Dir, Name : US.Unbounded_String;
+      Current, Next, Result : IC.int;
+      St : Csys.Stat_T;
+      Start : Natural;
+   begin
+      if Path'Length < 2 or else Path (Path'First) /= '/'
+        or else not Split_Path (Path, Dir, Name)
+        or else US.Length (Name) = 0
+      then
+         return -1;
+      end if;
+      Current := Csys.C_Open
+        (IC.To_C ("/"), Csys.O_Rdonly or Csys.O_Nofollow, 0);
+      if Current < 0 then
+         return -1;
+      end if;
+      Start := US.To_String (Dir)'First;
+      while Start <= US.To_String (Dir)'Last loop
+         while Start <= US.To_String (Dir)'Last
+           and then US.To_String (Dir) (Start) = '/'
+         loop
+            Start := Start + 1;
+         end loop;
+         exit when Start > US.To_String (Dir)'Last;
+         declare
+            D : constant String := US.To_String (Dir);
+            Last : Natural := Start;
+         begin
+            while Last <= D'Last and then D (Last) /= '/' loop
+               Last := Last + 1;
+            end loop;
+            declare
+               Component : constant String := D (Start .. Last - 1);
+            begin
+               if Component = "." or else Component = ".." then
+                  Csys.C_Close (Current);
+                  return -1;
+               end if;
+               Next := Csys.C_Openat
+                 (Current, IC.To_C (Component),
+                  Csys.O_Rdonly or Csys.O_Nofollow, 0);
+               if Next < 0 then
+                  Csys.C_Close (Current);
+                  return -1;
+               end if;
+               if Csys.C_Fstat (Next, St) /= 0
+                 or else (St.Mode and Csys.S_Ifmt) /= Csys.S_Ifdir
+               then
+                  Csys.C_Close (Next);
+                  Csys.C_Close (Current);
+                  return -1;
+               end if;
+               Csys.C_Close (Current);
+               Current := Next;
+            end;
+            Start := Last + 1;
+         end;
+      end loop;
+      Result := Csys.C_Openat
+        (Current, IC.To_C (US.To_String (Name)), Flags, Mode);
+      Csys.C_Close (Current);
+      return Result;
+   end Openat_Path;
+
+   function Read_Privileged_Capped
+     (Path : String; Cap : Interfaces.Unsigned_64;
+      Root_Secret : Boolean) return Read_Result
+   is
+      Fd    : IC.int;
+      St    : Csys.Stat_T;
+      Buf   : String (1 .. 4096);
+      Acc   : US.Unbounded_String;
+      Total : Interfaces.Unsigned_64 := 0;
+      N     : IC.long;
+   begin
+      if Has_Nul (Path) then
+         return Err (Read_Bad_Path);
+      end if;
+      Fd := Openat_Path
+        (Path, Csys.O_Rdonly or Csys.O_Nonblock or Csys.O_Nofollow, 0);
+      if Fd < 0 then
+         if Csys.C_Errno.all = Csys.E_Noent then
+            return Err (Read_Absent);
+         end if;
+         return Err (Read_Open_Err);
+      end if;
+      if Csys.C_Fstat (Fd, St) /= 0 then
+         Csys.C_Close (Fd);
+         return Err (Read_Io_Err);
+      end if;
+      if (St.Mode and Csys.S_Ifmt) /= Csys.S_Ifreg
+        or else St.Nlink /= 1
+        or else (Root_Secret
+          and then (St.Uid /= 0
+            or else (St.Mode and 8#1777#) /= 8#600#))
+      then
+         Csys.C_Close (Fd);
+         return Err (Read_Not_Regular);
+      end if;
+      if St.Size > 0 and then Interfaces.Unsigned_64 (St.Size) > Cap then
+         Csys.C_Close (Fd);
+         return Err (Read_Too_Big);
+      end if;
+      loop
+         N := Csys.C_Read (Fd, Buf'Address, Buf'Length);
+         exit when N <= 0;
+         if Total + Interfaces.Unsigned_64 (N) > Cap then
+            Csys.C_Close (Fd);
+            return Err (Read_Too_Big);
+         end if;
+         Total := Total + Interfaces.Unsigned_64 (N);
+         US.Append (Acc, Buf (1 .. Integer (N)));
+      end loop;
+      Csys.C_Close (Fd);
+      if N < 0 then
+         return Err (Read_Io_Err);
+      end if;
+      declare
+         S : constant String := US.To_String (Acc);
+      begin
+         if not Is_Valid_Utf8 (S) then
+            return Err (Read_Not_Utf8);
+         end if;
+         return Read_Result'(Read_Ok, +S);
+      end;
+   end Read_Privileged_Capped;
+
    function Read_File_Or_Default (Path : String)
      return US.Unbounded_String
    is
@@ -697,11 +931,21 @@ package body Omnid.Sys is
    --  atomic writes (sys.rs:230, :236, :270, :304, :311)
    ----------------------------------------------------------------
 
-   --  sys.rs:230 — one tmp counter per PROCESS; the pragma keeps the
-   --  threaded-daemon guarantee (same-stem targets + concurrent
-   --  writers can never share a tmp file, audit v0.9.1 L-1)
-   Tmpnew_Counter : Interfaces.Unsigned_64 := 0
-   with Atomic;
+   --  One genuinely atomic fetch-add per PROCESS.  Individual atomic
+   --  reads/writes would still permit two tasks to receive the same slot.
+   protected Tmpnew_Lock is
+      procedure Next (Slot : out Interfaces.Unsigned_64);
+   private
+      Counter : Interfaces.Unsigned_64 := 0;
+   end Tmpnew_Lock;
+
+   protected body Tmpnew_Lock is
+      procedure Next (Slot : out Interfaces.Unsigned_64) is
+      begin
+         Slot := Counter;
+         Counter := Counter + 1;
+      end Next;
+   end Tmpnew_Lock;
 
    procedure Sweep_Tmpnew (Dir : String) is
       use Ada.Directories;
@@ -858,9 +1102,9 @@ package body Omnid.Sys is
       --  fetch_add(1, Relaxed): the OLD value names this tmp file,
       --  so the first write is <name>.tmpnew-<pid>-0 like the Rust
       declare
-         Slot : constant Interfaces.Unsigned_64 := Tmpnew_Counter;
+         Slot : Interfaces.Unsigned_64;
       begin
-         Tmpnew_Counter := Slot + 1;
+         Tmpnew_Lock.Next (Slot);
          declare
             Dir_S : constant String := US.To_String (Dir);
             Base  : constant String :=
@@ -886,18 +1130,114 @@ package body Omnid.Sys is
       end;
    end Atomic_Write;
 
+   function Valid_Leaf (S : String) return Boolean is
+   begin
+      if S'Length = 0 or else S'Length > 64 then
+         return False;
+      end if;
+      for C of S loop
+         if C /= '.' and then C /= '_' and then C /= '-'
+           and then C not in '0' .. '9'
+           and then C not in 'a' .. 'z'
+           and then C not in 'A' .. 'Z'
+         then
+            return False;
+         end if;
+      end loop;
+      return True;
+   end Valid_Leaf;
+
+   function Ensure_Root_Dir (Path : String) return Boolean is
+      St : Csys.Stat_T;
+   begin
+      if Has_Nul (Path) or else Path'Length = 0 then
+         return False;
+      end if;
+      if Csys.C_Lstat (IC.To_C (Path), St) /= 0 then
+         Csys.C_Mkdir (IC.To_C (Path), 8#700#);
+      end if;
+      return Csys.C_Lstat (IC.To_C (Path), St) = 0
+        and then (St.Mode and Csys.S_Ifmt) = Csys.S_Ifdir
+        and then St.Uid = 0
+        and then (St.Mode and 8#1777#) = 8#700#;
+   end Ensure_Root_Dir;
+
+   function Stage_Privileged_At
+     (Path, Stage_Dir, Leaf : String;
+      Cap : Interfaces.Unsigned_64) return Stage_Result
+   is
+   begin
+      if not Valid_Leaf (Leaf) or else not Ensure_Root_Dir (Stage_Dir) then
+         return (False, US.Null_Unbounded_String,
+                 +"invalid privileged staging directory or leaf");
+      end if;
+      declare
+         R : constant Read_Result :=
+           Read_Privileged_Capped (Path, Cap, False);
+      begin
+         if R.Kind /= Read_Ok then
+            return (False, US.Null_Unbounded_String,
+                    +"privileged source read failed");
+         end if;
+         declare
+            Target : constant String := Stage_Dir & "/" & Leaf;
+            W : constant Op_Status :=
+              Atomic_Write (Target, US.To_String (R.Content), 8#600#);
+         begin
+            if W.Ok then
+               return (True, +Target, US.Null_Unbounded_String);
+            end if;
+            return (False, US.Null_Unbounded_String, W.Err);
+         end;
+      end;
+   end Stage_Privileged_At;
+
+   function Stage_Privileged
+     (Path, Leaf : String; Cap : Interfaces.Unsigned_64) return Stage_Result
+   is
+   begin
+      return Stage_Privileged_At (Path, PRIV_STAGE_DIR, Leaf, Cap);
+   end Stage_Privileged;
+
    ----------------------------------------------------------------
    --  Syslog (sys.rs:335 — the OpenBSD branch: openlog/syslog/
    --  closelog per call; NULs in the message become spaces)
    ----------------------------------------------------------------
 
+   protected Syslog_Lock is
+      entry Acquire;
+      procedure Release;
+   private
+      Busy : Boolean := False;
+   end Syslog_Lock;
+
+   protected body Syslog_Lock is
+      entry Acquire when not Busy is
+      begin
+         Busy := True;
+      end Acquire;
+      procedure Release is
+      begin
+         Busy := False;
+      end Release;
+   end Syslog_Lock;
+
    procedure Syslog (Level : Integer; Msg : String) is
-      Ident : constant IC.char_array := IC.To_C ("omnid");
-      Mc    : constant IC.char_array := IC.To_C (Replace_Nul (Msg));
+      Ident  : constant IC.char_array := IC.To_C ("omnid");
+      Format : constant IC.char_array := IC.To_C ("%s");
+      Mc     : constant IC.char_array := IC.To_C (Replace_Nul (Msg));
    begin
-      Csys.C_Openlog (Ident, Csys.Log_Pid, Csys.Log_Daemon);
-      Csys.C_Syslog (IC.int (Level), Mc);
-      Csys.C_Closelog;
+      Syslog_Lock.Acquire;
+      begin
+         Csys.C_Openlog (Ident, Csys.Log_Pid, Csys.Log_Daemon);
+         Csys.C_Syslog (IC.int (Level), Format, Mc);
+         Csys.C_Closelog;
+      exception
+         when others =>
+            Syslog_Lock.Release;
+            raise;
+      end;
+      Syslog_Lock.Release;
    end Syslog;
 
    ----------------------------------------------------------------
@@ -1026,41 +1366,36 @@ package body Omnid.Sys is
    ----------------------------------------------------------------
 
    function Iked_Root_Write (Path, Content : String) return Boolean is
-      St         : Csys.Stat_T;
-      Wrong_Owner : Boolean;
-      Exists     : Boolean;
-      Fd         : IC.int;
+      St : Csys.Stat_T;
+      Fd : IC.int;
    begin
-      Wrong_Owner :=
-        Csys.C_Lstat (IC.To_C (Path), St) = 0
-        and then (St.Uid /= 0
-                  or else (St.Mode and Csys.S_Ifmt) /= Csys.S_Ifreg);
-      if Wrong_Owner then
-         --  Truncating a stale child-owned/non-regular path preserves its
-         --  ownership (or follows a symlink). Recreate it as the Rust
-         --  parent does so iked's check_secrecy sees a root-owned file.
-         Csys.C_Unlink (IC.To_C (Path));
-      end if;
-      Exists := Csys.C_Stat (IC.To_C (Path), St) = 0;
-      if Wrong_Owner or else not Exists then
-         Fd := Csys.C_Open (IC.To_C (Path),
-                            Csys.O_Wronly or Csys.O_Creat
-                              or Csys.O_Excl,
-                            8#600#);
-         if Fd < 0 and then Csys.C_Errno.all = Csys.E_Exist then
-            --  raced; the owner is right by now — truncate in place
-            Fd := Csys.C_Open (IC.To_C (Path),
-                               Csys.O_Wronly or Csys.O_Trunc, 0);
-         end if;
-      else
-         Fd := Csys.C_Open (IC.To_C (Path),
-                            Csys.O_Wronly or Csys.O_Trunc, 0);
+      --  Never follow a final-component symlink or truncate through an
+      --  unchecked EEXIST fallback. Validate the actual opened inode.
+      Fd := Openat_Path (Path, Csys.O_Wronly or Csys.O_Nofollow, 0);
+      if Fd < 0 and then Csys.C_Errno.all = Csys.E_Noent then
+         Fd := Openat_Path
+           (Path,
+            Csys.O_Wronly or Csys.O_Creat or Csys.O_Excl
+              or Csys.O_Nofollow,
+            8#600#);
       end if;
       if Fd < 0 then
          return False;
       end if;
-      if not Write_All (Fd, Content) or else Csys.C_Fsync (Fd) /= 0
+      if Csys.C_Fstat (Fd, St) /= 0
+        or else (St.Mode and Csys.S_Ifmt) /= Csys.S_Ifreg
+        or else St.Uid /= 0
+        or else St.Nlink /= 1
+        or else (St.Mode and 8#1777#) /= 8#600#
       then
+         Csys.C_Close (Fd);
+         return False;
+      end if;
+      if Csys.C_Ftruncate (Fd, 0) /= 0 then
+         Csys.C_Close (Fd);
+         return False;
+      end if;
+      if not Write_All (Fd, Content) or else Csys.C_Fsync (Fd) /= 0 then
          Csys.C_Close (Fd);
          return False;
       end if;
@@ -1085,23 +1420,9 @@ package body Omnid.Sys is
    end Iked_Artifact_Write;
 
    function Iked_Artifact_Read return Read_Result is
-      St : Csys.Stat_T;
    begin
-      if Csys.C_Lstat (IC.To_C (IKED_ARTIFACT), St) /= 0 then
-         return Err (Read_Io_Err);
-      end if;
-      if (St.Mode and Csys.S_Ifmt) /= Csys.S_Ifreg then
-         --  v0.13.3: a FIFO here would block the parent forever
-         return Err (Read_Not_Regular);
-      end if;
-      declare
-         R : constant Read_Result := Read_Regfile (IKED_ARTIFACT);
-      begin
-         if R.Kind = Read_Absent then
-            return Err (Read_Io_Err);   --  "not found"
-         end if;
-         return R;
-      end;
+      return Read_Privileged_Capped
+        (IKED_ARTIFACT, 64 * 1024, True);
    end Iked_Artifact_Read;
 
    ----------------------------------------------------------------
@@ -1196,7 +1517,7 @@ package body Omnid.Sys is
       Perms.Append ("rw");
       Paths.Append ("/var/omnid/artifacts/iked.conf");
       Perms.Append ("rwc");
-      Paths.Append ("/var/omnid/tmp/iked-validate.conf");
+      Paths.Append (PRIV_STAGE_DIR);
       Perms.Append ("rwc");
       Paths.Append ("/var/bgpd");
       Perms.Append ("r");

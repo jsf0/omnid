@@ -1156,9 +1156,20 @@ package body Omnid.Store is
    end Write_Pending;
 
    function Clear_Pending (S : Store_T) return Sys.Op_Status is
+      St : Csys.Stat_T;
    begin
-      Csys.C_Unlink (IC.To_C (U (S.Pending_Path)));
-      return Sys.Op_Status'(True, US.Null_Unbounded_String);
+      if Csys.C_Unlink_Rc (IC.To_C (U (S.Pending_Path))) = 0 then
+         if Csys.C_Lstat (IC.To_C (U (S.Pending_Path)), St) = 0 then
+            return Sys.Op_Status'(False, +"pending clear: path still exists");
+         end if;
+         return Sys.Op_Status'(True, US.Null_Unbounded_String);
+      end if;
+      if Csys.C_Errno.all = Csys.E_Noent then
+         return Sys.Op_Status'(True, US.Null_Unbounded_String);
+      end if;
+      return Sys.Op_Status'
+        (False, +("pending clear: unlink failed with errno "
+           & Integer'Image (Integer (Csys.C_Errno.all))));
    end Clear_Pending;
 
    function Read_State (S : Store_T) return State_Result is

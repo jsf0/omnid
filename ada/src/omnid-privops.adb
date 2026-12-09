@@ -44,6 +44,7 @@ package body Omnid.Privops is
       procedure Open (Socket_Fd : Interfaces.C.int) is
       begin
          Fd := Socket_Fd;
+         Sys.Set_Socket_Timeouts (Fd, 30);
          Sys.Conn_Open (Conn, Fd);
       end Open;
 

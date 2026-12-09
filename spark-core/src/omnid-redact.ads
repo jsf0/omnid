@@ -1,10 +1,10 @@
 --  Omnid.Redact — SPARK port of txn.rs redact_secrets (v1.0.4, bd1694b).
 --
 --  Contract under proof (GNATprove, level 2):
---    * Redact_Line is FUNCTIONALLY CORRECT: its output is pinned
---      piecewise to the Rust semantics — non-secret lines verbatim,
---      secret lines truncated at the first '=' and re-suffixed with the
---      redaction marker. Nothing else is possible.
+--    * Redact_Line preserves non-secret lines verbatim. Recognized
+--      bare, quoted, or Unicode-escaped TOML secret keys are truncated
+--      at the first '=' and re-suffixed with the redaction marker.
+--      Reference forms such as private_key_file remain visible.
 --    * Redact_Text is total over all inputs (Silver): no runtime error
 --      for any bytes, any lengths, and it fails CLOSED on insufficient
 --      output capacity (Out_Len = 0, Status = Overflow).
@@ -45,14 +45,11 @@ package Omnid.Redact with SPARK_Mode is
         else First_Non_Delim'Result = S'Last + 1
              and then (for all J in From .. S'Last => Is_Delim (S (J))));
 
-   --  The three value-carrying keys.  Classification (v2.0, liberty
-   --  L3): strip diff markers/indent, then take the KEY TOKEN — the
-   --  characters up to the first space, tab, or '=' — and match it
-   --  EXACTLY.  The _file reference forms stay unredacted because the
-   --  token is `private_key_file`, not `private_key` (v1.x needed a
-   --  trailing-space hack for this); and no-spacing forms like
-   --  `private_key=x` — which v1.x passed through VERBATIM — are now
-   --  redacted too.  Deliberate divergence, plan SS1.5.
+   --  The three value-carrying keys. Classification strips diff
+   --  markers/indent and accepts bare, basic-quoted, literal-quoted,
+   --  and Unicode-escaped TOML key forms. The _file reference forms
+   --  stay unredacted because they are distinct keys. No-spacing and
+   --  no-space forms like `private_key=x` are redacted too.
    function Is_Secret (L : String) return Boolean
    with Pre => L'First >= 1
               and then L'Last <= Max_Input

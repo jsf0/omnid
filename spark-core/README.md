@@ -18,9 +18,11 @@ differentially tested against the verbatim Rust original.
 | `Omnid.Valid` | the `model.rs` validation remainder (W1(b)): `valid_mac` (554, accept+normalize), `valid_hostname` (636), `parse_endpoint` (612, rsplit-at-last-colon; L1 strict port grammar — v1.x took `+5`/`05`, goldens pin it), `valid_md5_password` (803), `valid_secret_name` (832), `valid_secret_path` (850), `valid_wg_iface_name` (935), `valid_pf_table_entry` (949), `valid_pf_net` (965) — the audit-M7 charset disciplines and the secret-path fence (the v1.0.2 traversal class) — **LIVE in the daemon since v1.2.0** (model.rs dispatches through the Capi tri-state exports; proved reject is final, error text rendered by the retained Rust reference) | **Gold**: every acceptor's Post is the EXACT accept language as a total quantified predicate, `Ok = Predicate` both directions (hostname via a pointwise label grammar + a 64-window "no label > 63" quantifier; MAC via the fixed 17-byte layout + the canonical lowercase image).  Decision boundary only — error-text rendering stays in the shell by design | **158/158** vs the verbatim originals (`tests/run_valid.sh`), incl. **5 asserted L1 divergences** (endpoint ports/hosts); the same 158 through the C ABI (`tests/run_cabi.sh`) |
 | `Omnid.Sha256` | the state-hash slice (W1): SHA-256 (FIPS 180-4 K/IV tables, padding, the 64-round compression, the 64-char lowercase hex render — `sys.rs sha256_hex`'s contract, the hash behind state hashes, blob SHAs and drift detection) and the `pf.rs state_hash` marker filter (`omnid_m_` lines dropped; Rust `.lines()` semantics mirrored exactly: a final LF-less line gains one, one trailing CR of a CRLF terminator is stripped) | **Gold**: the FIPS 180-4 padding shape (msg ‖ 0x80 ‖ zeros ‖ BE64 bit length, total ≡ 0 mod 64) and the hex render (flat 64-element aggregate, per-position digit formulas, constant divisors) are machine-checked Posts; every op is modular (total — zero overflow VCs by construction); the filter's output-length bound (`Out_Len <= Raw'Length + 1`) proved with the Pending-accounting invariant. FIPS round conformance and marker-freedom are carried by the DIFFERENTIAL: a Merkle-Damgård-fold Gold is unusable under GNATprove 13.2's recursive-spec limitation (pitfall 21), and the per-window no-marker existential witness resisted three proof restructurings (recorded as future Gold — the spec comments state this honestly) | **222/222** vs NIST KAT goldens checked THREE ways (SPARK = golden = system `sha256sum`: empty/`abc`/56-char/million-`a`) + the verbatim `sha256_ref` oracle (the pf.rs filter chain extracted verbatim; the hash step delegated to sha256sum, itself KAT-pinned) — byte-length sweep 0..135, all-NUL/0x80 transparency, the `.lines()` CRLF edge set, the marker near-miss/split-across-lines forms, the transaction-independence property (marker-bearing ruleset ≡ marker-stripped control), a 1000-line ruleset, and the 1 MiB recorded bound with just-at/just-over divergences (`tests/run_sha256.sh`) |
 | `Omnid.Auth` | `gateway/src/main.rs` ct_eq + the v0.14.0 mandatory-token auth (Bearer form, omnid+password form) | **the v0.14.0 CRITICAL as a theorem**: `Handle_Request` — if the response is Denied, Committed state is bit-for-bit unchanged, for every credential/token/payload. Ct_Equal pinned functionally to bytewise equality while keeping the constant-time loop shape (OR-accumulate, no early exit on content) | **35/35** cteq differential vs verbatim gateway `ct_eq` (`tests/run_auth.sh`) |
+| `Omnid.Control` | W5.1 fixed-text control request grammar — NEW protocol, no Rust predecessor; all existing CLI operation shapes, netstring-framed raw payloads, strict integers/flags, and per-request `Omnid.Auth` authentication | **Silver**: bounded total parsing, no runtime errors on bounded inputs; parser spans and `Accepted ⇒ known operation` machine-checked. Denial is pure and cannot dispatch | **171/171** specification goldens incl. every verb shape, malformed frames, token/secret/`u64` boundaries, and 128 deterministic arbitrary-byte inputs (`tests/run_control.sh`); CLI-over-UDS differential is W5.2 |
 
-Whole-core proof state: **4323/4323 checks, 0 unproved** (gnatprove
-level 3, --timeout=120 gate, 169 subprograms — includes the
+Whole-core proof state: **4484/4484 checks, 0 unproved** (gnatprove
+level 3, --timeout=120 gate, 175 subprograms across 10 units — includes
+the new W5.1 `Omnid.Control` parser/authentication core, the
 std-Ipv6Addr leaf and the [bgpd] neighbors composite, W1(a) complete;
 level 2 covers
 everything EXCEPT the
@@ -32,9 +34,9 @@ Where a module deliberately diverges from v1.x Rust (pre-deployment
 liberties, plan §1.5), the oracle becomes the REFERENCE POINT, not the
 contract: `check_diverge` asserts the divergence instead of parity.
 
-Next increments (see feasibility study §7): commit/revert ladder,
-`model.rs` validation, state-hash preimage, then wiring `omnid_capi`
-into the Rust daemon itself.
+Next increment: **W5.2** — the Unix-socket listener/forwarder, token-file
+stat gate, response framing, and behavioral differential against the
+current CLI-over-UDS path (see `../docs/CONTROL-PROTOCOL.md`).
 
 ## Layout
 
@@ -57,13 +59,14 @@ into the Rust daemon itself.
 
 ```sh
 alr -n with gnatprove        # first run downloads GNATprove
-alr -n gnatprove --level=2 -j8    # 272/272, 0 unproved
+alr -n gnatprove --level=3 -j16 --timeout=120  # 4484/4484, 0 unproved
 alr -n build                      # CLI harness
 sh tests/run_diff.sh              # 19 parity + 2 L3 golden divergences
 sh tests/run_rbidx.sh             # 87/87 rollback differential
 sh tests/run_auth.sh              # 35/35 ct_eq differential
 sh tests/run_net.sh               # 73/73 IPv4/CIDR differential
 sh tests/run_cabi.sh              # Rust→C-ABI→SPARK interop gate
+sh tests/run_control.sh           # 171/171 W5.1 control goldens
 ```
 
 NOTE: gnatprove analyzes the main's closure — every core package must

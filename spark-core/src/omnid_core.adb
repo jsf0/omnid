@@ -10,6 +10,7 @@ with Ada.Command_Line;
 with Ada.Direct_IO;
 with Ada.Text_IO;
 with Omnid.Auth;
+with Omnid.Control;
 with Omnid.History;
 with Omnid.Ladder;
 with Omnid.Model;
@@ -22,6 +23,7 @@ procedure Omnid_Core is
 
    package Char_IO is new Ada.Direct_IO (Character);
    use type Omnid.Redact.Status_Kind;
+   use type Omnid.Control.Decision_Kind;
 
    --  Closure anchors: gnatprove analyzes the main's closure, so every
    --  core package is anchored here (each anchor doubles as a
@@ -35,6 +37,13 @@ procedure Omnid_Core is
                        ((Len => 1, Bytes => (1 => 'x', others => ASCII.NUL)),
                         (Len => 2, Bytes => (1 => 'x', 2 => 'y',
                                              others => ASCII.NUL))).Authenticated;
+   Control_Anchor : constant Boolean :=
+                     Omnid.Control.Evaluate
+                       ("OMNID/1" & ASCII.LF
+                        & "16:aaaaaaaaaaaaaaaa,6:status,END" & ASCII.LF,
+                        (Len => 16,
+                         Bytes => (1 .. 16 => 'a', others => ASCII.NUL)))
+                       .Decision = Omnid.Control.Accepted;
    Ladder_Anchor : constant Boolean :=
                      Omnid.Ladder.Revert_Reachable
                        ((Phase => Omnid.Ladder.Validate, Verified => False));
@@ -54,7 +63,7 @@ procedure Omnid_Core is
                      Omnid.Valid.Parse_Endpoint ("10.0.0.1:51820").Ok
                      or else Omnid.Valid.Valid_Secret_Path
                                ("/var/omnid/secrets/wg-peer");
-   pragma Unreferenced (Auth_Anchor, Ladder_Anchor, Net_Anchor,
+   pragma Unreferenced (Auth_Anchor, Control_Anchor, Ladder_Anchor, Net_Anchor,
                         Model_Anchor, Valid_Anchor);
 
    Mode : constant String := Ada.Command_Line.Argument (1);

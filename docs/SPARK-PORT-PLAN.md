@@ -2,6 +2,31 @@
 
 ## PICKUP — start here in a new session (update this block first)
 
+**W5.1 CONTROL REQUEST CORE COMPLETE (2026-12-08):** open question 2
+is DECIDED in favor of bounded fixed-text netstring framing, not JSON.
+`Omnid.Control` parses and authenticates every existing CLI operation
+shape: raw TOML/secret payloads, optional/canonical `u64` scalars,
+commit comments, audit flags, and log severity/filter options. Frames
+are `OMNID/1` + length-prefixed raw fields + `END`, capped at 4,198,400
+bytes; presented tokens are 16..256 bytes and use the PROVED
+`Omnid.Auth` compare, with authentication before scalar validation.
+The module is anchored in `omnid_core` and proved Silver: bounded total
+parsing, exported span contracts, and `Accepted => known operation`.
+Differential/conformance: **171/171 specification goldens on BOTH the
+host and r1/GNAT 16.1**, including every verb, malformed framing,
+authentication boundaries, 4096/4097-byte secrets, `u64` limits, and
+128 deterministic arbitrary-byte inputs. This is a NEW protocol, so no
+verbatim Rust predecessor exists; `docs/CONTROL-PROTOCOL.md` records
+that evidence boundary honestly. Full anchored gate: **4484 obligations,
+0 unproved** (30 flow + 4454 provers; 175 subprograms / 10 units). All
+12 spark-core suites including C-ABI are green; the pre-change r1
+21-suite battery is also ALL-SUITES-GREEN. Semgrep reports 0 and every
+changed file is gitleaks-clean. No daemon, installer, or live router
+configuration was touched. NEXT: **W5.2** — the Unix-socket
+listener/forwarder, token-file stat gate, response framing, and the
+required behavioral differential against the current CLI-over-UDS path;
+TCP/TLS remain deferred under YAGNI.
+
 **W4.6.3 DAEMON + CLI MAINS LANDED (2026-12-08):** the composed
 plain-Ada shell is complete. `Omnid.Proto` + `Omnid.Rpc` carry all 53
 privileged request variants and every response variant byte-exactly;
@@ -965,8 +990,11 @@ makes the swap incremental.
    the parser is written SPARK-friendly (scanner state, no
    aliasing) so a Silver graduation would not be a rewrite.
 
-2. **Control interface protocol (blocks W5):** fixed text grammar vs
-   JSON. Lean text (less to prove, friendlier for `omnid log` parsing).
+2. **Control interface protocol (blocks W5):** **DECIDED (2026-12-08):
+   bounded fixed-text netstring framing**, implemented and proved in W5.1
+   (`Omnid.Control`). Raw fields carry TOML/comments/secrets without
+   escaping; integers use strict L1 decimal grammar. The exact operation
+   table and assurance boundary are in `docs/CONTROL-PROTOCOL.md`.
 3. **TLS on the interface:** defer unless remote-TCP-without-ssh is a
    real requirement (YAGNI; ssh exists).
 4. **Config format compatibility:** keep omnid.conf(5) TOML surface

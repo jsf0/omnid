@@ -2,6 +2,32 @@
 
 ## PICKUP — start here in a new session (update this block first)
 
+**W7.1 ALL-ADA VALIDATION COMPLETE LIVE (2026-12-09):** v1.6.1 fixes three
+runtime port bugs found by the final integration program and hardens installer
+seed paths. `Sys.Run` now closes the original stdout/stderr pipe descriptors
+after `dup2`, so a redirected daemonizing child cannot hold `Drain` open and
+stall the control-plane lock. The daemon contains SIGPIPE, so a client that
+disconnects before an error response cannot kill the unprivileged child.
+`Iked_Validate_Write` unlinks a wrong-owner/non-regular validate file before
+recreating it, matching the Rust parent and `iked`'s root-ownership rule.
+Installer seed paths unlink planted FIFOs/symlinks before redirection and fail
+closed on directories. Retired gNMI integration assertions are replaced by the
+installed authenticated `omnid_control` suite and Unix bind-conflict fence;
+physical Rust/oracle deletion and the v2.0 tag remain a separate next slice.
+
+Verification: **399/399 integration checks**, including unprivileged,
+compromised-child, interface, installer, and 26-check control coverage;
+**4/4 scoped production ktrace checks** (positive `PLDG execve` control plus
+zero-violation parent/daemon/control runs); **22-suite r1 battery
+ALL-SUITES-GREEN**; **4518/4518 proofs with 0 unproved**; all 12 host core
+suites; **128/128 Rust-oracle tests** on r1; and **6/6 sys differential
+checks**. The original committed config was restored and its hash and the
+control-token hash survived an actual cold boot. Fresh `daemon up` and watcher
+records appeared at `2026-12-09T17:41:12Z`; audit is clean, DNS/TCP/man checks
+pass, and **26/26 live control checks pass after boot**. All three installed
+binaries match the reviewed build. Semgrep 0, changed-path gitleaks clean,
+cargo audit clean across 113 test-oracle dependencies. W7.1 is CLOSED.
+
 **W5.4 STREAMING LOG FOLLOW COMPLETE (2026-12-09):** v1.6.0 adds
 authenticated `log follow=1` streaming to `omnid_control`. A half-closed
 request now yields repeated ordinary OMNID/1 response frames with shared

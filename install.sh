@@ -1,6 +1,16 @@
 #!/bin/ksh
 # omnid installer (run as root on the OpenBSD target)
 set -e
+
+# Artifact seeds are written by root below a child-writable tree. Never follow
+# a planted symlink or open a planted FIFO: unlink those directory entries so
+# the seed logic below creates a regular file. Directories still fail closed.
+prepare_artifact_path() {
+    if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+        rm -f -- "$1"
+    fi
+}
+
 cd "$(dirname "$0")"
 
 # wg(8) (wireguard-tools) is omnid's ONE package dependency: it is the
@@ -211,6 +221,10 @@ chmod 0750 /var/omnid /var/omnid/artifacts /etc/omnid 2>/dev/null
 # writes only inside /var/omnid (unveil-tight), and boot parity is
 # preserved because rc loads /etc/pf.conf which follows the symlink.
 mkdir -p /var/omnid/artifacts
+for _seed_name in pf-boot.conf dhcpd.conf unbound.conf sysctl.conf \
+        dhcpleased.conf resolv.conf.seed bgpd.conf iked.conf; do
+    prepare_artifact_path "/var/omnid/artifacts/${_seed_name}"
+done
 if [ ! -f /var/omnid/artifacts/pf-boot.conf ]; then
     cp /etc/pf.conf /var/omnid/artifacts/pf-boot.conf
     chmod 0600 /var/omnid/artifacts/pf-boot.conf
@@ -322,6 +336,7 @@ fi
 # the artifact so a fresh install never changes behavior.
 ifconfig -a 2>/dev/null | grep -o '^[a-z][a-z0-9]*:' | tr -d ':' | sort -u | while read -r _wif; do
     ifconfig "$_wif" 2>/dev/null | grep -q 'ieee80211:' || continue
+    prepare_artifact_path "/var/omnid/artifacts/hostname.${_wif}"
     if [ ! -f /var/omnid/artifacts/hostname."$_wif" ]; then
         if [ -f /etc/hostname."$_wif" ] && [ ! -L /etc/hostname."$_wif" ]; then
             cp /etc/hostname."$_wif" /var/omnid/artifacts/hostname."$_wif"

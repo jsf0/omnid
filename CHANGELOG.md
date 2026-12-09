@@ -3,6 +3,42 @@
 All notable changes to omnid. One section per release; the git
 history carries the full detail.
 
+## 1.6.1 — 2026-12-09
+
+**W7.1 completes the all-Ada validation program and fixes three runtime port
+bugs found by it.** `Sys.Run` closes the original stdout/stderr pipe write
+ends after `dup2`, leaving only the intended child descriptors. A background
+child that redirects its own stdio therefore releases the parent's captured
+pipes immediately instead of holding `Drain` open until child exit and
+wedging later operations behind the control-plane lock. The daemon now
+contains SIGPIPE like `omnid_control`: killing a silent client before its
+error response no longer terminates the unprivileged child or forces a
+supervisor respawn. `Iked_Validate_Write` unlinks wrong-owner and non-regular
+validate files before recreating them, so root's `iked -n` sees a root-owned
+0600 file instead of a truncated `_omnid`-owned one.
+
+The installer now unlinks planted FIFOs and symlinks at artifact seed paths
+before any redirection, while directories still fail closed. A dedicated
+regression proves FIFO replacement, symlink replacement without modifying its
+target, and config/token/service preservation. The integration suite replaces
+retired gNMI assertions with the installed authenticated 26-check
+`omnid_control` suite and the Unix bind-conflict fence, and adds explicit
+silent-client disconnect and installer non-regular-file coverage.
+
+Test-first evidence included the five-second `Sys.Run` stall (Ada 5010 ms
+versus Rust 9 ms; fixed Ada 10 ms), a child-PID change after client disconnect,
+and `iked -n` rejecting uid 1000 before the unlink fix versus accepting uid 0
+after it. Final gates: **399/399 integration checks**, **4/4 scoped production
+ktrace checks**, the **22-suite r1 battery ALL-SUITES-GREEN**, **4518/4518
+SPARK obligations with zero unproved**, all 12 host core suites, **128/128
+Rust-oracle tests**, and **6/6 sys differential checks**. The saved committed
+config was restored; config/token hashes survived an actual cold boot, fresh
+daemon/watcher records are present, audit is clean, and **26/26 live control
+checks pass after boot**. All three installed binaries match the reviewed
+build. Semgrep and changed-path gitleaks are clean; cargo audit is clean across
+113 retained test-oracle dependencies. Physical Rust/oracle deletion and the
+v2.0 tag remain a separate next milestone.
+
 ## 1.6.0 — 2026-12-09
 
 **W5.4 adds authenticated streaming log follow to `omnid_control`.** A valid

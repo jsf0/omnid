@@ -1,8 +1,10 @@
 --  w4_sys_test — the W4.1 differential harness (Ada side).
---  Run on r1 in three modes: main / harden-child / harden-parent.
---  Every line printed here must be byte-identical to the Rust
---  oracle (ada/tests/sys_oracle) EXCEPT the asserted divergence
---  (sha256.over1m), which run_sys.sh checks per side.
+--  Original parity modes: main / harden-child / harden-parent; targeted
+--  regression modes: daemon-fds / iked-root-write.
+--  Every line in the original parity modes must be byte-identical to the
+--  Rust oracle (ada/tests/sys_oracle) EXCEPT the asserted divergence
+--  (sha256.over1m), which run_sys.sh checks per side. Regression modes have
+--  explicit per-side assertions in run_sys.sh.
 --
 --  Fixture discipline: everything lives under /tmp/w4sys-<pid>,
 --  the process is unpledged in "main" mode, and the harden modes
@@ -850,6 +852,56 @@ begin
          end if;
       end;
       P ("end=harden-parent");
+
+   ----------------------------------------------------------------
+   --  daemon-fds: a background child with redirected stdio must not
+   --  hold the captured pipes open through the original descriptors.
+   ----------------------------------------------------------------
+   elsif Mode = "daemon-fds" then
+      declare
+         Args : Sys.String_Vector;
+         T0   : constant Interfaces.Unsigned_64 := Sys.Now_Ms;
+         R    : Sys.Run_Result;
+      begin
+         Args.Append ("-c");
+         Args.Append ("sleep 5 >/dev/null 2>&1 &");
+         R := Sys.Run ("/bin/sh", Args);
+         P ("daemon_fds.ms=" & Interfaces.Unsigned_64'Image (Sys.Now_Ms - T0));
+         if R.Ok then
+            P ("daemon_fds.code=" & Dec (R.Code));
+         else
+            P ("daemon_fds.code=ERR");
+         end if;
+      end;
+
+   ----------------------------------------------------------------
+   --  iked-root-write: a stale child-owned validate file must be
+   --  replaced, not merely truncated, before root runs iked -n.
+   ----------------------------------------------------------------
+   elsif Mode = "iked-root-write" then
+      declare
+         W    : constant Sys.Op_Status :=
+           Sys.Iked_Validate_Write ("# W7 owner probe" & ASCII.LF);
+         Args : Sys.String_Vector;
+         St   : Csys.Stat_T;
+         R    : Sys.Run_Result;
+      begin
+         P ("iked_write.ok=" & (if W.Ok then "yes" else "no"));
+         if Csys.C_Lstat (IC.To_C (Sys.IKED_VALIDATE_TMP), St) = 0 then
+            P ("iked_write.uid=" & Dec (Integer (St.Uid)));
+         else
+            P ("iked_write.uid=-1");
+         end if;
+         Args.Append ("-n");
+         Args.Append ("-f");
+         Args.Append (Sys.IKED_VALIDATE_TMP);
+         R := Sys.Run ("/sbin/iked", Args);
+         if R.Ok then
+            P ("iked_write.code=" & Dec (R.Code));
+         else
+            P ("iked_write.code=ERR");
+         end if;
+      end;
 
    else
       P ("unknown mode");

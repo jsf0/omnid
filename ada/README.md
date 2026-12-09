@@ -31,7 +31,8 @@ Builds the **verbatim Rust oracle** — `tests/sys_oracle/src/main.rs`
 mounts the daemon's real `src/sys.rs` via `#[path = "../../../../src/sys.rs"]`
 (no copy can drift; `crate::sys` references inside it resolve because the
 module sits at the crate root) with cargo `--offline` against the cached
-libc/sha2 crates — and runs both binaries in three modes, diffing stdout:
+libc/sha2 crates — and runs both binaries in the three original parity modes,
+plus two targeted regression modes:
 
 * `main` — ~35 cases: sha256 KATs (`abc`, empty, the 1 MiB million-a
   cross-check of the **proved SPARK core against the sha2 crate**),
@@ -51,8 +52,20 @@ libc/sha2 crates — and runs both binaries in three modes, diffing stdout:
   exec of /bin/sh is refused.
 * `harden-parent` — the daemon's exact 31-entry unveil set + full
   promise string take effect live; /dev/pf opens rw.
+* `daemon-fds` — a background child with redirected stdio releases the
+  captured pipes immediately; Ada matches Rust instead of waiting for the
+  child to exit.
+* `iked-root-write` — starting from a stale `_omnid`-owned validate file,
+  both parent writers recreate it as root and the real `iked -n` accepts it.
 
-**Result: 4 pass / 0 fail** (three-mode parity + the asserted divergence).
+**Result: 6 pass / 0 fail** (three-mode parity + the asserted divergence +
+the two regression gates).
+
+`tests/run_ktrace_live.sh` separately attests the installed services on r1:
+a deliberate child `execve` must produce `PLDG`, while the parent probe,
+traced daemon restart/status/audit, and traced control restart/status/follow
+must contain pledge+unveil calls and zero pledge violations. Traces live in a
+root-only temporary directory, use scoped cleanup, and are removed on exit.
 
 ## Recorded divergences and notes (the honest list)
 

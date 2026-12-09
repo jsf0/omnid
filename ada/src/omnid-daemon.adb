@@ -889,6 +889,12 @@ package body Omnid.Daemon is
 
    Server_Pid : IC.int := 0;
 
+   procedure Ignore_Sigpipe (Sig : IC.int) with Convention => C;
+   procedure Ignore_Sigpipe (Sig : IC.int) is
+   begin
+      pragma Unreferenced (Sig);
+   end Ignore_Sigpipe;
+
    procedure On_Sigterm (Sig : IC.int) with Convention => C;
    procedure On_Sigterm (Sig : IC.int) is
       pragma Unreferenced (Sig);
@@ -957,6 +963,11 @@ package body Omnid.Daemon is
       end if;
       declare
          Old : System.Address := Csys.C_Signal (Csys.Sigterm, On_Sigterm'Access);
+         pragma Unreferenced (Old);
+      begin null; end;
+      declare
+         Old : System.Address := Csys.C_Signal
+           (Csys.Sigpipe, Ignore_Sigpipe'Access);
          pragma Unreferenced (Old);
       begin null; end;
       loop

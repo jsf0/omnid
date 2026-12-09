@@ -5,6 +5,7 @@
 # by the suite carries injected management protection for port 22.
 
 set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OMNID=${OMNID:-omnid}
 PFCTL=/sbin/pfctl
 TDIR=/root/omnid-t
@@ -794,6 +795,7 @@ echo "== T24: v0.7.1 hardening (audit H2/M4/M7/M9/M10) =="
 # (threaded connection handling + socket timeouts). NOTE: a shell
 # cannot open a Unix socket via redirection (EOPNOTSUPP) — a real
 # connection needs perl's IO::Socket::UNIX.
+SILENT_BEFORE=$(ps -axo uid,pid,comm | awk -v u="$(id -u _omnid)" '$1 == u && $3 == "omnidd" {print $2; exit}')
 perl -e 'use IO::Socket::UNIX; my $s = IO::Socket::UNIX->new(Peer => "/var/omnid/sock", Type => SOCK_STREAM) or die "connect: $!"; sleep 20' &
 HUNG_PID=$!
 sleep 1
@@ -803,6 +805,13 @@ else
     bad "silent connection froze the control plane"
 fi
 kill $HUNG_PID 2>/dev/null; wait $HUNG_PID 2>/dev/null
+sleep 1
+SILENT_AFTER=$(ps -axo uid,pid,comm | awk -v u="$(id -u _omnid)" '$1 == u && $3 == "omnidd" {print $2; exit}')
+if [ -n "$SILENT_BEFORE" ] && [ "$SILENT_BEFORE" = "$SILENT_AFTER" ]; then
+    ok "client disconnect preserves the daemon child"
+else
+    bad "client disconnect restarted the daemon (${SILENT_BEFORE:-missing} -> ${SILENT_AFTER:-missing})"
+fi
 
 # H2 (outer gate): a genuine non-root uid cannot even connect (DAC).
 useradd -m -s /sbin/nologin omprobe 2>/dev/null
@@ -1888,7 +1897,7 @@ for p in $(pgrep -x omnidd); do ktrace -di -p $p -f $KTF; done
 echo deadbeefcafe9911 | $OMNID secret set iked-psk-t36 >/dev/null
 $OMNID audit --fix >/dev/null
 sleep 1
-for p in $(pgrep -x omnidd); do ktrace -C -p $p; done
+for p in $(pgrep -x omnidd); do ktrace -c -p $p -f $KTF; done
 chmod 600 $KTF
 PSVISIBLE=$(kdump -f $KTF | grep -E "ARGS|EXEC|NAMI|CALL" | grep -c deadbeefcafe9911)
 ANYWHERE=$(kdump -f $KTF | grep -c deadbeefcafe9911)
@@ -2063,7 +2072,7 @@ $OMNID load $TDIR/c38z.toml >/dev/null && $OMNID commit --comment "T38 teardown"
     && ok "T38 teardown ok" || bad "T38 teardown failed"
 
 echo
-echo "== T39: gNMI northbound (v0.13.5: config op redaction + gateway) =="
+echo "== T39: config-op redaction (the retired gNMI read surface) =="
 # the config op is the gateway's Get(/config) surface; reads must
 # never disclose embedded secret values (same redaction rules as
 # diff; pushes carry values through load, which never echoes)
@@ -2095,66 +2104,24 @@ echo "$CONF" | grep -q '"committed"' && echo "$CONF" | grep -q '"candidate"' \
     && ok "config op exposes committed + candidate blobs" || bad "config op shape wrong"
 echo "$CONF" | grep -q '<redacted>' \
     && ok "candidate carries the redaction marker" || bad "redaction marker missing (vacuous pass?)"
-# the gateway: binary + rc.d + live localhost listener
-[ -x /usr/local/sbin/omnid-gnmi ] && ok "omnid-gnmi installed" || bad "omnid-gnmi missing"
-[ -f /etc/rc.d/omnidgnmi ] && ok "rc.d gateway unit present" || bad "rc.d gateway unit missing"
-rcctl start omnidgnmi 2>/dev/null
-sleep 2
-netstat -an | grep -q "127.0.0.1.57400" \
-    && ok "gNMI gateway listening on 127.0.0.1:57400 (localhost-only)" \
-    || bad "gateway not listening on 57400"
-# the gateway serves the real daemon: gNMI Capabilities exchange
-# through it (grpc handshake = TCP; assert the listener answers)
-rcctl stop omnidgnmi 2>/dev/null
 # candidate back to committed (the embedded-key candidate is never
 # committed; restore so later state is clean)
 $OMNID load /var/omnid/committed.conf >/dev/null 2>&1
 
 echo
-echo "== T40: gNMI gateway auth (v0.14.0: token required — pentest regression) =="
-# v0.13.5 shipped the root gateway with NO client auth — an
-# unprivileged local user's unauthenticated Set changed the committed
-# config and created an interface (live-proven, then rolled back).
-# Every RPC now requires the token; these prove the gate per-method.
-useradd -m -s /bin/sh omnprobe 2>/dev/null
-rcctl start omnidgnmi 2>/dev/null
-sleep 2
-netstat -an | grep -q "127.0.0.1.57400" \
-    && ok "gateway listening" || bad "gateway not listening"
-printf "\x00\x00\x00\x00\x00" > /tmp/grpc-empty.bin
-chmod 644 /tmp/grpc-empty.bin
-for m in Capabilities Get Set Subscribe; do
-    su - omnprobe -c "curl -s --http2-prior-knowledge -X POST -H 'content-type: application/grpc' -H 'te: trailers' --data-binary @/tmp/grpc-empty.bin -o /dev/null -D /tmp/t40-h.txt http://127.0.0.1:57400/gnmi.gNMI/$m" >/dev/null 2>&1
-    grep -q "grpc-status: 7" /tmp/t40-h.txt \
-        && ok "unauthenticated $m denied (PERMISSION_DENIED)" \
-        || bad "unauthenticated $m NOT denied"
-done
-su - omnprobe -c "curl -s --http2-prior-knowledge -X POST -H 'content-type: application/grpc' -H 'te: trailers' -H 'authorization: Bearer WRONG' --data-binary @/tmp/grpc-empty.bin -o /dev/null -D /tmp/t40-h2.txt http://127.0.0.1:57400/gnmi.gNMI/Capabilities" >/dev/null 2>&1
-grep -q "grpc-status: 7" /tmp/t40-h2.txt \
-    && ok "wrong token denied" || bad "wrong token accepted"
-# the box must be untouched by all those attempts
-$OMNID status | grep -q "PENDING" && bad "an unauthenticated push landed!" \
-    || ok "no push landed (commit state untouched)"
-# token invariants across a daemon restart: the supervisor chown -R
-# would claim the token for _omnid; the restore must hold
-rcctl restart omnid >/dev/null 2>&1
-sleep 3
-[ "$(stat -f '%Su' /var/omnid/gnmi-token)" = "root" ] \
-    && ok "token stays root-owned across daemon restarts" \
-    || bad "token ownership lost to the supervisor chown loop"
-[ "$(stat -f '%Lp' /var/omnid/gnmi-token)" = "600" ] \
-    && ok "token stays 0600" || bad "token mode wrong"
-# the token must never appear in argv (ps(1) is world-readable)
-ps -axww -o command | grep "[o]mnid-gnmi" | grep -q "$(cat /var/omnid/gnmi-token)" \
-    && bad "TOKEN VISIBLE IN ARGV" || ok "token never in argv (file-based)"
-# a world-readable token file must be refused at startup
-cp /var/omnid/gnmi-token /tmp/t40-bad && chmod 644 /tmp/t40-bad
-/usr/local/sbin/omnid-gnmi --auth-file /tmp/t40-bad 2>&1 | grep -q "REFUSING TO SERVE" \
-    && ok "gateway refuses a world-readable token file" \
-    || bad "gateway served with a bad token file"
-rm -f /tmp/t40-bad
-userdel -r omnprobe 2>/dev/null
-rcctl stop omnidgnmi 2>/dev/null
+echo "== T40: authenticated Ada control interface (W5/W5.4) =="
+# The retired gNMI gateway is intentionally absent. The supported automation
+# surface is the root-only Unix control listener, with the same auth, forwarding,
+# streaming, ownership, restart, and bind-fence checks on the installed service.
+CL=$TDIR/control-live.out
+if sh "$ROOT/ada/tests/run_control_live.sh" > "$CL" 2>&1; then
+    ok "omnid_control live suite passed"
+else
+    bad "omnid_control live suite failed"
+fi
+grep -q "PASS live \[control\] (26 checks)" "$CL" \
+    && ok "all 26 control-live checks reported PASS" \
+    || bad "control-live all-green marker missing"
 
 echo
 echo "== T41: rollback u64 bounds + lock survivability (v1.0.1 pentest regression) =="
@@ -2275,45 +2242,28 @@ omnid status | grep -q "live == committed: true" && ok "T42: converged at end" \
     || bad "T42: not converged at end"
 
 echo
-echo "== T43: gateway port impersonation refusal (v1.0.3 pentest regression) =="
-# v1.0.3 pentest: 57400 is in the UNPRIVILEGED bind range — a local
-# user holding it while the gateway is down receives automation's
-# bearer token (live-proven end-to-end this pass: captured + decoded).
-# The suite tests the CODE regression deterministically: whatever
-# holds the port, the gateway must refuse to serve, NAME the
-# impersonation vector, and exit 2. (The unprivileged-bind half is a
-# kernel property of ports >1024, proven by the live harvest; the
-# su-launched hold proved too flaky under the suite's environment.)
-rcctl stop omnidgnmi >/dev/null 2>&1
-sleep 2
-python3 - <<'PYEOF' &
-import socket, time
-s = socket.socket()
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-for _ in range(100):
-    try:
-        s.bind(("127.0.0.1", 57400)); break
-    except OSError:
-        time.sleep(0.2)
-s.listen(1)
-time.sleep(60)
-PYEOF
-HOLDPID=$!
-sleep 2
-timeout 15 /usr/local/sbin/omnid-gnmi --auth-file /var/omnid/gnmi-token > /tmp/t43-gw.out 2>&1
-grep -q "IMPERSONATING" /tmp/t43-gw.out \
-    && ok "T43: bind-conflict refusal names the impersonation vector" \
-    || bad "T43: bind refusal does not name impersonation ($(tr '\n' ' ' < /tmp/t43-gw.out | cut -c1-80))"
-timeout 15 /usr/local/sbin/omnid-gnmi --auth-file /var/omnid/gnmi-token >/dev/null 2>&1
-[ $? -eq 2 ] && ok "T43: gateway exits 2 on bind conflict (fail closed)" \
-    || bad "T43: gateway exit code on bind conflict is not 2"
-kill $HOLDPID 2>/dev/null
-pkill -f "import socket, time" 2>/dev/null
-sleep 1
-rcctl start omnidgnmi >/dev/null 2>&1; sleep 2
-rcctl check omnidgnmi >/dev/null 2>&1 \
-    && ok "T43: gateway restarts clean after release" \
-    || bad "T43: gateway did not come back"
+echo "== T43: control-socket impersonation refusal (W5.3) =="
+# A second listener must preserve the live root-owned Unix socket and fail
+# closed with the impersonation/stale-path diagnostic. This replaces the
+# retired gNMI TCP-port conflict case with the production control boundary.
+/usr/local/sbin/omnid_control > $TDIR/t43-control.out 2>&1
+RC=$?
+grep -q "possible impersonation or stale socket" $TDIR/t43-control.out \
+    && [ $RC -ne 0 ] && [ -S /var/omnid-control/sock ] \
+    && ok "T43: bind conflict preserves the live control socket and fails closed" \
+    || bad "T43: control bind-conflict fence failed (exit $RC)"
+rcctl check omnid_control >/dev/null 2>&1 \
+    && ok "T43: installed control service survives the conflict" \
+    || bad "T43: installed control service was damaged"
+
+echo
+echo "== T44: installer non-regular seed safety (W7) =="
+if ksh "$ROOT/tests/installer-nonregular.sh" > "$TDIR/t44-installer.out" 2>&1; then
+    ok "T44: FIFO/symlink seed safety, sentinel preservation, service health"
+else
+    bad "T44: installer non-regular seed regression failed"
+    cat "$TDIR/t44-installer.out"
+fi
 
 echo
 echo "== summary =="

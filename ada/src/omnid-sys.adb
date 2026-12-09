@@ -327,6 +327,11 @@ package body Omnid.Sys is
          then
             Csys.C_Exit (127);
          end if;
+         --  Match Command::output: only the dup'd stdio descriptors survive
+         --  exec.  Retaining the original write ends here lets a daemonized
+         --  child hold our Drain open forever even after it redirects stdio.
+         Csys.C_Close (Out_Fds (1));
+         Csys.C_Close (Err_Fds (1));
          --  the sync write end dies with the exec (CLOEXEC) or
          --  carries one errno byte back if execv fails
          if Csys.C_Fcntl (Sync_Fds (1), Csys.F_Setfd, Csys.Fd_Cloexec)
@@ -1030,6 +1035,12 @@ package body Omnid.Sys is
         Csys.C_Lstat (IC.To_C (Path), St) = 0
         and then (St.Uid /= 0
                   or else (St.Mode and Csys.S_Ifmt) /= Csys.S_Ifreg);
+      if Wrong_Owner then
+         --  Truncating a stale child-owned/non-regular path preserves its
+         --  ownership (or follows a symlink). Recreate it as the Rust
+         --  parent does so iked's check_secrecy sees a root-owned file.
+         Csys.C_Unlink (IC.To_C (Path));
+      end if;
       Exists := Csys.C_Stat (IC.To_C (Path), St) = 0;
       if Wrong_Owner or else not Exists then
          Fd := Csys.C_Open (IC.To_C (Path),

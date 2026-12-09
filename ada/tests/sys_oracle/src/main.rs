@@ -467,6 +467,26 @@ fn main() {
             println!("probe.dev_pf=open_err");
         }
         println!("end=harden-parent");
+    } else if mode == "daemon-fds" {
+        let t0 = std::time::Instant::now();
+        let r = sys::run("/bin/sh", &["-c", "sleep 5 >/dev/null 2>&1 &"]);
+        println!("daemon_fds.ms={}", t0.elapsed().as_millis());
+        match r {
+            Ok((code, _out, _err)) => println!("daemon_fds.code={}", code),
+            Err(_) => println!("daemon_fds.code=ERR"),
+        }
+    } else if mode == "iked-root-write" {
+        use std::os::unix::fs::MetadataExt;
+        let w = sys::iked_validate_write("# W7 owner probe\n");
+        println!("iked_write.ok={}", if w.is_ok() { "yes" } else { "no" });
+        match std::fs::symlink_metadata(sys::IKED_VALIDATE_TMP) {
+            Ok(m) => println!("iked_write.uid={}", m.uid()),
+            Err(_) => println!("iked_write.uid=-1"),
+        }
+        match sys::run(privsep::IKED, &["-n", "-f", sys::IKED_VALIDATE_TMP]) {
+            Ok((code, _out, _err)) => println!("iked_write.code={}", code),
+            Err(_) => println!("iked_write.code=ERR"),
+        }
     } else if mode == "rpc-generate" {
         rpc_mode::generate();
     } else if mode == "rpc" {

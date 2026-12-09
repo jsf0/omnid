@@ -3,12 +3,7 @@ package body Omnid.Control with SPARK_Mode is
 
    Prefix : constant String := "OMNID/1" & ASCII.LF;
 
-   type Span_Result is record
-      Ok    : Boolean := False;
-      First : Natural := 0;
-      Len   : Natural := 0;
-      Next  : Natural := 0;
-   end record;
+   subtype Span_Result is Field_Span;
 
    Max_Operation_Args : constant := 4;
    type Span_Array is array (1 .. Max_Operation_Args) of Span_Result;
@@ -83,6 +78,47 @@ package body Omnid.Control with SPARK_Mode is
       return (Ok => True, First => Pos, Len => Len,
               Next => Pos + Len + 1);
    end Scan_Field;
+
+   function Field (Frame : String; Index : Positive) return Field_Span is
+      Pos   : Natural := Prefix'Length + 1;
+      Found : Field_Span;
+   begin
+      if Frame'Length < Prefix'Length
+        or else Frame (1 .. Prefix'Length) /= Prefix
+      then
+         return (Ok => False, First => 0, Len => 0, Next => 0);
+      end if;
+      for K in 1 .. Index loop
+         pragma Loop_Invariant (K <= Index);
+         pragma Loop_Invariant (Pos >= 1 and then Pos <= Frame'Last + 1);
+         Found := Scan_Field (Frame, Pos);
+         if not Found.Ok then
+            return (Ok => False, First => 0, Len => 0, Next => 0);
+         end if;
+         if K = Index then
+            return Found;
+         end if;
+         Pos := Found.Next;
+      end loop;
+      return (Ok => False, First => 0, Len => 0, Next => 0);
+   end Field;
+
+   function Field_Bytes (Frame : String; Span : Field_Span) return String is
+   begin
+      declare
+         --  FLOW HYGIENE only: every element is overwritten below; the
+         --  loop invariant must not depend on these initial NULs.
+         Result : String (1 .. Span.Len) := (others => ASCII.NUL);
+      begin
+         for J in Result'Range loop
+            pragma Loop_Invariant
+              (for all K in Result'First .. J - 1 =>
+                 Result (K) = Frame (Span.First + K - Result'First));
+            Result (J) := Frame (Span.First + J - Result'First);
+         end loop;
+         return Result;
+      end;
+   end Field_Bytes;
 
    function Matches
      (Frame : String; Span : Span_Result; Text : String) return Boolean

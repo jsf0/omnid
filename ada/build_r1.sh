@@ -80,4 +80,7 @@ gnatmake -D "$A/obj" \
 gnatmake -D "$A/obj" \
   -I"$A/src" -I"$A/../spark-core/src" \
   -o "$A/bin/omnid-ada" omnid_main.adb
-echo "built: w4_sys_test w4_privsep_test w4_store_test w4_watcher_test w4_sysctl_test w4_resolver_test w4_route_test w4_unbound_test w4_dhcpd_test w4_iked_test w4_bgpd_test w4_wg_test w4_iface_test w4_pf_test w4_registry_test w4_event_test w4_toml_test w4_txn_test w4_rpc_test w4_privops_test w4_daemon_test omnidd-ada omnid-ada"
+gnatmake -D "$A/obj" \
+  -I"$A/src" -I"$A/../spark-core/src" \
+  -o "$A/bin/omnid-control-ada" omnid_control.adb
+echo "built: w4_sys_test w4_privsep_test w4_store_test w4_watcher_test w4_sysctl_test w4_resolver_test w4_route_test w4_unbound_test w4_dhcpd_test w4_iked_test w4_bgpd_test w4_wg_test w4_iface_test w4_pf_test w4_registry_test w4_event_test w4_toml_test w4_txn_test w4_rpc_test w4_privops_test w4_daemon_test omnidd-ada omnid-ada omnid-control-ada"

@@ -1,12 +1,13 @@
-# omnid control protocol — W5.1 request core
+# omnid control protocol — W5.1 request core + W5.2 transport
 
-This document specifies the Ada-native control request grammar implemented
-by `spark-core/src/omnid-control.ad[sb]`. It is the fixed-text replacement
-for the retired gNMI gateway, not a second privileged dispatch path. A
-later W5 transport increment will accept these frames and translate them
-to the existing CLI-over-Unix-socket operations.
+This document specifies the Ada-native control protocol implemented by
+`spark-core/src/omnid-control.ad[sb]` and
+`ada/src/omnid-controlsrv.ad[sb]`. It is the fixed-text replacement for
+the retired gNMI gateway, not a second privileged dispatch path. The W5.2
+listener validates these frames and translates accepted operations through
+the existing Ada CLI's daemon call and renderer.
 
-## 1. Framing
+## 1. Request framing
 
 A request is:
 
@@ -31,8 +32,8 @@ applied.
 The first field is the presented token and the second is the operation.
 The operation determines the exact number of remaining fields. Fewer or
 more arguments are rejected. The complete frame is capped at
-**4,198,400 bytes** (`4 MiB + 4096`), enforced by the caller before the
-SPARK entry point. At most four operation arguments exist in version 1.
+**4,198,400 bytes** (`4 MiB + 4096`). At most four operation arguments
+exist in version 1.
 
 Example, annotated without implying that the annotation bytes are present:
 
@@ -59,17 +60,20 @@ The actual frame is the single byte sequence
   integer, flag, or severity validation. Syntactic framing errors are not
   authentication oracles and may be rejected immediately.
 - `Accepted` is returned only for a known operation with the exact
-  argument count and valid wire-level arguments. The evaluation function
-  is pure: denial cannot dispatch or mutate anything.
+  argument count and valid wire-level arguments. Evaluation is pure:
+  denial cannot dispatch or mutate anything.
 
 The token is never an argv value and must never be logged. It appears in
-the request frame by design. The token file remains a root-owned regular
-0600 file, loaded once by the future listener; transport/file-stat checks
-are W5.2 work and are not claimed by this core-only increment.
+the request frame by design. The listener loads the stored token once at
+startup from a root-owned regular 0600 file, using both `lstat` and
+`fstat`; symlinks, non-root ownership, group/other permission bits,
+non-regular files, missing files, invalid UTF-8, and wrong-length tokens
+all refuse service before binding.
 
-`Accepted` does not bypass daemon semantics. TOML parsing, text/UTF-8
-requirements, secret-name validation, model checks, commit-confirm
-behavior, and every privileged parent validation still run downstream.
+`Accepted` does not bypass daemon semantics. TOML parsing, secret-name
+validation, model checks, commit-confirm behavior, and every privileged
+parent validation still run downstream. The forwarder separately checks
+text/UTF-8 requirements before constructing daemon JSON.
 
 ## 3. Version 1 operation table
 
@@ -89,9 +93,9 @@ and overflow rejected.
 | `secret_ls` | none | List secret names only |
 | `load` | `content` | Raw TOML candidate content; empty content is grammatically valid and is left for TOML semantics to reject or accept |
 | `rollback` | `n-or-empty` | Empty selects the pending path; otherwise a canonical `u64` rollback count |
-| `commit` | `confirm-secs-or-empty`, `comment` | Empty timer selects the daemon default; comment is raw field content |
+| `commit` | `confirm-secs-or-empty`, `comment` | Empty timer omits `confirm_secs` and selects the daemon default; empty comment omits the comment field |
 | `secret_rm` | `name` | Remove a secret; the proved name/path validators still run downstream |
-| `secret_set` | `name`, `content` | Store a secret; content is capped at **4096 bytes**, empty content is preserved, and text validity is checked downstream |
+| `secret_set` | `name`, `content` | Store a secret; content is capped at **4096 bytes**, empty content is preserved, and text validity is checked before JSON construction |
 | `audit` | `fix`, `quiet` | Binary flags; `quiet` retains the CLI's rendering/cron distinction |
 | `log` | `n`, `json`, `min-severity`, `follow` | Canonical `u64` count, binary JSON and follow flags, and empty/`warn`/`err`/`crit` severity |
 
@@ -99,26 +103,101 @@ Version 1 deliberately uses the daemon's operation spellings where they
 differ from CLI syntax: `debug_hash`, `secret_ls`, `secret_rm`, and
 `secret_set` are wire operations, not shell argv strings.
 
-## 4. Assurance and current scope
+The empty-commit-comment encoding means that an explicitly supplied empty
+comment cannot be distinguished from an omitted comment in version 1. This
+is a recorded representational limit; nonempty comments round-trip exactly.
+
+## 4. Response framing (W5.2)
+
+A response uses the same prefix, netstrings, and terminator:
+
+```text
+OMNID/1 LF
+<outcome> <operation> <exit-code> <stdout> <stderr> END LF
+```
+
+The angle-bracket names describe the five fields, not literal bytes.
+`exit-code` is a canonical nonnegative decimal integer. `stdout` and
+`stderr` are raw length-prefixed bytes and exactly match the existing Ada
+CLI for forwarded operations. No token or request field is echoed.
+
+Outcomes are:
+
+- `ok`: accepted operation with exit code 0.
+- `error`: accepted operation with a nonzero operator/transport exit code.
+- `deny`: authentication failed; exit code 1 and no daemon connection.
+- `reject`: malformed, oversized, unsupported, or otherwise invalid
+  request; normally exit code 2 and no daemon connection.
+
+A daemon-unreachable result preserves the CLI's exit code 3. Operator
+failures preserve codes 1 and 4, including the auto-revert failure text.
+There is exactly one request and one response per connection. The client
+must half-close its write side after sending the request; the server reads
+up to the frame cap, evaluates, writes the response, and closes. A client
+that does not finish the request reaches the 30-second socket read timeout
+and is rejected rather than holding the accept loop forever.
+
+## 5. Listener security and CLI reuse
+
+Production defaults are:
+
+```text
+listener:    /var/omnid/control.sock
+stored token:/var/omnid/control-token
+daemon:      /var/omnid/sock
+```
+
+`OMNID_CONTROL_SOCKET`, `OMNID_CONTROL_TOKEN`, and `OMNID_SOCKET` are
+isolated-fixture overrides; production defaults are unchanged.
+
+The listener:
+
+- sets `umask(077)` before binding;
+- refuses an existing socket path instead of unlinking it, with an
+  impersonation/stale-socket diagnostic;
+- makes socket `chmod(0600)` failure fatal;
+- checks `getpeereid == 0` on every accepted connection;
+- applies 30-second send/receive timeouts and a hard request-size cap;
+- after token load and bind, unveils only the daemon socket `rw`, token
+  file `r`, and `/dev/log` `rw`, locks the veil, and pledges
+  `stdio unix rpath` (no `inet`, `proc`, `exec`, or write promises);
+- serves connections serially, with no unbounded task/fd creation;
+- forwards only through `Omnid.Cli.Daemon_Call`, then uses
+  `Omnid.Cli.Render_Response` for operator output and exit status.
+
+`log` with `follow=1` is rejected with exit code 2 and the explicit message
+`log follow requires a streaming client`. Version 1 is one-response
+request/response, not a streaming subscription; a future streaming design
+must not pretend that a single finite response is equivalent to `log -f`.
+
+## 6. Assurance and current scope
 
 `Omnid.Control` is SPARK code with bounded indices and arithmetic,
 explicit no-gap/frame preconditions, parser-span postconditions, loop
-invariants, and the contract that `Accepted` implies a known operation.
-The assurance target for this parser is **Silver: absence of runtime
-errors on all bounded inputs**, not a claim that the entire protocol has a
-formal language-level Gold proof.
+invariants, byte-identity field accessors, and the contract that
+`Accepted` implies a known operation. The parser assurance target is
+**Silver: absence of runtime errors on bounded inputs**, not a claim that
+the entire protocol has a language-level Gold proof.
 
-`spark-core/tests/run_control.sh` is a specification-golden conformance
-suite. It covers every operation shape, malformed and truncated frames,
-non-canonical and overflowing lengths, wrong/missing/short/overlong
-tokens, unknown verbs, authentication-before-scalar-validation, `u64`
-boundaries, 256/257-byte tokens, 4096/4097-byte secrets, the total frame
-cap, and deterministic arbitrary-byte robustness inputs. This is a new
-protocol, so there is no older Rust function to copy as a verbatim oracle;
-the required behavioral differential against the current CLI-over-UDS
-path belongs to the W5.2 listener/forwarder increment.
+`spark-core/tests/run_control.sh` covers every operation shape, field
+access, malformed and truncated frames, non-canonical and overflowing
+lengths, wrong/missing/short/overlong tokens, unknown verbs,
+authentication-before-scalar-validation, `u64` boundaries, 256/257-byte
+tokens, 4096/4097-byte secrets, the total frame cap, and deterministic
+arbitrary-byte robustness inputs.
 
-Not included in W5.1: a listener, token-file `stat` checks, response
-framing, CLI rendering, forwarding, TCP, TLS, installer changes, or live
-deployment. Native ssh remains the remote path; TCP/TLS stay deferred
-under YAGNI.
+This is a new protocol, so there is no older Rust function to copy as a
+verbatim oracle. `ada/tests/run_controlsrv.sh` supplies the behavioral
+differential instead: **16 operation cases** compare direct Ada CLI versus
+control-client stdout, stderr, exit status, and canonical outgoing daemon
+JSON. Attack cases cover wrong tokens, bad token mode/owner/symlink/missing
+file, bind conflict, malformed and oversized frames, invalid UTF-8,
+oversized secrets, follow-without-streaming, and token disclosure in
+output/logs. Rejection cases run without a daemon fixture, so an attempted
+forward would fail the test.
+
+Not included in W5.2: installer/service enablement, live deployment,
+streaming follow, TCP, or TLS. W5.3 must generate or restore the token's
+root ownership AFTER any recursive `/var/omnid` chown, preserving the
+v0.14.0 ownership-island fix. Native ssh remains the remote path;
+TCP/TLS stay deferred under YAGNI.

@@ -2,6 +2,31 @@
 
 ## PICKUP — start here in a new session (update this block first)
 
+**W5.2 UNIX CONTROL LISTENER COMPLETE (2026-12-09):**
+`Omnid.Controlsrv` + `omnid_control.adb` implement the authenticated
+fixed-text control transport; `Omnid.Cli` now exposes its existing daemon
+call and operator renderer, so forwarding and output/exit behavior share
+one implementation. The listener loads a root-owned regular 0600 token
+via lstat+fstat, refuses stale sockets instead of unlinking them, enforces
+0600 and root-peer gates, caps requests at 4,198,400 bytes, and serves one
+half-closed request/response with 30-second timeouts. After bind it
+unveils only the daemon socket `rw`, token file `r`, and `/dev/log` `rw`,
+locks the veil, and pledges `stdio unix rpath`; the full suite passes in
+that profile. Responses carry outcome, operation, exit code, stdout, and
+stderr in the same netstring framing. `Omnid.Control.Field/Field_Bytes`
+provide byte-identical extraction through the proved scanner.
+Differentials: **16 CLI cases** (stdout, stderr, exit, canonical outgoing
+JSON) plus wrong-token, token mode/owner/symlink/missing, bind conflict,
+malformed/oversized frame, UTF-8, secret-size, follow, and token-leak
+attacks. Control goldens: **174/174 on host and r1**. Full anchored gate:
+**4518 obligations, 0 unproved** (31 flow + 4487 provers; 177
+subprograms / 10 units). All 12 spark-core suites and the exact-source
+**22-suite r1 battery are ALL-SUITES-GREEN**. Semgrep 0 and every changed
+file is gitleaks-clean. No installer or live deployment is included.
+NEXT: **W5.3** — installer/service integration and live control-interface
+pentest/deployment, preserving root token ownership after any recursive
+chown. Streaming follow remains a separate design, not implied by W5.2.
+
 **W5.1 CONTROL REQUEST CORE COMPLETE (2026-12-08):** open question 2
 is DECIDED in favor of bounded fixed-text netstring framing, not JSON.
 `Omnid.Control` parses and authenticates every existing CLI operation

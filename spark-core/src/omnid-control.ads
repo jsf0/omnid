@@ -27,6 +27,51 @@ package Omnid.Control with SPARK_Mode is
       Op       : Operation := Op_Unknown;
    end record;
 
+   type Field_Span is record
+      Ok    : Boolean := False;
+      First : Natural := 0;
+      Len   : Natural := 0;
+      Next  : Natural := 0;
+   end record;
+
+   --  Return the Nth syntactically present netstring without assigning
+   --  operation semantics.  Evaluate remains the authorization gate;
+   --  these accessors let a validated forwarder reuse the same scanner.
+   function Field (Frame : String; Index : Positive) return Field_Span
+   with
+     Pre => Frame'First = 1
+            and then Frame'Last >= Frame'First - 1
+            and then Frame'Last <= Max_Frame_Length
+            and then Frame'Length <= Max_Frame_Length,
+     Post =>
+       (if Field'Result.Ok then
+          Field'Result.First >= 1
+          and then Field'Result.First <= Max_Frame_Length
+          and then Field'Result.Len <= Max_Frame_Length
+          and then Field'Result.Next >= 1
+          and then Field'Result.Next <= Max_Frame_Length + 1
+          and then Field'Result.First + Field'Result.Len <= Frame'Last + 1
+          and then Field'Result.Next <= Frame'Last + 1
+          and then Field'Result.Next =
+            Field'Result.First + Field'Result.Len + 1);
+
+   function Field_Bytes (Frame : String; Span : Field_Span) return String
+   with
+     Pre => Frame'First = 1
+            and then Frame'Last >= Frame'First - 1
+            and then Frame'Last <= Max_Frame_Length
+            and then Frame'Length <= Max_Frame_Length
+            and then Span.Ok
+            and then Span.First >= 1
+            and then Span.First <= Frame'Last + 1
+            and then Span.Len <= Frame'Last
+            and then Span.First + Span.Len <= Frame'Last + 1,
+     Post => Field_Bytes'Result'Length = Span.Len
+             and then
+               (for all J in Field_Bytes'Result'Range =>
+                  Field_Bytes'Result (J) =
+                    Frame (Span.First + J - Field_Bytes'Result'First));
+
    --  Total over every bounded 1-based byte string.  After syntactic
    --  framing, authentication precedes scalar argument validation.
    --  Accepted implies a known verb; Denied never dispatches anything

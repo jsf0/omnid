@@ -998,3 +998,28 @@ child's unveil — it walks above `/var/omnid` and fails at `/var`. Its
 `Ensure_Dir` helper stops at the first existing ancestor, preserving
 JSONL event appends under the hardened child. Fresh `DAEMON_UP` records
 are checked on the running service as part of deployment verification.
+
+## W5.2 — authenticated Unix control listener
+
+`omnid-controlsrv.ad[sb]` + `omnid_control.adb` implement the fixed-text
+control transport of `../docs/CONTROL-PROTOCOL.md`. The listener loads a
+root-owned regular 0600 token once (lstat + fstat), refuses bad ownership,
+mode, type, or token length before binding, binds a 0600 Unix socket with
+fatal chmod and no stale-socket unlink, checks `getpeereid == 0` on every
+client, caps requests at 4,198,400 bytes, and serves one half-closed
+request/response per connection with 30-second timeouts. After bind it
+unveils only the daemon socket `rw`, token file `r`, and `/dev/log` `rw`,
+locks the veil, and pledges `stdio unix rpath`; the complete differential
+and attack suite also passes inside that hardening profile.
+
+Accepted requests are translated through `Omnid.Cli.Daemon_Call` and
+`Omnid.Cli.Render_Response`; there is no second privileged path and no
+second operator renderer. Responses carry outcome, operation, exit code,
+stdout, and stderr as raw length-prefixed fields. Version 1 rejects
+`log follow=1` explicitly because it is not a streaming subscription.
+
+`tests/run_controlsrv.sh` compares **16 operation cases** for stdout,
+stderr, exit status, and canonical outgoing daemon JSON, then replays
+protocol/auth/token-file/UTF-8/size/bind attacks without a daemon fixture.
+`tests/runall.sh` now includes this as the **22nd suite**. No installer or
+live service enablement is part of W5.2.

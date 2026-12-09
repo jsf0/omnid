@@ -12,8 +12,6 @@ with Omnid.Proto;
 with Omnid.Sys;
 
 package body Omnid.Cli is
-   package US renames Ada.Strings.Unbounded;
-   package Jx renames Omnid.Jsonx;
    package IC renames Interfaces.C;
    use type IC.int;
    use type IC.long;
@@ -142,12 +140,6 @@ package body Omnid.Cli is
         and then Bool_Field (F.all, "fixed");
    end Fixed_Flag;
 
-   type Call_R is record
-      Ok    : Boolean := False;
-      Value : Jx.Json_Value;
-      Err   : US.Unbounded_String;
-   end record;
-
    function Socket_Path return String is
    begin
       return Ada.Environment_Variables.Value ("OMNID_SOCKET");
@@ -202,7 +194,14 @@ package body Omnid.Cli is
      (if S'Length >= Width then S
       else S & (1 .. Width - S'Length => ' '));
 
-   procedure Print_Preimage (Text : String) is
+   procedure Append_Line
+     (Acc : in out US.Unbounded_String; S : String) is
+   begin
+      US.Append (Acc, S & ASCII.LF);
+   end Append_Line;
+
+   procedure Print_Preimage
+     (Text : String; Acc : in out US.Unbounded_String) is
       Pos : Natural := Text'First;
    begin
       while Pos <= Text'Last loop
@@ -212,14 +211,15 @@ package body Omnid.Cli is
             while E <= Text'Last and then Text (E) /= ASCII.LF loop
                E := E + 1;
             end loop;
-            Ada.Text_IO.Put_Line ("  " & Text (Pos .. E - 1));
+            Append_Line (Acc, "  " & Text (Pos .. E - 1));
             Pos := E + 1;
          end;
       end loop;
    end Print_Preimage;
 
    procedure Print_Issues
-     (Resp : Jx.Json_Value; Adapter, Label : String) is
+     (Acc  : in out US.Unbounded_String;
+      Resp : Jx.Json_Value; Adapter, Label : String) is
       A : constant Jx.Json_Ref := Proto.Obj_Field (Resp, "adapters");
    begin
       if A = null or else A.Kind /= Jx.J_Obj then return; end if;
@@ -231,34 +231,38 @@ package body Omnid.Cli is
             C : Jx.Json_Vectors.Cursor := Jx.Json_Vectors.First (V.A);
          begin
             while Jx.Json_Vectors.Has_Element (C) loop
-               Ada.Text_IO.Put_Line
-                 ("  " & Label & Jx.To_Compact (Jx.Json_Vectors.Element (C).all));
+               Append_Line
+                 (Acc, "  " & Label
+                  & Jx.To_Compact (Jx.Json_Vectors.Element (C).all));
                Jx.Json_Vectors.Next (C);
             end loop;
          end;
       end;
    end Print_Issues;
 
-   procedure Print_Ok (Op : String; Resp : in out Jx.Json_Value) is
+   procedure Render_Into
+     (Op   : String;
+      Resp : in out Jx.Json_Value;
+      Acc  : in out US.Unbounded_String) is
    begin
       if Op = "status" then
-         Ada.Text_IO.Put_Line ("pf enabled      : " & Bool_Text (Bool_Field (Resp, "pf_enabled")));
+         Append_Line (Acc, "pf enabled      : " & Bool_Text (Bool_Field (Resp, "pf_enabled")));
          declare
             Sha : constant String := Str_Field (Resp, "committed_sha256", "none");
          begin
-            Ada.Text_IO.Put_Line ("committed       : "
+            Append_Line (Acc, "committed       : "
               & Prefix16 (Sha)
               & " (" & Str_Field (Resp, "committed_comment", "no commits yet") & ")");
          end;
-         Ada.Text_IO.Put_Line ("candidate differs: " & Bool_Text (Bool_Field (Resp, "candidate_differs")));
-         Ada.Text_IO.Put_Line ("live == committed: " & Bool_Text (Bool_Field (Resp, "state_matches_live")));
-         Ada.Text_IO.Put_Line ("history         : "
+         Append_Line (Acc, "candidate differs: " & Bool_Text (Bool_Field (Resp, "candidate_differs")));
+         Append_Line (Acc, "live == committed: " & Bool_Text (Bool_Field (Resp, "state_matches_live")));
+         Append_Line (Acc, "history         : "
            & Num_Text (Num_Field (Resp, "history_len", 0)) & " entries");
          declare
             P : constant Jx.Json_Ref := Proto.Obj_Field (Resp, "pending");
          begin
             if P /= null and then P.Kind = Jx.J_Obj then
-               Ada.Text_IO.Put_Line ("PENDING commit-confirm: "
+               Append_Line (Acc, "PENDING commit-confirm: "
                  & Num_Text (Num_Field (P.all, "seconds_remaining", 0))
                  & "s remaining (txn " & Str_Field (P.all, "txn_id", "?") & ")");
             end if;
@@ -268,13 +272,13 @@ package body Omnid.Cli is
             Live : constant String := Str_Field (Resp, "live_sha", "?");
             Rec  : constant String := Str_Field (Resp, "recorded_sha", "<none>");
          begin
-            Ada.Text_IO.Put_Line ("live    : " & Live);
-            Ada.Text_IO.Put_Line ("recorded: " & Rec);
-            Ada.Text_IO.Put_Line ("match   : " & Bool_Text (Live = Rec));
+            Append_Line (Acc, "live    : " & Live);
+            Append_Line (Acc, "recorded: " & Rec);
+            Append_Line (Acc, "match   : " & Bool_Text (Live = Rec));
             declare
                P : constant Proto.String_Field := Proto.Get_String (Resp, "preimage");
             begin
-               if P.Kind = Proto.Field_Ok then Print_Preimage (Txt (P.Value)); end if;
+               if P.Kind = Proto.Field_Ok then Print_Preimage (Txt (P.Value), Acc); end if;
             end;
          end;
       elsif Op = "log" then
@@ -289,8 +293,8 @@ package body Omnid.Cli is
                      declare
                         E : constant Jx.Json_Ref := Jx.Json_Vectors.Element (C);
                      begin
-                        if E.Kind = Jx.J_Str then Ada.Text_IO.Put_Line (Txt (E.S));
-                        else Ada.Text_IO.Put_Line (""); end if;
+                        if E.Kind = Jx.J_Str then Append_Line (Acc, Txt (E.S));
+                        else Append_Line (Acc, ""); end if;
                      end;
                      Jx.Json_Vectors.Next (C);
                   end loop;
@@ -298,7 +302,7 @@ package body Omnid.Cli is
             end if;
          end;
       elsif Op = "diff" then
-         Raw_Write (1, Str_Field (Resp, "detail", ""));
+         US.Append (Acc, Str_Field (Resp, "detail", ""));
       elsif Op = "history" then
          declare
             A : constant Jx.Json_Ref := Proto.Obj_Field (Resp, "entries");
@@ -311,7 +315,7 @@ package body Omnid.Cli is
                      declare
                         E : constant Jx.Json_Ref := Jx.Json_Vectors.Element (C);
                      begin
-                        Ada.Text_IO.Put_Line ("seq "
+                        Append_Line (Acc, "seq "
                           & Pad_Left (Num_Text (Num_Field (E.all, "seq", 0)), 4)
                           & "  " & Pad_Right (Str_Field (E.all, "txn_id", ""), 10)
                           & "  " & Str_Field (E.all, "comment", ""));
@@ -322,37 +326,52 @@ package body Omnid.Cli is
             end if;
          end;
       elsif Op = "audit" then
-         Ada.Text_IO.Put_Line ("file drift    : " & Bool_Text (Bool_Field (Resp, "file_drift")));
-         Ada.Text_IO.Put_Line ("running drift : " & Bool_Text (Bool_Field (Resp, "running_drift")));
-         Ada.Text_IO.Put_Line ("iface drift   : " & Bool_Text (Bool_Field (Resp, "iface_drift")));
-         Ada.Text_IO.Put_Line ("wg drift      : " & Bool_Text (Bool_Field (Resp, "wg_drift")));
-         Ada.Text_IO.Put_Line ("route drift   : " & Bool_Text (Bool_Field (Resp, "route_drift")));
-         Ada.Text_IO.Put_Line ("sysctl drift : " & Bool_Text (Bool_Field (Resp, "sysctl_drift")));
-         Ada.Text_IO.Put_Line ("dhcpd drift  : " & Bool_Text (Bool_Field (Resp, "dhcpd_drift")));
-         Ada.Text_IO.Put_Line ("unbound drift: " & Bool_Text (Bool_Field (Resp, "unbound_drift")));
-         Ada.Text_IO.Put_Line ("bgpd drift   : " & Bool_Text (Bool_Field (Resp, "bgpd_drift")));
-         Ada.Text_IO.Put_Line ("iked drift   : " & Bool_Text (Bool_Field (Resp, "iked_drift")));
-         Ada.Text_IO.Put_Line ("resolv drift : " & Bool_Text (Bool_Field (Resp, "resolver_drift")));
-         Print_Issues (Resp, "interfaces", "iface issue : ");
-         Print_Issues (Resp, "wireguard", "wg issue    : ");
-         Print_Issues (Resp, "routes", "route issue : ");
-         Print_Issues (Resp, "dhcpd", "dhcpd issue : ");
-         Print_Issues (Resp, "unbound", "unbound issue: ");
+         Append_Line (Acc, "file drift    : " & Bool_Text (Bool_Field (Resp, "file_drift")));
+         Append_Line (Acc, "running drift : " & Bool_Text (Bool_Field (Resp, "running_drift")));
+         Append_Line (Acc, "iface drift   : " & Bool_Text (Bool_Field (Resp, "iface_drift")));
+         Append_Line (Acc, "wg drift      : " & Bool_Text (Bool_Field (Resp, "wg_drift")));
+         Append_Line (Acc, "route drift   : " & Bool_Text (Bool_Field (Resp, "route_drift")));
+         Append_Line (Acc, "sysctl drift : " & Bool_Text (Bool_Field (Resp, "sysctl_drift")));
+         Append_Line (Acc, "dhcpd drift  : " & Bool_Text (Bool_Field (Resp, "dhcpd_drift")));
+         Append_Line (Acc, "unbound drift: " & Bool_Text (Bool_Field (Resp, "unbound_drift")));
+         Append_Line (Acc, "bgpd drift   : " & Bool_Text (Bool_Field (Resp, "bgpd_drift")));
+         Append_Line (Acc, "iked drift   : " & Bool_Text (Bool_Field (Resp, "iked_drift")));
+         Append_Line (Acc, "resolv drift : " & Bool_Text (Bool_Field (Resp, "resolver_drift")));
+         Print_Issues (Acc, Resp, "interfaces", "iface issue : ");
+         Print_Issues (Acc, Resp, "wireguard", "wg issue    : ");
+         Print_Issues (Acc, Resp, "routes", "route issue : ");
+         Print_Issues (Acc, Resp, "dhcpd", "dhcpd issue : ");
+         Print_Issues (Acc, Resp, "unbound", "unbound issue: ");
          declare
             F : constant Jx.Json_Ref := Proto.Obj_Field (Resp, "fixed");
          begin
             if F /= null and then F.Kind = Jx.J_Obj
               and then Bool_Field (F.all, "fixed")
             then
-               Ada.Text_IO.Put_Line ("fixed         : yes (committed config re-deployed and verified)");
+               Append_Line (Acc, "fixed         : yes (committed config re-deployed and verified)");
             end if;
          end;
       else
          if Resp.Kind = Jx.J_Obj then
             Jx.Json_Object_Maps.Delete (Resp.O, "ok");
          end if;
-         Ada.Text_IO.Put_Line (Jx.To_Pretty (Resp));
+         Append_Line (Acc, Jx.To_Pretty (Resp));
       end if;
+   end Render_Into;
+
+   function Render_Ok
+     (Op : String; Resp : in out Jx.Json_Value)
+     return US.Unbounded_String
+   is
+      Acc : US.Unbounded_String;
+   begin
+      Render_Into (Op, Resp, Acc);
+      return Acc;
+   end Render_Ok;
+
+   procedure Print_Ok (Op : String; Resp : in out Jx.Json_Value) is
+   begin
+      Raw_Write (1, Txt (Render_Ok (Op, Resp)));
    end Print_Ok;
 
    function Audit_Drift (V : Jx.Json_Value) return Boolean is
@@ -364,6 +383,62 @@ package body Omnid.Cli is
         or else Bool_Field (V, "bgpd_drift") or else Bool_Field (V, "iked_drift")
         or else Bool_Field (V, "resolver_drift");
    end Audit_Drift;
+
+   function Render_Response
+     (Op          : String;
+      Audit_Quiet : Boolean;
+      CR          : in out Call_R) return Render_Result
+   is
+      R : Render_Result;
+   begin
+      if not CR.Ok then
+         R.Code := 3;
+         R.Stderr := +("omnid: " & Txt (CR.Err)
+           & " - is omnidd running?" & ASCII.LF);
+         return R;
+      end if;
+
+      if Bool_Field (CR.Value, "ok") then
+         if Op = "audit" and then Audit_Quiet then
+            declare
+               Drift : constant Boolean := Audit_Drift (CR.Value);
+               Fixed : constant Boolean := Fixed_Flag (CR.Value);
+            begin
+               if Drift or else Fixed then
+                  R.Stdout := Render_Ok (Op, CR.Value);
+                  if Drift and then not Fixed then
+                     R.Code := 1;
+                  end if;
+               end if;
+            end;
+         else
+            R.Stdout := Render_Ok (Op, CR.Value);
+         end if;
+         return R;
+      end if;
+
+      R.Code := 1;
+      R.Stderr := +("FAILED at stage "
+        & Str_Field (CR.Value, "stage", "?")
+        & ": " & Str_Field (CR.Value, "detail", "") & ASCII.LF);
+      declare
+         Rv : constant Jx.Json_Ref := Proto.Obj_Field (CR.Value, "revert");
+      begin
+         if Rv /= null and then Rv.Kind = Jx.J_Obj then
+            if Bool_Field (Rv.all, "ok") then
+               US.Append
+                 (R.Stderr, "  auto-revert: applied and VERIFIED (rung: "
+                  & Str_Field (Rv.all, "rung", "?") & ")" & ASCII.LF);
+            else
+               US.Append
+                 (R.Stderr, "  auto-revert FAILED - MANUAL CONSOLE INTERVENTION MAY BE REQUIRED"
+                  & ASCII.LF);
+               R.Code := 4;
+            end if;
+         end if;
+      end;
+      return R;
+   end Render_Response;
 
    package Seen_Maps is new Ada.Containers.Indefinite_Ordered_Maps
      (Key_Type => String, Element_Type => Boolean);
@@ -641,49 +716,18 @@ package body Omnid.Cli is
          CR : Call_R := Daemon_Call (Req, 30);
       begin
          Jx.Free_Json (Req);
-         if not CR.Ok then
-            Put_Err ("omnid: " & Txt (CR.Err) & " - is omnidd running?");
-            Ada.Command_Line.Set_Exit_Status (3);
-            return;
-         end if;
-         if Bool_Field (CR.Value, "ok") then
-            if Txt (Op) = "audit" and then Audit_Quiet then
-               declare
-                  Drift : constant Boolean := Audit_Drift (CR.Value);
-                  Fixed : constant Boolean := Fixed_Flag (CR.Value);
-               begin
-                  if Drift or else Fixed then
-                     Print_Ok (Txt (Op), CR.Value);
-                     if Drift and then not Fixed then
-                        Ada.Command_Line.Set_Exit_Status (1);
-                     end if;
-                  end if;
-               end;
-            else
-               Print_Ok (Txt (Op), CR.Value);
-            end if;
-            Jx.Free_Json (CR.Value);
-            return;
-         end if;
-         Put_Err ("FAILED at stage " & Str_Field (CR.Value, "stage", "?")
-           & ": " & Str_Field (CR.Value, "detail", ""));
          declare
-            Rv : constant Jx.Json_Ref := Proto.Obj_Field (CR.Value, "revert");
+            R : constant Render_Result :=
+              Render_Response (Txt (Op), Audit_Quiet, CR);
          begin
-            if Rv /= null and then Rv.Kind = Jx.J_Obj then
-               if Bool_Field (Rv.all, "ok") then
-                  Put_Err ("  auto-revert: applied and VERIFIED (rung: "
-                    & Str_Field (Rv.all, "rung", "?") & ")");
-               else
-                  Put_Err ("  auto-revert FAILED - MANUAL CONSOLE INTERVENTION MAY BE REQUIRED");
-                  Ada.Command_Line.Set_Exit_Status (4);
-                  Jx.Free_Json (CR.Value);
-                  return;
-               end if;
+            Raw_Write (1, Txt (R.Stdout));
+            Raw_Write (2, Txt (R.Stderr));
+            if R.Code /= 0 then
+               Ada.Command_Line.Set_Exit_Status
+                 (Ada.Command_Line.Exit_Status (R.Code));
             end if;
          end;
          Jx.Free_Json (CR.Value);
-         Ada.Command_Line.Set_Exit_Status (1);
       end;
    end Run;
 end Omnid.Cli;

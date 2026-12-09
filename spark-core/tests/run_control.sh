@@ -1,5 +1,5 @@
 #!/bin/sh
-# run_control.sh — W5.1 fixed-text control protocol conformance.
+# run_control.sh — W5.1 protocol + W5.2 field-access conformance.
 # This is a NEW protocol, so there is no Rust predecessor to use as a
 # verbatim oracle.  These are specification goldens; W5.2 adds the
 # required differential against the existing CLI-over-UDS behavior.
@@ -9,6 +9,8 @@ mkdir -p tests/out/control tests/out/control-obj
 
 gnatmake -D tests/out/control-obj -I./src \
   -o tests/out/control_harness tests/control_harness.adb >/dev/null
+gnatmake -D tests/out/control-obj -I./src \
+  -o tests/out/control_fields_harness tests/control_fields_harness.adb >/dev/null
 
 PASS=0
 FAIL=0
@@ -19,6 +21,17 @@ check() { # label frame token expected
     else
         FAIL=$((FAIL + 1))
         printf 'FAIL %s: expected [%s], got [%s]\n' "$1" "$4" "$actual"
+    fi
+}
+
+check_fields() { # label frame expected-file
+    ./tests/out/control_fields_harness "$2" > "$D/fields.actual"
+    if cmp -s "$D/fields.actual" "$3"; then
+        PASS=$((PASS + 1))
+    else
+        FAIL=$((FAIL + 1))
+        printf 'FAIL fields %s:\n' "$1"
+        diff -u "$3" "$D/fields.actual" || true
     fi
 }
 
@@ -154,6 +167,13 @@ for f in "$D"/fuzz-*.frame; do
         *) FAIL=$((FAIL + 1)); printf 'FAIL arbitrary input %s: [%s]\n' "$f" "$actual" ;;
     esac
 done
+
+printf '1:16:aaaaaaaaaaaaaaaa\n2:6:status\n3:-\n4:-\n5:-\n6:-\n' > "$D/fields-status.expected"
+printf '1:16:aaaaaaaaaaaaaaaa\n2:8:rollback\n3:1:7\n4:-\n5:-\n6:-\n' > "$D/fields-rollback.expected"
+printf '1:-\n2:-\n3:-\n4:-\n5:-\n6:-\n' > "$D/fields-invalid.expected"
+check_fields 'status fields' "$D/status.frame" "$D/fields-status.expected"
+check_fields 'rollback fields' "$D/rollback.frame" "$D/fields-rollback.expected"
+check_fields 'invalid frame fields' "$D/bad-version.frame" "$D/fields-invalid.expected"
 
 echo "control conformance: $PASS pass, $FAIL fail"
 [ "$FAIL" -eq 0 ]

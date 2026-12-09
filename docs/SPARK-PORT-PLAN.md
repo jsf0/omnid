@@ -30,8 +30,10 @@ GNAT `Create_Path` walked above `/var/omnid` and failed under unveil, so
 JSONL appends were dropped while syslog/status still worked. FIXED:
 `Append_Rotated` now creates only below the first existing ancestor;
 event differential green and a fresh DAEMON_UP JSONL record verified.
-The final 21-suite battery is ALL-SUITES-GREEN; second cold boot on the
-fixed binary is next.
+The final 21-suite battery is ALL-SUITES-GREEN. Second cold boot on the
+fixed binary is COMPLETE: `omnid(ok)`, four processes, live == committed,
+fresh `DAEMON_UP` JSONL at 2026-12-09T00:00:07Z, no new append failure.
+W4.6.3 IS COMPLETE LIVE ON r1 (commits 06350c3 + d4be8f0).
 
 **W4.7b TOML PARSE LANDED (2026-12-06): THE TOML FRONT END IS
 COMPLETE (both directions).**  `Omnid.Toml.Parse` — text ->

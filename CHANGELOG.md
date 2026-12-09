@@ -43,8 +43,8 @@ Live deployment also pinned an OpenBSD-specific observability fix:
 GNAT `Create_Path` walks above an unveiled directory and was denied at
 `/var`, dropping JSONL event appends under the hardened child. The log
 append path now creates only below the first existing ancestor; fresh
-`DAEMON_UP` JSONL records are verified after restart, and the exception
-warning retains its diagnostic text.
+`DAEMON_UP` JSONL records are verified after restart and again after the
+final cold boot, and the exception warning retains its diagnostic text.
 
 ## 1.2.0 — 2026-12-03
 

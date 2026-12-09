@@ -14,8 +14,9 @@ package Omnid.Controlsrv is
       Render   : Omnid.Cli.Render_Result;
    end record;
 
-   --  Authenticate and, only on Accepted, forward through Omnid.Cli's
-   --  existing daemon call and renderer.  No direct privileged path.
+   --  Authenticate and, only on Accepted, forward a finite operation through
+   --  Omnid.Cli's existing daemon call and renderer. Streaming follow is
+   --  dispatched by the connection handler; there is no direct privileged path.
    function Forward
      (Frame  : String;
       Stored : Omnid.Auth.Token) return Forward_Result;

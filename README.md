@@ -292,8 +292,11 @@ datagram arrived at a remote collector, facility daemon):
        ssh root@router 'omnid log 50 -j'
        ssh root@router python3 /root/omnid/ada/tests/control_client.py \
            /var/omnid-control/sock /var/omnid-control/token 4 log 50 1 '' 0
+       # streaming equivalent; Ctrl-C closes only the follow connection:
+       ssh root@router python3 /root/omnid/ada/tests/control_client.py \
+           /var/omnid-control/sock /var/omnid-control/token 4 log 50 1 '' 1
 
-   A high-integrity collector polls that path instead of (or in
+   A high-integrity collector polls or follows that path instead of (or in
    addition to) trusting raw forwarded syslog. Also assume local
    users can READ the event stream: `*.notice` routes it to the
    world-readable /var/log/messages — the events are deliberately
@@ -317,9 +320,14 @@ for local automation. It accepts the bounded OMNID/1 netstring protocol in
 constant-iteration token compare, and forwards accepted operations through
 the **same** daemon call and renderer as the `omnid` CLI—there is no second
 privileged dispatch path. Responses carry outcome, operation, exit code,
-stdout, and stderr in the same framing. Version 1 is one half-closed
-request/response per connection; `log follow=1` is rejected rather than
-pretending to stream, and TCP/TLS remain deferred in favor of native SSH.
+stdout, and stderr in the same framing. Non-follow requests are one
+half-closed request/response per connection. Since v1.6.0/W5.4,
+`log follow=1` keeps the connection open and emits one framed result per
+poll, including empty heartbeat frames when no new lines exist; the reference
+client renders each frame immediately and applies the same seen-line
+deduplication as local `omnid log -f`. Eight persistent workers and a bounded
+64-fd queue keep an active follow from serializing other control operations.
+TCP/TLS remain deferred in favor of native SSH.
 
 The listener socket is `/var/omnid-control/sock`; its token is
 `/var/omnid-control/token`. `install.sh` generates the token once, preserves

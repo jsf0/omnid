@@ -2,6 +2,30 @@
 
 ## PICKUP — start here in a new session (update this block first)
 
+**W5.4 STREAMING LOG FOLLOW COMPLETE (2026-12-09):** v1.6.0 adds
+authenticated `log follow=1` streaming to `omnid_control`. A half-closed
+request now yields repeated ordinary OMNID/1 response frames with shared
+`Omnid.Cli.Poll_Log_Follow` filtering/deduplication, empty idle heartbeats,
+exact retry text and recovery. The reference client parses frames
+incrementally. Eight persistent workers plus a bounded 64-fd queue prevent
+follow from serializing other operations; SIGPIPE/write failure releases only
+the disconnected stream's worker. Finite auth/dispatch and TCP/TLS deferral
+are unchanged.
+
+Verification: the old server and serial-accept design were both RED before
+their respective fixes. The final r1 tracer proves four-poll stdout/stderr
+and request parity, JSON/severity propagation, an empty frame, one-poll daemon
+EOF retry/recovery, concurrent status, and disconnect survival. Final gates:
+**4518/4518 proofs**, all 12 host core suites, the **22-suite r1 battery
+ALL-SUITES-GREEN**, the final full control suite green on deployment sources,
+and **128/128 Rust-oracle tests**. All three installed binaries match the reviewed
+build; **26/26 live checks pass before AND after an actual cold boot**. Token
+and committed-config hashes are unchanged, audit is clean, TCP/DNS and man
+lookup pass, and fresh boot JSONL is present. Semgrep 0, changed-path
+gitleaks clean, cargo audit clean across 113 test dependencies. Streaming
+follow is CLOSED; physical Rust-oracle source deletion remains a separate
+unclaimed W6 slice and TCP/TLS remain deferred.
+
 **W5.2 UNIX CONTROL LISTENER COMPLETE (2026-12-09):**
 `Omnid.Controlsrv` + `omnid_control.adb` implement the authenticated
 fixed-text control transport; `Omnid.Cli` now exposes its existing daemon

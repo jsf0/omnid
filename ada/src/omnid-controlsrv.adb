@@ -83,7 +83,7 @@ package body Omnid.Controlsrv is
       return Wire_Op (Op);
    end Render_Op;
 
-   procedure Raw_Write (Fd : IC.int; S : String) is
+   function Raw_Write (Fd : IC.int; S : String) return Boolean is
       Done : Natural := 0;
       N    : IC.long;
    begin
@@ -91,9 +91,10 @@ package body Omnid.Controlsrv is
          N := Csys.C_Write
            (Fd, S (S'First + Done)'Address,
             IC.size_t (S'Length - Done));
-         exit when N <= 0;
+         if N <= 0 then return False; end if;
          Done := Done + Integer (N);
       end loop;
+      return True;
    end Raw_Write;
 
    function Arg (Frame : String; N : Positive) return String is
@@ -353,6 +354,46 @@ package body Omnid.Controlsrv is
       return Txt (Acc);
    end Encode_Response;
 
+   function Is_Log_Follow
+     (Frame : String; Stored : Omnid.Auth.Token) return Boolean
+   is
+      E : constant Omnid.Control.Evaluation :=
+        Omnid.Control.Evaluate (Frame, Stored);
+   begin
+      return E.Decision = Omnid.Control.Accepted
+        and then E.Op = Omnid.Control.Op_Log
+        and then Flag (Arg (Frame, 4));
+   end Is_Log_Follow;
+
+   procedure Stream_Log_Follow
+     (Fd : IC.int; Frame : String; Stored : Omnid.Auth.Token)
+   is
+      N     : constant U64_R := Parse_U64 (Arg (Frame, 1));
+      State : Omnid.Cli.Log_Follow_State;
+      pragma Unreferenced (Stored);
+   begin
+      if not N.Ok then return; end if;
+      loop
+         declare
+            R : Forward_Result;
+         begin
+            R.Decision := Omnid.Control.Accepted;
+            R.Op := Omnid.Control.Op_Log;
+            R.Render := Omnid.Cli.Poll_Log_Follow
+              (State, N.N, Arg (Frame, 3)'Length > 0, Arg (Frame, 3),
+               Flag (Arg (Frame, 2)));
+            exit when not Raw_Write (Fd, Encode_Response (R));
+         end;
+         delay 1.0;
+      end loop;
+   end Stream_Log_Follow;
+
+   procedure Ignore_Sigpipe (Sig : IC.int) with Convention => C;
+   procedure Ignore_Sigpipe (Sig : IC.int) is
+   begin
+      pragma Unreferenced (Sig);
+   end Ignore_Sigpipe;
+
    type Token_Load is record
       Ok    : Boolean := False;
       Token : Omnid.Auth.Token;
@@ -487,25 +528,88 @@ package body Omnid.Controlsrv is
          Req : constant Request_Result := Read_Request (Fd);
          R   : Forward_Result;
       begin
-         if Req.Kind /= Request_Ok then
-            R.Decision := Omnid.Control.Rejected;
-            R.Op := Omnid.Control.Op_Unknown;
-            R.Render.Code := 2;
-            if Req.Kind = Request_Too_Big then
-               R.Render.Stderr := +("omnid-control: request too large" & ASCII.LF);
-            else
-               R.Render.Stderr := +("omnid-control: request read failed" & ASCII.LF);
-            end if;
+         if Req.Kind = Request_Ok
+           and then Is_Log_Follow (Txt (Req.Data), Stored)
+         then
+            Stream_Log_Follow (Fd, Txt (Req.Data), Stored);
          else
-            R := Forward (Txt (Req.Data), Stored);
+            if Req.Kind /= Request_Ok then
+               R.Decision := Omnid.Control.Rejected;
+               R.Op := Omnid.Control.Op_Unknown;
+               R.Render.Code := 2;
+               if Req.Kind = Request_Too_Big then
+                  R.Render.Stderr := +("omnid-control: request too large" & ASCII.LF);
+               else
+                  R.Render.Stderr := +("omnid-control: request read failed" & ASCII.LF);
+               end if;
+            else
+               R := Forward (Txt (Req.Data), Stored);
+            end if;
+            if not Raw_Write (Fd, Encode_Response (R)) then null; end if;
          end if;
-         Raw_Write (Fd, Encode_Response (R));
       end;
       Csys.C_Close (Fd);
    exception
       when others =>
          Csys.C_Close (Fd);
    end Handle_Client;
+
+   Max_Jobs    : constant := 64;
+   Max_Workers : constant := 8;
+   type Job_Array is array (1 .. Max_Jobs) of IC.int;
+
+   protected type Job_Queue_T is
+      procedure Put (Fd : IC.int; Accepted : out Boolean);
+      entry Get (Fd : out IC.int);
+   private
+      Jobs  : Job_Array := (others => -1);
+      Head  : Natural := 1;
+      Tail  : Natural := 1;
+      Count : Natural := 0;
+   end Job_Queue_T;
+
+   protected body Job_Queue_T is
+      procedure Put (Fd : IC.int; Accepted : out Boolean) is
+      begin
+         if Count = Max_Jobs then
+            Accepted := False;
+            return;
+         end if;
+         Jobs (Tail) := Fd;
+         Tail := Tail mod Max_Jobs + 1;
+         Count := Count + 1;
+         Accepted := True;
+      end Put;
+
+      entry Get (Fd : out IC.int) when Count > 0 is
+      begin
+         Fd := Jobs (Head);
+         Head := Head mod Max_Jobs + 1;
+         Count := Count - 1;
+      end Get;
+   end Job_Queue_T;
+
+   Job_Queue : Job_Queue_T;
+
+   task type Worker_Task_T is
+      entry Start (Stored : Omnid.Auth.Token);
+   end Worker_Task_T;
+
+   task body Worker_Task_T is
+      Stored_Copy : Omnid.Auth.Token;
+   begin
+      accept Start (Stored : Omnid.Auth.Token) do
+         Stored_Copy := Stored;
+      end Start;
+      loop
+         declare
+            Fd : IC.int;
+         begin
+            Job_Queue.Get (Fd);
+            Handle_Client (Fd, Stored_Copy);
+         end;
+      end loop;
+   end Worker_Task_T;
 
    procedure Run is
       Token_Path : constant String :=
@@ -514,6 +618,13 @@ package body Omnid.Controlsrv is
         Env ("OMNID_CONTROL_SOCKET", Listen_Default);
       Old_Mask : IC.int;
    begin
+      declare
+         Old : System.Address := Csys.C_Signal
+           (Csys.Sigpipe, Ignore_Sigpipe'Access);
+         pragma Unreferenced (Old);
+      begin
+         null;
+      end;
       Old_Mask := Csys.C_Umask (8#077#);
       pragma Unreferenced (Old_Mask);
       declare
@@ -549,7 +660,7 @@ package body Omnid.Controlsrv is
             --  existing daemon socket is contacted.  The listening fd is
             --  already bound, so its path needs no unveil.  Lock the
             --  minimal veil (plus /dev/log for rejection diagnostics),
-            --  then take the serial AF_UNIX-only promise set (no
+            --  then take the AF_UNIX-only promise set (no
             --  inet/proc/exec/write promises).
             if Csys.C_Unveil
                  (IC.To_C (Omnid.Cli.Socket_Path), IC.To_C ("rw")) /= 0
@@ -569,17 +680,29 @@ package body Omnid.Controlsrv is
                Ada.Command_Line.Set_Exit_Status (1);
                return;
             end if;
-            loop
-               declare
-                  Fd : constant IC.int := Proto.Accept_Unix (Listener);
-               begin
-                  if Fd < 0 then
-                     delay 0.1;
-                  else
-                     Handle_Client (Fd, Loaded.Token);
-                  end if;
-               end;
-            end loop;
+            declare
+               Workers : array (1 .. Max_Workers) of Worker_Task_T;
+            begin
+               for I in Workers'Range loop
+                  Workers (I).Start (Loaded.Token);
+               end loop;
+               loop
+                  declare
+                     Fd       : constant IC.int := Proto.Accept_Unix (Listener);
+                     Accepted : Boolean;
+                  begin
+                     if Fd < 0 then
+                        delay 0.1;
+                     else
+                        Job_Queue.Put (Fd, Accepted);
+                        if not Accepted then
+                           Sys.Syslog (4, "control: client queue full; rejecting connection");
+                           Csys.C_Close (Fd);
+                        end if;
+                     end if;
+                  end;
+               end loop;
+            end;
          end;
       end;
    end Run;

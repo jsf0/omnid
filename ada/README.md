@@ -1078,3 +1078,45 @@ proofs, all 12 host core suites, and the exact-source 22-suite r1 battery
 ALL-SUITES-GREEN, with **128/128 Rust-oracle tests**. Semgrep reports zero
 installer findings, changed-path gitleaks is 14/14 clean, and cargo audit is
 clean across 113 dependencies.
+
+## W5.4 — streaming control log follow
+
+`Omnid.Cli.Poll_Log_Follow` is now the single polling/deduplication step for
+both local `omnid log -f` and the authenticated control surface. Local follow
+writes that step's result as before; `log follow=1` through `omnid_control`
+keeps the half-closed client connection open and emits one ordinary five-field
+OMNID/1 response per poll. Empty stdout/stderr frames are idle heartbeats, not
+EOF. `ada/tests/control_client.py` parses successive frames incrementally by
+netstring length and renders each immediately; `CONTROL_MAX_FRAMES` supplies a
+test-only clean exit bound.
+
+The listener uses eight persistent workers plus a bounded 64-fd pending queue,
+the same resource-bound shape as the Ada daemon, rather than serializing all
+operations behind a permanent follow or allocating a task per connection.
+SIGPIPE is contained and writes report failure, so client disconnect frees only
+that stream's worker. Finite forwarding and authentication are unchanged.
+
+Test-first evidence on r1: the initial tracer failed with the old exit-2
+`log follow requires a streaming client`; after the minimal stream landed, its
+local/control byte and request parity passed, including an empty middle frame.
+The final four-poll form also checks JSON/severity propagation and the exact
+retry stderr plus recovery after a one-poll daemon EOF. A new concurrent-status
+case then failed for five seconds against the serial accept loop before the
+bounded workers made it pass. The complete
+case also proves listener survival and status service after follow-client
+disconnect. `run_controlsrv.sh` invokes this suite inside the existing 22-suite
+battery and changes its former valid-follow refusal into an
+unauthenticated-follow denial. The production live suite grows from 24 to 26
+checks: three installed-service frames, status during follow, and status after
+disconnect. Against the still-installed v1.5.0 binary its new streaming check
+was RED with exit 2 while the other 25 checks passed.
+
+Deployment and final gates are complete. All three installed binaries match the
+reviewed build, and all **26/26 live checks pass both before and after an actual
+r1 cold boot**. The control token and committed config retain their exact
+pre-install hashes; audit stays clean, TCP/DNS and man lookup pass, and fresh
+`DAEMON_UP`/`WATCHER_ARMED` JSONL records appear after boot. Final regressions:
+4518/4518 proofs, all 12 host core suites, the 22-suite r1 battery
+ALL-SUITES-GREEN, the final control suite green on deployment sources, and
+128/128 Rust-oracle tests. Semgrep is zero-findings, changed-path gitleaks is
+clean, and cargo audit is clean across 113 locked test-oracle dependencies.

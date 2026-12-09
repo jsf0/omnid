@@ -188,10 +188,11 @@ python3 "$T/control_client.py" "$CSOCK" "$TOKEN" 2 secret_set alpha "@$OUT/secre
 if [ "$RC" != 2 ] || ! grep -q 'invalid request' "$OUT/secret-big.err"; then
   echo "FAIL oversized secret code=$RC"; FAIL=1
 fi
-python3 "$T/control_client.py" "$CSOCK" "$TOKEN" 4 log 2 0 '' 1 \
-  > "$OUT/follow.out" 2> "$OUT/follow.err"; RC=$?
-if [ "$RC" != 2 ] || ! grep -q 'log follow requires a streaming client' "$OUT/follow.err"; then
-  echo "FAIL follow refusal code=$RC"; FAIL=1
+CONTROL_MAX_FRAMES=1 python3 "$T/control_client.py" "$CSOCK" "$WRONG" \
+  4 log 2 0 '' 1 > "$OUT/follow.out" 2> "$OUT/follow.err"; RC=$?
+if [ "$RC" != 1 ] || [ -s "$OUT/follow.out" ] || \
+   ! grep -q '^FAILED at stage auth: missing or invalid control token$' "$OUT/follow.err"; then
+  echo "FAIL unauthenticated follow denial code=$RC"; FAIL=1
 fi
 
 if grep -a 'aaaaaaaaaaaaaaaa' "$OUT"/*.ctl.out "$OUT"/*.ctl.err \
@@ -200,8 +201,13 @@ if grep -a 'aaaaaaaaaaaaaaaa' "$OUT"/*.ctl.out "$OUT"/*.ctl.err \
   FAIL=1
 fi
 
+kill "$CPID" 2>/dev/null || true
+wait "$CPID" 2>/dev/null || true
+CPID=""
+"$T/run_control_follow.sh" || FAIL=1
+
 if [ "$FAIL" = 0 ]; then
-  echo "PASS parity [control] (16 differentials + protocol/auth/file attacks)"
+  echo "PASS parity [control] (16 differentials + protocol/auth/file attacks + streaming follow)"
 else
   echo "FAIL parity [control]"
 fi

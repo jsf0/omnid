@@ -13,8 +13,12 @@ FAIL=0
 N=0
 DOWN=0
 PLANTED=0
+FPID=""
+SPID=""
 
 cleanup() {
+  [ -z "$SPID" ] || kill "$SPID" 2>/dev/null || true
+  [ -z "$FPID" ] || kill "$FPID" 2>/dev/null || true
   if [ "$DOWN" = 1 ]; then
     [ "$PLANTED" = 0 ] || rm -f "$SOCK"
     INRC=1 /etc/rc.d/omnid_control start >/dev/null 2>&1 || true
@@ -57,6 +61,22 @@ stop_service() {
     return 1
   fi
   return 0
+}
+
+bounded_status() {
+  Label=$1
+  rm -f "$OUT/$Label.code"
+  (python3 "$CLIENT" "$SOCK" "$TOKEN" 0 status \
+    > "$OUT/$Label.out" 2> "$OUT/$Label.err"; printf '%s\n' "$?" > "$OUT/$Label.code") &
+  SPID=$!
+  I=0
+  while [ ! -f "$OUT/$Label.code" ] && [ "$I" -lt 100 ]; do
+    sleep 0.05; I=$((I + 1))
+  done
+  [ -f "$OUT/$Label.code" ] || return 1
+  wait "$SPID" 2>/dev/null || true
+  SPID=""
+  [ "$(cat "$OUT/$Label.code")" = 0 ]
 }
 
 [ "$(id -u)" = 0 ] || { echo "FAIL live: must run as root"; exit 1; }
@@ -102,10 +122,26 @@ CONTROL_RAW="$OUT/bad-version.frame" CONTROL_OP=unknown \
 [ "$RC" = 2 ] && grep -q 'invalid request' "$OUT/raw.err" \
   && pass "malformed version rejected" || fail "malformed version rejected (code=$RC)"
 
-python3 "$CLIENT" "$SOCK" "$TOKEN" 4 log 2 0 '' 1 \
+CONTROL_MAX_FRAMES=3 python3 "$CLIENT" "$SOCK" "$TOKEN" 4 log 2 1 '' 1 \
   > "$OUT/follow.out" 2> "$OUT/follow.err"; RC=$?
-[ "$RC" = 2 ] && grep -q 'log follow requires a streaming client' "$OUT/follow.err" \
-  && pass "streaming follow fails closed" || fail "streaming follow fails closed (code=$RC)"
+[ "$RC" = 0 ] && [ ! -s "$OUT/follow.err" ] \
+  && pass "streaming follow sustains three response frames" \
+  || fail "streaming follow sustains three response frames (code=$RC)"
+
+CONTROL_MAX_FRAMES=30 python3 "$CLIENT" "$SOCK" "$TOKEN" 4 log 2 1 '' 1 \
+  > "$OUT/long-follow.out" 2> "$OUT/long-follow.err" &
+FPID=$!
+sleep 0.2
+bounded_status status-during-follow \
+  && pass "status served during an active follow" \
+  || fail "status served during an active follow"
+kill "$FPID" 2>/dev/null || true
+wait "$FPID" 2>/dev/null || true
+FPID=""
+sleep 1.2
+bounded_status status-after-disconnect \
+  && pass "listener survives follow-client disconnect" \
+  || fail "listener survives follow-client disconnect"
 
 /usr/local/sbin/omnid_control > "$OUT/conflict.out" 2> "$OUT/conflict.err"; RC=$?
 [ "$RC" != 0 ] && grep -q 'possible impersonation or stale socket' "$OUT/conflict.err" \

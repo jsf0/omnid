@@ -3,6 +3,39 @@
 All notable changes to omnid. One section per release; the git
 history carries the full detail.
 
+## 1.6.0 — 2026-12-09
+
+**W5.4 adds authenticated streaming log follow to `omnid_control`.** A valid
+`log follow=1` request now keeps its half-closed Unix connection open and emits
+an ordinary five-field OMNID/1 response per poll instead of receiving the old
+exit-2 refusal. Each frame carries only lines not previously emitted on that
+connection; empty frames are idle heartbeats, and the reference client parses
+successive netstring frames incrementally rather than waiting for EOF. Local
+`omnid log -f` and control follow share `Omnid.Cli.Poll_Log_Follow`, including
+JSON/severity options, retry text, and seen-line deduplication.
+
+The listener replaces its serial accept loop with eight persistent workers and
+a bounded 64-fd pending queue, so a permanent follow cannot serialize every
+other operation and no task is allocated per connection. Writes report failure
+and SIGPIPE is contained: client disconnect frees only that stream's worker.
+Finite response framing, token authentication, root-peer checks, the minimal
+pledge/unveil profile, and all privileged daemon dispatch remain unchanged.
+TCP/TLS stay deferred in favor of native SSH.
+
+Test-first evidence on r1 covered the old exit-2 refusal and the serial accept
+loop's five-second status starvation before their fixes. The final four-poll
+fixture proves byte-exact stdout/stderr and canonical request parity,
+JSON/severity propagation, an empty heartbeat, daemon-EOF retry/recovery,
+concurrent status, and disconnect survival. Final gates: **4518/4518 SPARK
+obligations**, all 12 host core suites, the **22-suite r1 battery
+ALL-SUITES-GREEN**, the final control suite green on deployment sources, and
+**128/128 Rust-oracle tests**. All three installed binaries match the reviewed
+build. The expanded **26/26 live checks pass before and after an actual cold
+boot**; control-token and committed-config hashes are preserved, audit remains
+clean, TCP/DNS and man lookup pass, and fresh boot JSONL records are present.
+Semgrep reports zero findings, changed-path gitleaks is clean, and `cargo audit`
+is clean across 113 locked test-oracle dependencies.
+
 ## 1.5.0 — 2026-12-09
 
 **W6.1 makes the production installer and installed target Rust-free.**

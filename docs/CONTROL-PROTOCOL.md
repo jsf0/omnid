@@ -131,11 +131,37 @@ Outcomes are:
 
 A daemon-unreachable result preserves the CLI's exit code 3. Operator
 failures preserve codes 1 and 4, including the auto-revert failure text.
-There is exactly one request and one response per connection. The client
-must half-close its write side after sending the request; the server reads
-up to the frame cap, evaluates, writes the response, and closes. A client
-that does not finish the request reaches the 30-second socket read timeout
-and is rejected rather than holding the accept loop forever.
+For every operation other than `log` with `follow=1`, there is exactly one
+request and one response per connection. The client must half-close its
+write side after sending the request; the server reads up to the frame cap,
+evaluates, writes the response, and closes. A client that does not finish
+the request reaches the 30-second socket read timeout and is rejected rather
+than holding a worker forever.
+
+### 4.1 Streaming `log follow=1` (W5.4)
+
+An accepted follow request uses the same half-closed request and the same
+five-field response grammar, but the server keeps the connection open and
+emits one response frame per poll. Polling is one second apart plus the
+bounded daemon-call time. Every poll frame has outcome `ok`, operation
+`log`, and exit code `0`; a transient daemon failure is instead the same
+retrying stderr note produced by local `omnid log -f`, not a terminal stream
+error.
+
+`stdout` contains only lines not previously emitted on that connection, using
+the same `Omnid.Cli.Poll_Log_Follow` state and renderer as the local CLI. A
+poll with no new lines carries empty `stdout` and `stderr`; this empty frame
+is a heartbeat and lets clients distinguish a live idle stream from a dead
+connection. Clients must parse successive frames by their netstring lengths,
+not by searching for `END\n` inside raw payloads, and must not wait for EOF
+before rendering a frame.
+
+Authentication occurs once while accepting the initial request. A write
+failure, including client disconnect/SIGPIPE, terminates only that stream and
+frees its worker; it does not terminate the listener. The reference client
+streams indefinitely by default. Its test-only `CONTROL_MAX_FRAMES=N`
+environment bound exits cleanly after N frames so disconnect behavior is
+deterministically testable.
 
 ## 5. Listener security and CLI reuse
 
@@ -170,14 +196,14 @@ The listener:
 - after token load and bind, unveils only the daemon socket `rw`, token
   file `r`, and `/dev/log` `rw`, locks the veil, and pledges
   `stdio unix rpath` (no `inet`, `proc`, `exec`, or write promises);
-- serves connections serially, with no unbounded task/fd creation;
-- forwards only through `Omnid.Cli.Daemon_Call`, then uses
-  `Omnid.Cli.Render_Response` for operator output and exit status.
-
-`log` with `follow=1` is rejected with exit code 2 and the explicit message
-`log follow requires a streaming client`. Version 1 is one-response
-request/response, not a streaming subscription; a future streaming design
-must not pretend that a single finite response is equivalent to `log -f`.
+- uses eight persistent workers and a bounded 64-fd pending queue rather than
+  allocating a task per connection; long-lived follows consume workers but do
+  not serialize the listener, and excess queued connections are refused;
+- forwards finite operations only through `Omnid.Cli.Daemon_Call`, then uses
+  `Omnid.Cli.Render_Response` for operator output and exit status;
+- handles follow through the same daemon call plus
+  `Omnid.Cli.Poll_Log_Follow`, so filtering, retry text, and seen-line
+  deduplication have one implementation in both client surfaces.
 
 ## 6. Assurance and current scope
 
@@ -199,11 +225,19 @@ This is a new protocol, so there is no older Rust function to copy as a
 verbatim oracle. `ada/tests/run_controlsrv.sh` supplies the behavioral
 differential instead: **16 operation cases** compare direct Ada CLI versus
 control-client stdout, stderr, exit status, and canonical outgoing daemon
-JSON. Attack cases cover wrong tokens, bad token mode/owner/symlink/missing
-file, bind conflict, malformed and oversized frames, invalid UTF-8,
-oversized secrets, follow-without-streaming, and token disclosure in
+JSON. Attack cases cover wrong tokens (including follow), bad token
+mode/owner/symlink/missing file, bind conflict, malformed and oversized
+frames, invalid UTF-8, oversized secrets, and token disclosure in
 output/logs. Rejection cases run without a daemon fixture, so an attempted
 forward would fail the test.
+
+W5.4's `ada/tests/run_control_follow.sh` drives both the local Ada CLI and
+the streaming reference client against a dynamic daemon fixture. It proves
+four-poll stdout/stderr and request parity, JSON/severity propagation,
+deduplication, continuation through an empty middle frame, the exact retry
+note and recovery after a one-poll daemon EOF, status service during an active
+follow, and listener survival/reuse after client disconnect. The suite is
+invoked by `run_controlsrv.sh`, so the existing 22-suite battery includes it.
 
 W5.3 adds production build/install and rc enablement. The installer creates
 the root-owned `/var/omnid-control` authentication island after normalizing
@@ -217,5 +251,10 @@ checks both before and after an actual cold boot**; token and committed-config
 hashes survived, audit stayed clean, and fresh daemon/watchdog JSONL records
 plus TCP/DNS health were verified.
 
-Not included: streaming follow, TCP, or TLS. Native ssh remains the remote
-path; TCP/TLS stay deferred under YAGNI.
+W5.4 adds streaming follow and the 26-check live verification path: three
+frames through the installed service, status during an active follow, and
+status after client disconnect, in addition to the original 23 other checks.
+On r1 all 26 checks pass before and after an actual cold boot; the control
+token and committed-config hashes are preserved, and fresh boot JSONL records
+are present. Native ssh remains the remote path; TCP/TLS stay deferred under
+YAGNI.

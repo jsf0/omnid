@@ -440,55 +440,69 @@ package body Omnid.Cli is
       return R;
    end Render_Response;
 
-   package Seen_Maps is new Ada.Containers.Indefinite_Ordered_Maps
-     (Key_Type => String, Element_Type => Boolean);
+   function Poll_Log_Follow
+     (State       : in out Log_Follow_State;
+      Count       : Interfaces.Unsigned_64;
+      Min_Present : Boolean;
+      Min         : String;
+      Raw         : Boolean) return Render_Result
+   is
+      R   : Render_Result;
+      Req : Jx.Json_Value := Jx.Jobjv;
+   begin
+      Jx.Set (Req, "op", Jx.Jstrv ("log"));
+      Jx.Set (Req, "n", Jx.Jintv (Count));
+      Jx.Set (Req, "json", Jx.Jboolv (Raw));
+      if Min_Present then Jx.Set (Req, "min_sev", Jx.Jstrv (Min)); end if;
+      declare
+         CR : Call_R := Daemon_Call (Req, 5);
+      begin
+         if not CR.Ok or else not Bool_Field (CR.Value, "ok") then
+            R.Stderr := +("omnid: log follow: daemon unreachable; retrying"
+              & ASCII.LF);
+         else
+            declare
+               A : constant Jx.Json_Ref := Proto.Obj_Field (CR.Value, "lines");
+            begin
+               if A /= null and then A.Kind = Jx.J_Arr then
+                  declare
+                     C : Jx.Json_Vectors.Cursor := Jx.Json_Vectors.First (A.A);
+                  begin
+                     while Jx.Json_Vectors.Has_Element (C) loop
+                        declare
+                           E : constant Jx.Json_Ref := Jx.Json_Vectors.Element (C);
+                        begin
+                           if E.Kind = Jx.J_Str
+                             and then not Seen_Maps.Contains (State.Seen, Txt (E.S))
+                           then
+                              Seen_Maps.Include (State.Seen, Txt (E.S), True);
+                              US.Append (R.Stdout, Txt (E.S) & ASCII.LF);
+                           end if;
+                        end;
+                        Jx.Json_Vectors.Next (C);
+                     end loop;
+                  end;
+               end if;
+            end;
+         end if;
+         Jx.Free_Json (CR.Value);
+      end;
+      Jx.Free_Json (Req);
+      return R;
+   end Poll_Log_Follow;
 
    procedure Log_Follow
      (Count : Interfaces.Unsigned_64; Min_Present : Boolean; Min : String;
       Raw : Boolean) is
-      Seen : Seen_Maps.Map;
+      State : Log_Follow_State;
    begin
       loop
          declare
-            Req : Jx.Json_Value := Jx.Jobjv;
+            R : constant Render_Result := Poll_Log_Follow
+              (State, Count, Min_Present, Min, Raw);
          begin
-            Jx.Set (Req, "op", Jx.Jstrv ("log"));
-            Jx.Set (Req, "n", Jx.Jintv (Count));
-            Jx.Set (Req, "json", Jx.Jboolv (Raw));
-            if Min_Present then Jx.Set (Req, "min_sev", Jx.Jstrv (Min)); end if;
-            declare
-               CR : Call_R := Daemon_Call (Req, 5);
-            begin
-               if not CR.Ok or else not Bool_Field (CR.Value, "ok") then
-                  Put_Err ("omnid: log follow: daemon unreachable; retrying");
-               else
-                  declare
-                     A : constant Jx.Json_Ref := Proto.Obj_Field (CR.Value, "lines");
-                  begin
-                     if A /= null and then A.Kind = Jx.J_Arr then
-                        declare
-                           C : Jx.Json_Vectors.Cursor := Jx.Json_Vectors.First (A.A);
-                        begin
-                           while Jx.Json_Vectors.Has_Element (C) loop
-                              declare
-                                 E : constant Jx.Json_Ref := Jx.Json_Vectors.Element (C);
-                              begin
-                                 if E.Kind = Jx.J_Str
-                                   and then not Seen_Maps.Contains (Seen, Txt (E.S))
-                                 then
-                                    Seen_Maps.Include (Seen, Txt (E.S), True);
-                                    Ada.Text_IO.Put_Line (Txt (E.S));
-                                 end if;
-                              end;
-                              Jx.Json_Vectors.Next (C);
-                           end loop;
-                        end;
-                     end if;
-                  end;
-               end if;
-               Jx.Free_Json (CR.Value);
-            end;
-            Jx.Free_Json (Req);
+            if US.Length (R.Stdout) > 0 then Raw_Write (1, Txt (R.Stdout)); end if;
+            if US.Length (R.Stderr) > 0 then Raw_Write (2, Txt (R.Stderr)); end if;
          end;
          delay 1.0;
       end loop;

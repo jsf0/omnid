@@ -1,6 +1,7 @@
 --  Omnid.Cli — W4.6.3 port of src/bin/omnid.rs, the thin root-only
 --  Unix-socket operator client.  The daemon call and renderer are also
 --  the W5.2 control forwarder's behavioral contract: one implementation.
+with Ada.Containers.Indefinite_Ordered_Maps;
 with Ada.Strings.Unbounded;
 with Interfaces;
 with Omnid.Jsonx;
@@ -29,6 +30,16 @@ package Omnid.Cli is
       Stderr : US.Unbounded_String;
    end record;
 
+   --  One shared local/control follow poll.  State carries only this
+   --  stream's seen-line set; every poll owns and releases its own JSON.
+   type Log_Follow_State is private;
+   function Poll_Log_Follow
+     (State       : in out Log_Follow_State;
+      Count       : Interfaces.Unsigned_64;
+      Min_Present : Boolean;
+      Min         : String;
+      Raw         : Boolean) return Render_Result;
+
    --  Pure operator rendering: no file-descriptor writes and no JSON
    --  ownership transfer.  Audit_Quiet is meaningful only for Op=audit.
    function Render_Response
@@ -37,4 +48,11 @@ package Omnid.Cli is
       CR          : in out Call_R) return Render_Result;
 
    procedure Run;
+
+private
+   package Seen_Maps is new Ada.Containers.Indefinite_Ordered_Maps
+     (Key_Type => String, Element_Type => Boolean);
+   type Log_Follow_State is record
+      Seen : Seen_Maps.Map;
+   end record;
 end Omnid.Cli;

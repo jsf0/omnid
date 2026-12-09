@@ -15,7 +15,14 @@ authenticates each request with a file-held token, and forwards accepted
 operations through the same daemon call and operator renderer used by
 .Xr omnid 8 .
 It has no independent privileged dispatch path.
-One half-closed request receives one framed response per connection.
+A non-follow half-closed request receives one framed response per connection.
+.Pp
+A request with
+.Li log follow=1
+instead receives successive framed responses, one per poll.
+Each frame contains only previously unseen output; empty frames are live
+heartbeats, and clients must parse netstring lengths rather than wait for EOF.
+Client disconnect terminates only that follow stream.
 .Pp
 The listener is built and installed by
 .Pa install.sh ,
@@ -37,9 +44,8 @@ daemon socket, the token file, and
 locks the veil, and pledges
 .Li stdio unix rpath .
 Requests are capped at 4,198,400 bytes and have 30-second socket timeouts.
-Version 1 rejects
-.Li log follow=1
-rather than pretending a finite response is a streaming subscription.
+Eight persistent workers and a bounded 64-fd pending queue prevent an active
+follow from serializing other requests without creating per-connection tasks.
 .Sh AUTHENTICATION
 The token is read once at startup from a root-owned regular 0600 file using
 both lstat and fstat.
@@ -102,6 +108,8 @@ The repository's
 is the reference client used by the differential and live verification
 suites.
 It reads the token from a file, never from an argument.
+For a follow request it renders each successive frame immediately and runs
+until interrupted; a bounded frame count is available to the test suites.
 .Sh SEE ALSO
 .Xr omnid.conf 5 ,
 .Xr omnid 8 ,

@@ -54,11 +54,9 @@ supervisor crash-loop lines) into the mirror.
 (world-readable) lets any local user read the stream.
 The authoritative stream is the 0600 daemon-written
 .Pa events.jsonl ,
-readable remotely through the token-authenticated
-.Xr omnid-gnmi 8
-Get
-.Pa /log
-path.
+readable remotely through native SSH or the authenticated
+.Xr omnid_control 8
+log operation.
 Treat mirrored text as advisory and verify pages against the
 authoritative stream before acting.
 .Pp
@@ -135,7 +133,6 @@ rc script
 .Sh SEE ALSO
 .Xr omnid.conf 5 ,
 .Xr omnid 8 ,
-.Xr omnid-gnmi 8 ,
 .Xr omnid_control 8 ,
 .Xr rcctl 8 ,
 .Xr syslogd 8

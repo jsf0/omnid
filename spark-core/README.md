@@ -38,6 +38,8 @@ contract: `check_diverge` asserts the divergence instead of parity.
 W5.3 is **COMPLETE**: installer/service integration and live control-interface
 deployment/pentest are verified on r1, including a cold boot. Streaming follow
 is a separate, unstarted design and is not implied by the completed listener.
+W6.1 then made the production installer and installed target Rust-free; the
+Rust/Cargo trees in this repository are now unshipped oracle/test inputs only.
 
 ## Layout
 

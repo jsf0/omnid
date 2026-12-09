@@ -911,9 +911,12 @@ The v0.13.5 gateway was attacked as an unprivileged local user on r1
   or tunnel only). A local user with the token is the automation
   identity by definition.
 
-## v0.13.5 — gNMI northbound (Track D)
+## v0.13.5 — gNMI northbound (Track D; retired from production in W6.1)
 
-The original spec tail. Design decisions, each load-bearing:
+This section is the v1.x design history, not a current deployment recipe.
+W6.1 removes the gateway from the installer and target; native SSH and
+`omnid_control` are the supported automation paths. The original design
+follows for audit context.
 
 - **Separate process.** The tonic/tokio gRPC stack (~200 crates, a
   network listener) must never live inside the pledged, network-silent

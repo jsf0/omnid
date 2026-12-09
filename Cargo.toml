@@ -1,18 +1,15 @@
 [package]
 name = "omnid"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 description = "omnid - transactional unified control plane for OpenBSD (mgd-style commit/verify/rollback)"
 license = "MIT"
 
 [features]
-# Proved SPARK core (spark-core/): redact_secrets and the rollback
-# bounds run in the GNATprove-proved Ada core through the C ABI
-# (v2.0 semantics, L3 key-token redaction). FULLY COMMITTED as the
-# DEFAULT since v1.1.0: the shipped daemon runs the proved core.
-# Requires GNAT (OpenBSD ports lang/gcc, SUBPACKAGE=-ada; the
-# installer checks and explains). Escape hatch (audited Rust paths
-# only): cargo build --no-default-features.
+# Historical Rust-oracle feature (the production artifact is all-Ada since
+# W6.1). The C-ABI bridge was the migration path; Ada now calls the proved
+# core in-language. Cargo builds here are for unshipped differential tests
+# only. --no-default-features retains the Rust reference behavior.
 default = ["spark-core"]
 spark-core = []
 
@@ -31,7 +28,8 @@ path = "src/bin/omnidd.rs"
 name = "omnid"
 path = "src/bin/omnid.rs"
 
-# v0.13.5: the gNMI gateway is a separate crate (the fat gRPC stack
-# must stay out of the pledged daemon) but builds in one workspace.
+# v0.13.5 historical source only (W6.1): the gateway is an unshipped
+# differential/reference workspace member. The production installer never
+# builds this or any other Rust crate.
 [workspace]
 members = ["gateway"]

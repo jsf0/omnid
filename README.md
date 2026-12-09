@@ -47,16 +47,14 @@ in a single verified transaction.
 ## Quick start (on the OpenBSD target, as root)
 
 ```sh
-pkg_add rust            # and wireguard-tools if not present;
-                         # install.sh checks and installs it (wg(8)
-                         # applies WireGuard secrets via files, never
-                         # ps(1)-visible argv)
-./install.sh            # builds release, installs /usr/local/sbin/omnidd
-                         # + /usr/local/bin/omnid + /usr/local/sbin/omnid_control,
+./install.sh            # builds ONLY Ada: daemon, CLI, and omnid_control;
+                         # no Cargo/Rust compiler or runtime is used
+                         # (GNAT is required; wireguard-tools is checked/
+                         # installed for file-only WireGuard secret handling)
                          # writes/enables rc.d/omnid + rc.d/omnid_control;
                          # /etc/pf.conf AND /etc/dhcpd.conf become managed symlinks
-                         # v1.4.0: Ada daemon/CLI/control listener by default;
-                         # Rust rollback binaries = *-rust, prior = *.previous
+                         # v1.5.0/W6.1: old Rust + gNMI artifacts are removed;
+                         # prior Ada defaults remain at *.previous
 
 # daily workflow
 cat > /root/edge.toml <<'EOF'
@@ -288,13 +286,12 @@ datagram arrived at a remote collector, facility daemon):
    world-readable /var/log/messages, and any forwarded stream. Treat
    the mirror as ADVISORY: alert on it, but VERIFY a page before
    acting — the authoritative stream is `omnid log` (the 0600
-   daemon-written events.jsonl), reachable unforgeably through the
-   authenticated gNMI gateway:
+   daemon-written events.jsonl), reachable through native SSH or through
+   the authenticated control listener with the file-token reference client:
 
-       T=$(ssh root@router cat /var/omnid/gnmi-token)
-       ssh -L 57400:127.0.0.1:57400 root@router
-       gnmic -a 127.0.0.1:57400 --insecure -u omnid -p "$T" \
-           get --path /log/50
+       ssh root@router 'omnid log 50 -j'
+       ssh root@router python3 /root/omnid/ada/tests/control_client.py \
+           /var/omnid-control/sock /var/omnid-control/token 4 log 50 1 '' 0
 
    A high-integrity collector polls that path instead of (or in
    addition to) trusting raw forwarded syslog. Also assume local
@@ -340,60 +337,25 @@ preserves bind-conflict evidence.
 changing router configuration. See `omnid_control(8)` for operations and
 security notes.
 
-## gNMI northbound (omnid-gnmi)
+## Retired gNMI gateway (v1.x)
 
-`omnid-gnmi` is a SEPARATE gateway process speaking the canonical
-openconfig/gnmi proto (Capabilities/Get/Set/Subscribe, JSON
-encoding) — the fat gRPC stack deliberately stays out of the pledged,
-network-silent daemon. The gateway talks to the daemon over the
-root-only control socket (the same JSON protocol as the CLI), pledges
-itself, unveils only the socket and its token file, and binds
-127.0.0.1:57400 by default. Remote automation reaches it through
-`ssh -L 57400:127.0.0.1:57400` (v1 is plaintext — the tunnel is the
-transport; the token gates authorization, the tunnel gates
-confidentiality).
-
-**Every RPC requires the gateway token** (pentest-driven: the
-unauthenticated v0.13.5 surface was a root-equivalent bypass — a
-probe user's unauthenticated Set changed the committed config,
-live-proven). The token is read at startup from a root-owned 0600
-file (never argv — ps(1) exposes argv), compared constant-time, and
-the gateway refuses to serve if the file is missing, group/world
-readable, or non-root-owned.
-
-The schema is the omnid-native path tree (vendor-defined; omnid does
-not pretend to be OpenConfig-complete):
-
-    # every RPC requires the gateway token (root-only file; install.sh
-    # generates /var/omnid/gnmi-token). gnmic carries it as metadata:
-    T=$(cat /var/omnid/gnmi-token)
-    gnmic -a 127.0.0.1:57400 --insecure --username omnid --password "$T" capabilities
-    gnmic -a ... get --path /status
-    gnmic -a ... get --path /config          # secret-redacted reads
-    gnmic -a ... get --path /log/50
-    gnmic -a ... subscribe --path /events --mode once
-    gnmic -a ... set --update-path /config --update-file edge.toml
-
-**Set maps to `load` + `commit --confirm N`** (default 300s): a push
-lands with omnid's native revert-on-lockout — if the pushed config
-breaks your management path, it rolls back automatically. This is
-the reason the gateway exists: programmatic pushes with the safety
-net built in. Reads never disclose secret values (embedded keys are
-redacted at the op layer).
-
-Enable: `rcctl enable omnidgnmi` (after install.sh; not started at
-boot by default). Proto bindings are vendored — target hosts never
-need protoc (see gateway/README-gnmi.md). SECURITY: 57400 is an
-unprivileged port — anyone local can impersonate a stopped gateway
-and harvest tokens (live-proven); the refusal on bind-conflict says
-so; rotate the token on any surprise bind failure.
+W6.1 retires `omnid-gnmi` from the production artifact. The installer no
+longer builds or installs the gateway and removes its legacy binary, rc
+script, token, and manpage on upgrade. Use native SSH or the authenticated
+`omnid_control` fixed-text interface above. `gateway/` and its regeneration
+notes remain temporarily as **unshipped historical/test reference**, not as
+a supported production path; source-tree cleanup belongs to a later W6
+slice. The v1.x security history remains in `DESIGN.md` and `CHANGELOG.md`.
 
 See `DESIGN.md` for the architecture; the release docs are the man
 pages, installed by `install.sh` to /usr/local/man:
-`omnid(8)`, `omnidd(8)`, `omnid.conf(5)`, `omnid-gnmi(8)`, `omnid_control(8)`.
+`omnid(8)`, `omnidd(8)`, `omnid.conf(5)`, `omnid_control(8)`.
 See `CHANGELOG.md` for the release history.
 
 ## Tests
+
+Cargo is used only for the unshipped Rust-reference oracles below; it is not
+a production build or runtime dependency since W6.1.
 
 - `cargo test` — unit tests (crypto RFC 7748 vectors, model, store,
   adapters, privsep validators)

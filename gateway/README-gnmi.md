@@ -1,5 +1,10 @@
 # omnid-gnmi — regeneration recipe
 
+**RETIRED FROM PRODUCTION IN W6.1.** This directory is retained temporarily
+as unshipped historical/test reference. `install.sh` does not build or
+install the gateway and removes its legacy production artifacts. Use native
+SSH or `omnid_control`; the recipe below is archival only.
+
 The gNMI protobuf bindings under `src/proto/` are VENDORED: generated
 once and committed, so the OpenBSD target never needs `protoc` or the
 prost/tonic codegen toolchain.

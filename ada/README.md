@@ -1060,3 +1060,21 @@ restored oracle passing its 928-line txn differential. Rust tests are 128/128.
 After an actual r1 reboot, all 24 live checks passed again; both token hashes
 and the committed-config hash were unchanged, audit was clean, fresh
 DAEMON_UP/WATCHER_ARMED JSONL records were present, and TCP/DNS checks passed.
+
+## W6.1 — Rust-free production installer
+
+`install.sh` now invokes GNAT only and installs just the Ada daemon, CLI, and
+control listener. It no longer builds the Rust rollback pair or gNMI gateway;
+on upgrade it removes those binaries, the gateway rc script, token, and
+manpage while preserving previous Ada defaults. `src/`, `gateway/`, and
+`Cargo.*` remain temporarily as unshipped differential-oracle/test sources.
+
+A Cargo shim exiting 86 proved the old installer RED. Two W6.1 installations
+completed with that same shim (GREEN, idempotent), which never fired. All six
+legacy artifacts are absent, the three installed binaries match the
+Cargo-denied build, control-token and committed-config hashes are unchanged,
+and the 24-check live control suite passes. Final regressions are 4518/4518
+proofs, all 12 host core suites, and the exact-source 22-suite r1 battery
+ALL-SUITES-GREEN, with **128/128 Rust-oracle tests**. Semgrep reports zero
+installer findings, changed-path gitleaks is 14/14 clean, and cargo audit is
+clean across 113 dependencies.

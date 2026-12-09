@@ -3,6 +3,34 @@
 All notable changes to omnid. One section per release; the git
 history carries the full detail.
 
+## 1.5.0 — 2026-12-09
+
+**W6.1 makes the production installer and installed target Rust-free.**
+`install.sh` invokes only GNAT and installs the three Ada entry points; it no
+longer runs Cargo, builds the Rust rollback pair, or installs the gNMI
+gateway. Upgrades disable and remove `omnidd-rust`, `omnid-rust`,
+`omnid-gnmi`, `/etc/rc.d/omnidgnmi`, the legacy gNMI token, and its manpage.
+Previous **Ada** defaults remain available as `*.previous`.
+
+The `src/`, `gateway/`, and `Cargo.*` trees are retained temporarily only as
+unshipped differential-oracle/test infrastructure so every Rust-predecessor
+gate stays repeatable. Their physical deletion is a separate later W6 slice,
+not silently bundled into this one. Operational gNMI recipes are retired in
+favor of native SSH and `omnid_control`; DESIGN and the gateway regeneration
+notes are explicitly archival.
+
+Verification used a Cargo shim that exits 86. The unmodified installer failed
+at that shim (RED); the W6.1 installer completed **twice with the same shim
+(GREEN, idempotent)**, and the shim never fired. All six legacy artifacts are
+absent afterward, all three installed binaries match the Cargo-denied build,
+control-token and committed-config hashes are unchanged, and all 24 live
+control checks pass. `man omnid_control` resolves cleanly after the gNMI page
+retirement. Final regressions: **4518/4518 proofs**, all 12 host core suites,
+and the exact-source **22-suite r1 battery ALL-SUITES-GREEN**, plus
+**128/128 Rust-oracle tests**. Semgrep reports zero installer findings,
+changed-path gitleaks is 14/14 clean, and `cargo audit` is clean across 113
+locked test-oracle dependencies.
+
 ## 1.4.0 — 2026-12-09
 
 **The proved fixed-text control protocol becomes an installed, authenticated

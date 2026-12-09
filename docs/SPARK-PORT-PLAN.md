@@ -54,6 +54,25 @@ all verified. Semgrep 0; changed-path gitleaks 20/20 clean; cargo audit clean
 across 113 dependencies. Streaming follow remains a separate, unstarted
 design; TCP/TLS stay deferred under YAGNI.
 
+**W6.1 RUST-FREE PRODUCTION INSTALLER COMPLETE (2026-12-09):** v1.5.0
+makes `install.sh` GNAT-only and the installed target all-Ada. The installer
+never invokes Cargo and no longer builds Rust rollback binaries or gNMI;
+upgrades remove `omnidd-rust`, `omnid-rust`, `omnid-gnmi`, its rc script,
+token, and manpage while preserving previous Ada defaults. `src/`,
+`gateway/`, and `Cargo.*` remain temporarily ONLY as unshipped differential
+oracles/tests; physical source deletion is a separate, unclaimed W6 slice.
+
+Acceptance was RED→GREEN: the old installer hit a Cargo-denial shim and exited
+86; two W6.1 installs completed with the same shim (idempotent), which never
+fired. All six legacy artifacts are absent, all three installed binaries match
+the Cargo-denied build, control-token and committed-config hashes are
+unchanged, and **24/24 live checks pass**. Final gates: **4518/4518 proofs**,
+all 12 host core suites, exact-source **22-suite r1 battery ALL-SUITES-GREEN**,
+and **128/128 Rust-oracle tests**. No gNMI process or enabled service remains;
+audit is clean. Semgrep 0, changed-path gitleaks 14/14, cargo audit clean
+across 113 test dependencies. Operator docs retire gNMI in favor of native
+SSH + `omnid_control`; streaming follow remains separate and unstarted.
+
 **W5.1 CONTROL REQUEST CORE COMPLETE (2026-12-08):** open question 2
 is DECIDED in favor of bounded fixed-text netstring framing, not JSON.
 `Omnid.Control` parses and authenticates every existing CLI operation
@@ -934,6 +953,13 @@ Ada main replaces `omnidd`+`omnid`; rc.d unit; install.sh rewritten
 (no Rust toolchain requirement — `pkg_add` of the built GNAT package
 or a binary package produced on the target); mdoc man pages updated;
 CHANGELOG; delete `src/`, `gateway/`, `Cargo.*`; release as omnid 2.0.
+
+**W6.1 transition decision:** make the installer and installed target
+Rust-free first, removing the Rust rollback pair and gNMI production
+artifacts. Keep `src/`, `gateway/`, and `Cargo.*` temporarily as UNSHIPPED
+differential-oracle/test infrastructure so every behavioral gate remains
+repeatable; their physical deletion is a separate later W6 slice, not
+silently bundled into W6.1.
 
 ### W7 — Validation program (runs throughout, formally at the end)
 

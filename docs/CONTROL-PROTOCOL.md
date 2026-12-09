@@ -152,8 +152,9 @@ daemon:      /var/omnid/sock
 prevents the `_omnid` child from unlinking/replacing the listener and
 harvesting an operator token, or renaming a parent directory to achieve the
 same result. `install.sh` creates and normalizes this directory and preserves
-the token across upgrades. It also restores the legacy gNMI token to
-root-owned `0600` after the recursive `/var/omnid` chown.
+the control token across upgrades. Through v1.4.0 it also restored the
+legacy gNMI token after the recursive `/var/omnid` chown; W6.1 instead
+removes that retired gateway credential and its production artifacts.
 
 `OMNID_CONTROL_SOCKET`, `OMNID_CONTROL_TOKEN`, and `OMNID_SOCKET` are
 isolated-fixture overrides; production defaults are unchanged once installed.

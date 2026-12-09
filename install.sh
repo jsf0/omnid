@@ -18,18 +18,15 @@ if ! [ -x /usr/local/bin/wg ]; then
     }
 fi
 
-# v1.1.0: the proved SPARK core is a DEFAULT dependency. GNAT (Ada)
-# is required to build: redact_secrets and the rollback-index bounds
-# run in the GNATprove-proved core (spark-core/) linked via the C ABI.
-# Proof state: spark-core/README.md (272/272 checks, 0 unproved).
+# GNAT is the ONLY compiler used by the production installer (W6.1):
+# daemon, CLI, control listener, and the proved SPARK core are all Ada.
+# Cargo/Rust is neither required nor invoked; Rust sources elsewhere in the
+# repository are unshipped differential oracles only.
 if ! [ -x /usr/local/bin/gnatmake ]; then
-    echo "ERROR: GNAT (Ada compiler) not found - required since v1.1.0."
-    echo "The daemon ships its proved SPARK core by default; building"
-    echo "it needs GNAT:"
+    echo "ERROR: GNAT (Ada compiler) not found - required to build omnid."
+    echo "The all-Ada daemon and its proved SPARK core need GNAT:"
     echo "  cd /usr/ports/lang/gcc/16 && env SUBPACKAGE=-ada make install"
     echo "(~20h on a small VM, unattended; see docs/SPARK-PORT-PLAN.md)"
-    echo "Alternatively, build without the proved core (not recommended):"
-    echo "  cargo build --release --workspace --no-default-features"
     exit 1
 fi
 
@@ -54,15 +51,9 @@ fi
 install -d -o _unbound -g _unbound -m 0755 /var/unbound/db 2>/dev/null
 [ -f /var/unbound/db/root.key ] && chown _unbound:_unbound /var/unbound/db/root.key
 
-# v1.0.3: --workspace — a bare `cargo build` in a root-package
-# workspace builds ONLY the root package, leaving the gateway member
-# stale (the r1 gateway silently ran its original v1.0.0 build for
-# three releases).
-cargo build --release --workspace
-# v1.3.0: the composed plain-Ada shell is the default daemon + CLI.
-# v1.4.0: the authenticated Ada control listener is installed and enabled.
-# Keep the Rust pair as an explicit rollback/reference artifact, and keep
-# one generation of the previously installed defaults for recovery.
+# W6.1: the production artifact is all-Ada. Keep one generation of the
+# previously installed Ada defaults for recovery; Rust rollback binaries are
+# no longer built or installed.
 sh ada/build_release_r1.sh
 [ ! -f /usr/local/sbin/omnidd ] || \
     install -m 0755 /usr/local/sbin/omnidd /usr/local/sbin/omnidd.previous
@@ -70,51 +61,19 @@ sh ada/build_release_r1.sh
     install -m 0755 /usr/local/bin/omnid /usr/local/bin/omnid.previous
 [ ! -f /usr/local/sbin/omnid_control ] || \
     install -m 0755 /usr/local/sbin/omnid_control /usr/local/sbin/omnid_control.previous
-install -m 0755 target/release/omnidd /usr/local/sbin/omnidd-rust
-install -m 0755 target/release/omnid  /usr/local/bin/omnid-rust
 install -m 0755 ada/bin/omnidd-ada /usr/local/sbin/omnidd
 install -m 0755 ada/bin/omnid-ada  /usr/local/bin/omnid
 install -m 0755 ada/bin/omnid-control-ada /usr/local/sbin/omnid_control
 mkdir -p /var/omnid
-# v0.13.5: the gNMI northbound gateway (separate crate/process; NOT
-# enabled by default — rcctl enable omnidgnmi when automation needs
-# it). Localhost-only bind by default; remote access = SSH -L.
-if [ -x target/release/omnid-gnmi ]; then
-    install -m 0755 target/release/omnid-gnmi /usr/local/sbin/omnid-gnmi
-    # v0.14.0 (pentest finding): the gateway REQUIRES a client token —
-    # unauthenticated v0.13.5 let any local user push config (root-
-    # equivalent bypass of the daemon's socket gates). Token lives in
-    # a root-only 0600 file, never argv.
-    if [ -L /var/omnid/gnmi-token ]; then
-        echo "ERROR: /var/omnid/gnmi-token must not be a symlink."
-        exit 1
-    fi
-    if [ -e /var/omnid/gnmi-token ] && [ ! -f /var/omnid/gnmi-token ]; then
-        echo "ERROR: /var/omnid/gnmi-token exists but is not a regular file."
-        exit 1
-    fi
-    if [ ! -e /var/omnid/gnmi-token ]; then
-        (umask 077 && openssl rand -base64 32 > /var/omnid/gnmi-token)
-        chmod 0600 /var/omnid/gnmi-token
-        echo "generated gNMI gateway token at /var/omnid/gnmi-token (0600, root)"
-    fi
-    cat > /etc/rc.d/omnidgnmi <<'RC'
-#!/bin/ksh
 
-daemon="/usr/local/sbin/omnid-gnmi"
-daemon_flags="--auth-file /var/omnid/gnmi-token"
-
-. /etc/rc.d/rc.subr
-
-rc_bg=YES
-pexp="${daemon}.*"
-rc_reload=NO
-
-rc_cmd "$1"
-RC
-    chmod 0555 /etc/rc.d/omnidgnmi
-    echo "installed omnid-gnmi (rcctl enable omnidgnmi to start at boot)"
-fi
+# W6.1: retire the old Rust rollback pair and the gNMI gateway from the
+# target, including upgrades where an older installer enabled the gateway.
+# Native SSH + omnid_control is the replacement automation path.
+rcctl disable omnidgnmi 2>/dev/null || true
+rcctl stop omnidgnmi 2>/dev/null || true
+rm -f /usr/local/sbin/omnidd-rust /usr/local/bin/omnid-rust \
+      /usr/local/sbin/omnid-gnmi /etc/rc.d/omnidgnmi \
+      /usr/local/man/man8/omnid-gnmi.8 /var/omnid/gnmi-token
 
 # Unprivileged user for the child process (privsep).
 if ! id _omnid >/dev/null 2>&1; then
@@ -138,12 +97,6 @@ root_token_mode() {
     chown root:wheel "$_token"
     chmod 0600 "$_token"
 }
-
-# Preserve the v0.14.0 gNMI ownership-island fix on every upgrade, not only
-# when the token is first generated.
-if [ -e /var/omnid/gnmi-token ] || [ -L /var/omnid/gnmi-token ]; then
-    root_token_mode /var/omnid/gnmi-token
-fi
 
 _control_dir=/var/omnid-control
 _control_token="$_control_dir/token"
@@ -442,7 +395,7 @@ if [ -d man ]; then
         install -d "/usr/local/man/man${_sec}"
         install -m 0444 "$_page" "/usr/local/man/man${_sec}/$(basename "$_page")"
     done
-    echo "installed man pages: omnid(8), omnidd(8), omnid.conf(5), omnid-gnmi(8), omnid_control(8)"
+    echo "installed man pages: omnid(8), omnidd(8), omnid.conf(5), omnid_control(8)"
     makewhatis /usr/local/man
 fi
 
@@ -452,6 +405,6 @@ rcctl restart omnid 2>/dev/null || true
 # The control listener fails closed: a startup refusal must fail the install,
 # never be hidden behind a best-effort restart.
 rcctl restart omnid_control
-echo "installed: Ada omnidd daemon + omnid client + omnid_control listener"
-echo "rollback/reference: *-rust; previous defaults: *.previous"
+echo "installed: all-Ada omnidd daemon + omnid client + omnid_control listener (W6.1; no Cargo/Rust/gNMI)"
+echo "rollback: previous Ada defaults at *.previous"
 echo "start with: omnid status"

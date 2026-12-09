@@ -142,13 +142,21 @@ and is rejected rather than holding the accept loop forever.
 Production defaults are:
 
 ```text
-listener:    /var/omnid/control.sock
-stored token:/var/omnid/control-token
+listener:    /var/omnid-control/sock
+stored token:/var/omnid-control/token
 daemon:      /var/omnid/sock
 ```
 
+`/var/omnid-control` is a root-owned `0700` sibling of the child-writable
+`/var/omnid` tree. Keeping both authentication paths outside that tree
+prevents the `_omnid` child from unlinking/replacing the listener and
+harvesting an operator token, or renaming a parent directory to achieve the
+same result. `install.sh` creates and normalizes this directory and preserves
+the token across upgrades. It also restores the legacy gNMI token to
+root-owned `0600` after the recursive `/var/omnid` chown.
+
 `OMNID_CONTROL_SOCKET`, `OMNID_CONTROL_TOKEN`, and `OMNID_SOCKET` are
-isolated-fixture overrides; production defaults are unchanged.
+isolated-fixture overrides; production defaults are unchanged once installed.
 
 The listener:
 
@@ -196,8 +204,17 @@ oversized secrets, follow-without-streaming, and token disclosure in
 output/logs. Rejection cases run without a daemon fixture, so an attempted
 forward would fail the test.
 
-Not included in W5.2: installer/service enablement, live deployment,
-streaming follow, TCP, or TLS. W5.3 must generate or restore the token's
-root ownership AFTER any recursive `/var/omnid` chown, preserving the
-v0.14.0 ownership-island fix. Native ssh remains the remote path;
-TCP/TLS stay deferred under YAGNI.
+W5.3 adds production build/install and rc enablement. The installer creates
+the root-owned `/var/omnid-control` authentication island after normalizing
+the legacy store, generates the token only when absent, preserves its bytes
+across upgrades, and rejects symlink/non-regular token paths before writing.
+After a confirmed stop the rc script removes the root-owned socket. Automatic
+stale-socket recovery is restricted to boot (`INRC=1`); a failed or manual
+start never unlinks bind-conflict evidence. `ada/tests/run_control_live.sh`
+is the post-install read-only verification path. On r1 it passed **24/24
+checks both before and after an actual cold boot**; token and committed-config
+hashes survived, audit stayed clean, and fresh daemon/watchdog JSONL records
+plus TCP/DNS health were verified.
+
+Not included: streaming follow, TCP, or TLS. Native ssh remains the remote
+path; TCP/TLS stay deferred under YAGNI.

@@ -52,11 +52,11 @@ pkg_add rust            # and wireguard-tools if not present;
                          # applies WireGuard secrets via files, never
                          # ps(1)-visible argv)
 ./install.sh            # builds release, installs /usr/local/sbin/omnidd
-                         # + /usr/local/bin/omnid, writes /etc/rc.d/omnid,
-                         # rcctl enable + start; /etc/pf.conf AND
-                         # /etc/dhcpd.conf become managed symlinks
-                         # v1.3.0: Ada daemon/CLI by default; Rust rollback
-                         # binaries = *-rust, prior defaults = *.previous
+                         # + /usr/local/bin/omnid + /usr/local/sbin/omnid_control,
+                         # writes/enables rc.d/omnid + rc.d/omnid_control;
+                         # /etc/pf.conf AND /etc/dhcpd.conf become managed symlinks
+                         # v1.4.0: Ada daemon/CLI/control listener by default;
+                         # Rust rollback binaries = *-rust, prior = *.previous
 
 # daily workflow
 cat > /root/edge.toml <<'EOF'
@@ -239,6 +239,9 @@ emitted by the child and lands in both places.
   symlink; resolvd renames over the path); the operator's original is
   saved as the restore seed at install time
 - `/var/omnid/` — history, WAL, pending, state, socket, artifacts, event log (`log/events.jsonl`)
+- `/var/omnid-control/` — root-owned 0700 authentication island containing the
+  fixed-text control listener's 0600 socket and token (kept outside the
+  child-writable `/var/omnid` tree so `_omnid` cannot replace either path)
 - `/var/db/dhcpd.leases` — dhcpd's lease database (touched at
   install; dhcpd owns it afterwards)
 
@@ -309,6 +312,34 @@ datagram arrived at a remote collector, facility daemon):
        # root crontab — daily 03:30, mail only on drift/repair
        30 3 * * * /usr/local/bin/omnid audit --fix --quiet
 
+## Local fixed-text automation (omnid_control)
+
+v1.4.0 installs and enables `omnid_control`, a root-only Unix-socket listener
+for local automation. It accepts the bounded OMNID/1 netstring protocol in
+`docs/CONTROL-PROTOCOL.md`, authenticates every request through the proved
+constant-iteration token compare, and forwards accepted operations through
+the **same** daemon call and renderer as the `omnid` CLI—there is no second
+privileged dispatch path. Responses carry outcome, operation, exit code,
+stdout, and stderr in the same framing. Version 1 is one half-closed
+request/response per connection; `log follow=1` is rejected rather than
+pretending to stream, and TCP/TLS remain deferred in favor of native SSH.
+
+The listener socket is `/var/omnid-control/sock`; its token is
+`/var/omnid-control/token`. `install.sh` generates the token once, preserves
+it across upgrades, and normalizes root-owned 0600 permissions on every run.
+The parent directory is root-owned 0700 and deliberately **outside**
+`/var/omnid`: the unprivileged child can write that directory and must never
+be able to replace the listener and harvest an operator's token. The listener
+also refuses stale/occupied paths, checks root peer credentials, and pledges
+`stdio unix rpath` after binding. Its rc script removes a socket only after a
+confirmed stop or during boot-time stale-socket recovery; a manual start
+preserves bind-conflict evidence.
+
+`ada/tests/control_client.py` is the reference file-token client, and
+`ada/tests/run_control_live.sh` verifies the installed service without
+changing router configuration. See `omnid_control(8)` for operations and
+security notes.
+
 ## gNMI northbound (omnid-gnmi)
 
 `omnid-gnmi` is a SEPARATE gateway process speaking the canonical
@@ -359,7 +390,7 @@ so; rotate the token on any surprise bind failure.
 
 See `DESIGN.md` for the architecture; the release docs are the man
 pages, installed by `install.sh` to /usr/local/man:
-`omnid(8)`, `omnidd(8)`, `omnid.conf(5)`, `omnid-gnmi(8)`.
+`omnid(8)`, `omnidd(8)`, `omnid.conf(5)`, `omnid-gnmi(8)`, `omnid_control(8)`.
 See `CHANGELOG.md` for the release history.
 
 ## Tests

@@ -76,8 +76,10 @@ impersonation vector in its refusal; treat ANY unexpected
 bind failure on a multi-user box as a token compromise and rotate
 .Pa /var/omnid/gnmi-token .
 Keep the gateway stopped on multi-user boxes until automation needs
-it, and prefer running it behind a socket only root can replace (a
-unix-socket listener is planned as the local automation path).
+it. New local automation should prefer
+.Xr omnid_control 8 ,
+whose Unix socket and token live in a root-owned directory that the
+unprivileged child cannot replace.
 .Sh RPC SURFACE
 gNMI paths are vendor-defined;
 .Nm
@@ -161,5 +163,6 @@ gnmic -a 127.0.0.1:57400 --insecure -u omnid -p "$T" \\
 .Sh SEE ALSO
 .Xr omnid.conf 5 ,
 .Xr omnid 8 ,
+.Xr omnid_control 8 ,
 .Xr omnidd 8 ,
 .Xr rcctl 8

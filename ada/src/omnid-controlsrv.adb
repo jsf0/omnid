@@ -28,8 +28,8 @@ package body Omnid.Controlsrv is
    function Txt (U : US.Unbounded_String) return String
      renames US.To_String;
 
-   Listen_Default : constant String := "/var/omnid/control.sock";
-   Token_Default  : constant String := "/var/omnid/control-token";
+   Listen_Default : constant String := "/var/omnid-control/sock";
+   Token_Default  : constant String := "/var/omnid-control/token";
 
    function Env (Name, Default : String) return String is
    begin

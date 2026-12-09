@@ -60,6 +60,7 @@ install -d -o _unbound -g _unbound -m 0755 /var/unbound/db 2>/dev/null
 # three releases).
 cargo build --release --workspace
 # v1.3.0: the composed plain-Ada shell is the default daemon + CLI.
+# v1.4.0: the authenticated Ada control listener is installed and enabled.
 # Keep the Rust pair as an explicit rollback/reference artifact, and keep
 # one generation of the previously installed defaults for recovery.
 sh ada/build_release_r1.sh
@@ -67,10 +68,14 @@ sh ada/build_release_r1.sh
     install -m 0755 /usr/local/sbin/omnidd /usr/local/sbin/omnidd.previous
 [ ! -f /usr/local/bin/omnid ] || \
     install -m 0755 /usr/local/bin/omnid /usr/local/bin/omnid.previous
+[ ! -f /usr/local/sbin/omnid_control ] || \
+    install -m 0755 /usr/local/sbin/omnid_control /usr/local/sbin/omnid_control.previous
 install -m 0755 target/release/omnidd /usr/local/sbin/omnidd-rust
 install -m 0755 target/release/omnid  /usr/local/bin/omnid-rust
 install -m 0755 ada/bin/omnidd-ada /usr/local/sbin/omnidd
 install -m 0755 ada/bin/omnid-ada  /usr/local/bin/omnid
+install -m 0755 ada/bin/omnid-control-ada /usr/local/sbin/omnid_control
+mkdir -p /var/omnid
 # v0.13.5: the gNMI northbound gateway (separate crate/process; NOT
 # enabled by default — rcctl enable omnidgnmi when automation needs
 # it). Localhost-only bind by default; remote access = SSH -L.
@@ -80,7 +85,15 @@ if [ -x target/release/omnid-gnmi ]; then
     # unauthenticated v0.13.5 let any local user push config (root-
     # equivalent bypass of the daemon's socket gates). Token lives in
     # a root-only 0600 file, never argv.
-    if [ ! -f /var/omnid/gnmi-token ]; then
+    if [ -L /var/omnid/gnmi-token ]; then
+        echo "ERROR: /var/omnid/gnmi-token must not be a symlink."
+        exit 1
+    fi
+    if [ -e /var/omnid/gnmi-token ] && [ ! -f /var/omnid/gnmi-token ]; then
+        echo "ERROR: /var/omnid/gnmi-token exists but is not a regular file."
+        exit 1
+    fi
+    if [ ! -e /var/omnid/gnmi-token ]; then
         (umask 077 && openssl rand -base64 32 > /var/omnid/gnmi-token)
         chmod 0600 /var/omnid/gnmi-token
         echo "generated gNMI gateway token at /var/omnid/gnmi-token (0600, root)"
@@ -110,6 +123,55 @@ if ! id _omnid >/dev/null 2>&1; then
 fi
 chown -R _omnid:_omnid /var/omnid /etc/omnid 2>/dev/null || true
 
+# v1.4.0/W5.3: authentication tokens are ROOT ownership islands, normalized
+# AFTER the recursive chown above.  The new control socket and token live in
+# a root-owned sibling of /var/omnid, not below it: the _omnid child can write
+# /var/omnid and could otherwise rename a socket/directory and harvest the
+# operator's token.  /var is root-owned, so /var/omnid-control closes both the
+# file-replacement and parent-directory-rename arms.
+root_token_mode() {
+    _token="$1"
+    if [ -L "$_token" ] || [ ! -f "$_token" ]; then
+        echo "ERROR: $_token must be a regular, non-symlink root token file."
+        exit 1
+    fi
+    chown root:wheel "$_token"
+    chmod 0600 "$_token"
+}
+
+# Preserve the v0.14.0 gNMI ownership-island fix on every upgrade, not only
+# when the token is first generated.
+if [ -e /var/omnid/gnmi-token ] || [ -L /var/omnid/gnmi-token ]; then
+    root_token_mode /var/omnid/gnmi-token
+fi
+
+_control_dir=/var/omnid-control
+_control_token="$_control_dir/token"
+if [ -L "$_control_dir" ]; then
+    echo "ERROR: $_control_dir must not be a symlink."
+    exit 1
+fi
+if [ -e "$_control_dir" ] && [ ! -d "$_control_dir" ]; then
+    echo "ERROR: $_control_dir exists but is not a directory."
+    exit 1
+fi
+mkdir -p "$_control_dir"
+chown root:wheel "$_control_dir"
+chmod 0700 "$_control_dir"
+if [ -L "$_control_token" ]; then
+    echo "ERROR: $_control_token must not be a symlink."
+    exit 1
+fi
+if [ -e "$_control_token" ] && [ ! -f "$_control_token" ]; then
+    echo "ERROR: $_control_token exists but is not a regular file."
+    exit 1
+fi
+if [ ! -e "$_control_token" ]; then
+    (umask 077 && openssl rand -base64 32 > "$_control_token")
+    echo "generated control token at $_control_token (0600, root)"
+fi
+root_token_mode "$_control_token"
+
 # dhcpd(8) requires the lease database to exist (the stock rc script's
 # rc_pre touches it; we touch it here and the daemon re-asserts it on
 # every start).
@@ -136,6 +198,54 @@ rc_reload=NO
 rc_cmd "$1"
 EOF
 chmod 0555 /etc/rc.d/omnid
+
+cat > /etc/rc.d/omnid_control <<'EOF'
+#!/bin/ksh
+
+daemon="/usr/local/sbin/omnid_control"
+_control_sock="/var/omnid-control/sock"
+_control_action="$1"
+
+. /etc/rc.d/rc.subr
+
+rc_bg=YES
+pexp="${daemon}.*"
+rc_reload=NO
+
+_control_cleanup() {
+    if [ -L "${_control_sock}" ]; then
+        echo "omnid_control: refusing to remove a symlink at ${_control_sock}" >&2
+        return 1
+    fi
+    if [ -e "${_control_sock}" ]; then
+        if [ ! -S "${_control_sock}" ] || [ ! -O "${_control_sock}" ]; then
+            echo "omnid_control: refusing to remove a non-root/non-socket path at ${_control_sock}" >&2
+            return 1
+        fi
+        rm -f "${_control_sock}"
+    fi
+}
+
+rc_pre() {
+    # Only boot may reap a root-owned socket left by an unclean shutdown.
+    # A manual start preserves every existing path as bind-conflict evidence.
+    if [ -n "${INRC}" ]; then
+        _control_cleanup
+    fi
+}
+
+rc_post() {
+    # rc_post also runs after a FAILED start.  The action is captured at the
+    # top level (function $1 would be the function argument, and rc_stop runs
+    # in a subshell), so only a real stop can clean up the socket.
+    if [ "${_control_action}" = "stop" ]; then
+        _control_cleanup
+    fi
+}
+
+rc_cmd "$1"
+EOF
+chmod 0555 /etc/rc.d/omnid_control
 
 # Audit v0.9.1 I-4: 0750 on /var/omnid, artifacts and /etc/omnid so
 # local users cannot list filenames (interface/peer names); every
@@ -332,10 +442,16 @@ if [ -d man ]; then
         install -d "/usr/local/man/man${_sec}"
         install -m 0444 "$_page" "/usr/local/man/man${_sec}/$(basename "$_page")"
     done
-    echo "installed man pages: omnid(8), omnidd(8), omnid.conf(5), omnid-gnmi(8)"
+    echo "installed man pages: omnid(8), omnidd(8), omnid.conf(5), omnid-gnmi(8), omnid_control(8)"
+    makewhatis /usr/local/man
 fi
 
 rcctl enable omnid
+rcctl enable omnid_control
 rcctl restart omnid 2>/dev/null || true
-echo "installed: Ada omnidd daemon + omnid client (Rust rollback pair: *-rust; previous defaults: *.previous)"
+# The control listener fails closed: a startup refusal must fail the install,
+# never be hidden behind a best-effort restart.
+rcctl restart omnid_control
+echo "installed: Ada omnidd daemon + omnid client + omnid_control listener"
+echo "rollback/reference: *-rust; previous defaults: *.previous"
 echo "start with: omnid status"

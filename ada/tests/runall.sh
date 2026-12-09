@@ -9,3 +9,4 @@ for s in sys privsep store watcher sysctl resolver route unbound \
   case "$R" in PASS*) ;; *) FAIL=1 ;; esac
 done
 if [ "$FAIL" = 0 ]; then echo "ALL-SUITES-GREEN"; else echo "BATTERY-FAILED"; fi
+exit "$FAIL"

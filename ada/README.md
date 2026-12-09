@@ -1023,3 +1023,40 @@ stderr, exit status, and canonical outgoing daemon JSON, then replays
 protocol/auth/token-file/UTF-8/size/bind attacks without a daemon fixture.
 `tests/runall.sh` now includes this as the **22nd suite**. No installer or
 live service enablement is part of W5.2.
+
+## W5.3 — production installer and control service
+
+`build_release_r1.sh` now builds all three shipped Ada entry points:
+`omnidd-ada`, `omnid-ada`, and `omnid-control-ada`. `install.sh` installs the
+last as `/usr/local/sbin/omnid_control`, writes and enables
+`/etc/rc.d/omnid_control`, and preserves one previous binary generation.
+
+The production control socket and token are
+`/var/omnid-control/sock` and `/var/omnid-control/token`. Their parent is a
+root-owned 0700 **sibling** of `/var/omnid`, not a child: `_omnid` can write
+`/var/omnid`, so putting the listener there would let it replace the socket
+and harvest an operator token (including by renaming a root-owned
+subdirectory). The installer normalizes this root island after its recursive
+`/var/omnid` chown, generates the token only when absent, preserves its bytes,
+and restores the legacy gNMI token's root/0600 contract on every run. Symlink
+and non-regular token paths fail before any write.
+
+The rc script removes the socket after a confirmed stop. Only boot
+(`INRC=1`) may reap a root-owned socket left by an unclean shutdown; manual
+starts preserve stale/planted paths and failed starts never clean up bind
+evidence. `tests/run_control_live.sh` is the post-install, read-only-router
+verification path: installed modes and ownership, CLI/status parity, wrong
+token and malformed/follow refusals, bind conflict, token nondisclosure,
+restart/stop cleanup, boot stale recovery, and planted regular/symlink paths.
+It leaves `omnid_control` running and never loads or commits a candidate.
+
+Live r1 result: **24/24 checks PASS**. Reinstallation preserved token bytes;
+after deliberately setting both the control and gNMI tokens to `_omnid` and
+0640, the installer restored root/0600 and both SHA-256 checks remained OK.
+The corrected rc lifecycle was then exercised through restart, confirmed
+stop, manual stale refusal, boot recovery, and both planted-path classes.
+The final exact-source 22-suite r1 battery is **ALL-SUITES-GREEN**, with the
+restored oracle passing its 928-line txn differential. Rust tests are 128/128.
+After an actual r1 reboot, all 24 live checks passed again; both token hashes
+and the committed-config hash were unchanged, audit was clean, fresh
+DAEMON_UP/WATCHER_ARMED JSONL records were present, and TCP/DNS checks passed.

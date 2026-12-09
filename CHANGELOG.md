@@ -3,6 +3,57 @@
 All notable changes to omnid. One section per release; the git
 history carries the full detail.
 
+## 1.4.0 — 2026-12-09
+
+**The proved fixed-text control protocol becomes an installed, authenticated
+local service (W5.1–W5.3).** `omnid_control` accepts bounded OMNID/1
+netstring requests for every existing CLI operation shape, authenticates with
+the proved constant-iteration `Omnid.Auth` compare, and forwards only through
+the existing Ada CLI daemon call and renderer. Responses preserve outcome,
+operation, exit code, stdout, and stderr; there is no second privileged path.
+Version 1 is one half-closed request/response per connection and explicitly
+rejects `log follow=1`; native SSH remains the remote path, with TCP/TLS
+deferred.
+
+The listener enforces root-owned regular 0600 token files with lstat+fstat,
+root peer credentials, a 0600 Unix socket, request-size and timeout bounds,
+and `stdio unix rpath` pledge after a minimal unveil. It refuses occupied or
+stale paths instead of unlinking them. Its rc script removes the socket after
+a confirmed stop and permits automatic stale recovery only during boot;
+manual starts preserve bind-conflict evidence.
+
+Production paths are `/var/omnid-control/sock` and
+`/var/omnid-control/token`. Their root-owned 0700 parent is deliberately a
+sibling of the child-writable `/var/omnid`, preventing `_omnid` from replacing
+the listener or renaming its parent to harvest an operator token. The
+installer generates the token once, preserves its bytes across upgrades, and
+normalizes it after the recursive store chown. The same post-chown block
+preserves the v0.14.0 gNMI root/0600 ownership island, and both token creation
+paths now reject symlinks and non-regular files before writing.
+
+`build_release_r1.sh` builds all three Ada entry points. `install.sh` installs
+and enables `omnid_control`, installs `omnid_control(8)` and refreshes
+`mandoc.db`, preserves the previous control binary, and fails if its service
+cannot start. The porting
+infrastructure also recovers the exact 562-line `txn_oracle.rs` omitted by an
+unanchored `bin/` ignore rule, anchors Ada build-output ignores, and makes the
+22-suite runner exit nonzero on any failed suite.
+
+Verification: 4518/4518 SPARK obligations, zero unproved; 174/174 control
+goldens; 16 CLI fixture differentials; and **24/24 live production checks**
+covering status parity, denial/framing attacks, bind conflict, ownership,
+token nondisclosure, restart/stop cleanup, boot stale recovery, and planted
+regular/symlink paths. Deliberate `_omnid`/0640 damage to both token files was
+repaired by reinstallation with their hashes unchanged. All 12 host core
+suites and the exact-source **22-suite r1 battery are ALL-SUITES-GREEN**
+(including the restored 928-line txn differential), and **128/128 Rust tests**.
+An actual r1 cold boot preserved the control, gNMI and committed-config
+hashes; all 24 live checks passed again, audit remained clean, fresh
+DAEMON_UP/WATCHER_ARMED records were written, and TCP/DNS checks passed.
+Semgrep reports zero findings on all changed executable/source files;
+changed-path gitleaks is 20/20 clean, and `cargo audit` reports no
+vulnerabilities across 113 locked dependencies.
+
 ## 1.3.0 — 2026-12-08
 
 **The composed plain-Ada shell becomes the default resident daemon and

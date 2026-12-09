@@ -27,6 +27,33 @@ NEXT: **W5.3** — installer/service integration and live control-interface
 pentest/deployment, preserving root token ownership after any recursive
 chown. Streaming follow remains a separate design, not implied by W5.2.
 
+**W5.3 INSTALLER + LIVE CONTROL SERVICE COMPLETE (2026-12-09):** v1.4.0
+builds and installs all three Ada entry points; `omnid_control` is enabled by
+`install.sh`, with one previous binary generation retained. Production paths
+are `/var/omnid-control/sock` and `/var/omnid-control/token` inside a
+root-owned 0700 **sibling** of `/var/omnid`, closing socket replacement and
+parent-directory rename/token-harvest by the child-writable `_omnid` account.
+The installer preserves token bytes, restores control and legacy gNMI tokens
+to root/0600 after the recursive store chown, rejects symlink/non-regular
+paths before writing, and refreshes `mandoc.db`. The rc script cleans only on
+a confirmed stop via a TOP-LEVEL action variable (function `$1` and the
+`rc_stop` subshell were both wrong); boot-only `INRC=1` recovery handles stale
+sockets while manual failed starts preserve bind evidence.
+
+Verification: **4518/4518 proofs**, all 12 host core suites, exact-source
+**22-suite r1 battery ALL-SUITES-GREEN**, and **128/128 Rust tests**. The
+missing 562-line `txn_oracle.rs` was recovered byte-exact from r1 (its
+unanchored `bin/` ignore is fixed) and passes 928 differential lines;
+`runall.sh` now exits nonzero on failure. **24/24 live checks pass both before
+and after cold boot**: auth/framing/bind/planted-path attacks, status parity,
+ownership, token nondisclosure, restart/stop/stale recovery. Deliberate
+`_omnid`+0640 damage to both token files was repaired with hashes unchanged.
+Cold boot preserved control, gNMI and committed-config hashes; root modes,
+audit-clean convergence, fresh DAEMON_UP/WATCHER_ARMED JSONL, TCP 443 and DNS
+all verified. Semgrep 0; changed-path gitleaks 20/20 clean; cargo audit clean
+across 113 dependencies. Streaming follow remains a separate, unstarted
+design; TCP/TLS stay deferred under YAGNI.
+
 **W5.1 CONTROL REQUEST CORE COMPLETE (2026-12-08):** open question 2
 is DECIDED in favor of bounded fixed-text netstring framing, not JSON.
 `Omnid.Control` parses and authenticates every existing CLI operation

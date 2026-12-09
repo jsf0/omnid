@@ -35,9 +35,9 @@ Where a module deliberately diverges from v1.x Rust (pre-deployment
 liberties, plan §1.5), the oracle becomes the REFERENCE POINT, not the
 contract: `check_diverge` asserts the divergence instead of parity.
 
-Next increment: **W5.3** — installer/service integration and live
-control-interface deployment/pentest verification on r1. Streaming follow
-is a separate design, not silently implied by W5.2.
+W5.3 is **COMPLETE**: installer/service integration and live control-interface
+deployment/pentest are verified on r1, including a cold boot. Streaming follow
+is a separate, unstarted design and is not implied by the completed listener.
 
 ## Layout
 

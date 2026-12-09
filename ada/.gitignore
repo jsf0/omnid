@@ -1,5 +1,7 @@
-bin/
-obj/
+# Only Ada's top-level build outputs are ignored. Nested src/bin/ directories
+# contain real Rust oracle entry points and must remain visible to git.
+/bin/
+/obj/
 tests/out/
 tests/sys_oracle/target/
 tests/sys_oracle/Cargo.lock

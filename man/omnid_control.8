@@ -1,0 +1,109 @@
+.Dd $Mdocdate: December 9 2026$
+.Dt OMNID_CONTROL 8
+.Os
+.Sh NAME
+.Nm omnid_control
+.Nd the omnid authenticated fixed-text control listener
+.Sh SYNOPSIS
+.Nm
+.Sh DESCRIPTION
+.Nm
+is a root-only Unix-socket listener for local omnid automation.
+It accepts the bounded OMNID/1 netstring protocol documented in
+.Pa docs/CONTROL-PROTOCOL.md ,
+authenticates each request with a file-held token, and forwards accepted
+operations through the same daemon call and operator renderer used by
+.Xr omnid 8 .
+It has no independent privileged dispatch path.
+One half-closed request receives one framed response per connection.
+.Pp
+The listener is built and installed by
+.Pa install.sh ,
+which also enables the
+.Nm
+rc service.
+It takes no command-line flags.
+The environment overrides
+.Li OMNID_CONTROL_SOCKET ,
+.Li OMNID_CONTROL_TOKEN ,
+and
+.Li OMNID_SOCKET
+exist for isolated tests; production uses the paths in
+.Sx FILES .
+.Pp
+After loading the token and binding, the listener unveils only the omnid
+daemon socket, the token file, and
+.Pa /dev/log ,
+locks the veil, and pledges
+.Li stdio unix rpath .
+Requests are capped at 4,198,400 bytes and have 30-second socket timeouts.
+Version 1 rejects
+.Li log follow=1
+rather than pretending a finite response is a streaming subscription.
+.Sh AUTHENTICATION
+The token is read once at startup from a root-owned regular 0600 file using
+both lstat and fstat.
+Missing, symlinked, non-regular, non-root-owned, group/other-accessible,
+invalid UTF-8, and wrong-length token files refuse service before binding.
+Tokens contain 16 through 256 bytes after surrounding whitespace is trimmed
+and are never command-line arguments or log fields.
+Comparison uses the proved constant-iteration Omnid.Auth implementation.
+.Pp
+Malformed frames are rejected before authentication.
+A well-framed bad token is denied before operation-specific scalar
+validation or any daemon connection.
+Every accepted client must also have effective uid 0 according to
+getpeereid.
+.Sh SECURITY
+The socket and token live under
+.Pa /var/omnid-control ,
+a root-owned 0700 sibling of the child-writable
+.Pa /var/omnid
+tree.
+This prevents the unprivileged omnid child from unlinking or replacing the
+listener path and harvesting an operator's token.
+Do not relocate the production socket into a directory writable by another
+user.
+.Pp
+The daemon never unlinks an existing socket at startup.
+After a confirmed stop, the rc script removes its root-owned socket.
+During system boot only, it may remove a root-owned socket left by an
+unclean shutdown.
+A manual start with any existing path fails closed and preserves that path
+as possible impersonation evidence.
+Unexpected bind conflicts must be investigated before removing anything.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /var/omnid-control/token
+Root-owned 0600 authentication token, generated once and preserved by
+.Pa install.sh .
+.It Pa /var/omnid-control/sock
+Root-owned 0600 control listener socket.
+.It Pa /var/omnid/sock
+The existing omnid daemon socket used for accepted operations.
+.It Pa /etc/rc.d/omnid_control
+The rc script installed and enabled by
+.Pa install.sh .
+.El
+.Sh EXIT STATUS
+.Ex -std
+Startup refusal, including an invalid token file or occupied socket path,
+exits nonzero.
+Per-request operator and transport exit codes are carried in the response
+frame.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+rcctl check omnid_control
+rcctl restart omnid_control
+.Ed
+.Pp
+The repository's
+.Pa ada/tests/control_client.py
+is the reference client used by the differential and live verification
+suites.
+It reads the token from a file, never from an argument.
+.Sh SEE ALSO
+.Xr omnid.conf 5 ,
+.Xr omnid 8 ,
+.Xr omnidd 8 ,
+.Xr rcctl 8

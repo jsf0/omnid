@@ -171,4 +171,46 @@ fi
 control_status_bounded status-after-disconnect || exit 1
 stop_fixture
 
-echo "PASS parity [control-follow] (4-poll output/request parity + empty frame + retry/recovery + concurrent status + disconnect survival)"
+# Saturating follow streams must not starve ordinary operations.  The
+# pre-gate implementation lets all eight workers park here indefinitely.
+start_fixture
+python3 - "$CSOCK" "$TOKEN" <<'PYEOF'
+import pathlib, socket, subprocess, sys, time
+csock, token_path = sys.argv[1:]
+token = pathlib.Path(token_path).read_text().strip()
+def nf(value):
+    value = value.encode()
+    return str(len(value)).encode() + b":" + value + b","
+payload = b"OMNID/1\n" + nf(token) + nf("log") + nf("3") + nf("0") + nf("") + nf("1") + b"END\n"
+holders = []
+try:
+    for _ in range(8):
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(10)
+        s.connect(csock)
+        s.sendall(payload)
+        s.shutdown(socket.SHUT_WR)
+        holders.append(s)
+    time.sleep(1.5)
+    try:
+        r = subprocess.run(
+            ["python3", "ada/tests/control_client.py", csock, token_path,
+             "0", "status"], capture_output=True, text=True, timeout=6)
+    except subprocess.TimeoutExpired:
+        print("FAIL control-follow saturation starved status for six seconds")
+        raise SystemExit(1)
+    if r.returncode != 0 or "live == committed: true" not in r.stdout:
+        print("FAIL control-follow saturation status", r.returncode,
+              r.stdout, r.stderr)
+        raise SystemExit(1)
+    print("PASS control-follow saturation preserves ordinary status")
+finally:
+    for s in holders:
+        s.close()
+PYEOF
+[ $? -eq 0 ] || exit 1
+sleep 1.2
+control_status_bounded status-after-follow-saturation || exit 1
+stop_fixture
+
+echo "PASS parity [control-follow] (4-poll output/request parity + empty frame + retry/recovery + concurrent status + disconnect survival + saturation reservation)"

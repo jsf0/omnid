@@ -217,6 +217,13 @@ package Omnid.Sha256 with SPARK_Mode is
       63 => Hex_Digit ((D (8) / 2**4) mod 16),
       64 => Hex_Digit (D (8) mod 16));
 
+   --  Compression of one 64-byte block.  Exposed so the plain-Ada OS
+   --  shell can hash a bounded input incrementally instead of placing a
+   --  second whole-message padded copy on a daemon worker's stack.
+   function Compress (H : Digest_T; Block_Bytes : String) return Digest_T
+   with
+     Pre => Block_Bytes'Length = 64;
+
    --  SHA-256 over a 1-based message, rendered as the 64-char
    --  lowercase hex digest (sys.rs sha256_hex's contract).
    function Sha256_Hex (Msg : String) return String

@@ -516,15 +516,50 @@ package body Omnid.Sys is
    ----------------------------------------------------------------
 
    function Sha256_Hex (Data : String) return Hash_Result is
-      Msg : constant String (1 .. Data'Length) := Data;
+      H         : Omnid.Sha256.Digest_T := Omnid.Sha256.IV;
+      Final     : String (1 .. 128) := (others => ASCII.NUL);
+      Offset    : Natural := 0;
+      Remaining : Natural := Data'Length;
+      Bits      : Interfaces.Unsigned_64;
    begin
+      --  Refuse before making any whole-document copy.  In particular,
+      --  the admitted one-MiB boundary must not exhaust a worker stack.
       if Data'Length > Max_Hash_Input then
-         return Hash_Result'(Ok => False);   --  recorded bound
+         return Hash_Result'(Ok => False);
       end if;
-      if Data'Length = 0 then
-         return Hash_Result'(True, Omnid.Sha256.Sha256_Hex (""));
+      while Remaining >= 64 loop
+         H := Omnid.Sha256.Compress
+           (H, Data (Data'First + Offset .. Data'First + Offset + 63));
+         Offset := Offset + 64;
+         Remaining := Remaining - 64;
+      end loop;
+      if Remaining > 0 then
+         Final (1 .. Remaining) :=
+           Data (Data'First + Offset .. Data'Last);
       end if;
-      return Hash_Result'(True, Omnid.Sha256.Sha256_Hex (Msg));
+      Final (Remaining + 1) := Character'Val (16#80#);
+      declare
+         Final_Length : constant Natural :=
+           (if Remaining >= 56 then 128 else 64);
+      begin
+         Bits := Interfaces.Unsigned_64 (Data'Length) * 8;
+         for J in 0 .. 7 loop
+            Final (Final_Length - 7 + J) :=
+              Character'Val
+                (Natural (Bits / 2 ** (8 * (7 - J)) mod 256));
+         end loop;
+         Offset := 1;
+         while Offset <= Final_Length loop
+            H := Omnid.Sha256.Compress
+              (H, Final (Offset .. Offset + 63));
+            Offset := Offset + 64;
+         end loop;
+      end;
+      declare
+         Text : constant String := Omnid.Sha256.Image_Digest (H);
+      begin
+         return Hash_Result'(True, Text);
+      end;
    end Sha256_Hex;
 
    ----------------------------------------------------------------
@@ -783,10 +818,11 @@ package body Omnid.Sys is
    function Openat_Path
      (Path : String; Flags : Csys.Open_Flags_T; Mode : IC.int) return IC.int
    is
-      Dir, Name : US.Unbounded_String;
+      Dir, Name, Anchor : US.Unbounded_String;
       Current, Next, Result : IC.int;
       St : Csys.Stat_T;
-      Start : Natural;
+      Start, Anchor_Length : Natural;
+      Var_Omnid : constant String := "/var/omnid";
    begin
       if Path'Length < 2 or else Path (Path'First) /= '/'
         or else not Split_Path (Path, Dir, Name)
@@ -794,12 +830,34 @@ package body Omnid.Sys is
       then
          return -1;
       end if;
+      --  The hardened parent explicitly unveils /var/omnid and
+      --  /var/omnid-priv, not /.  Start at the matching trusted anchor
+      --  instead of attempting an always-denied open of /.  Every
+      --  descendant component is still opened and fstat-validated with
+      --  openat, so parent-symlink and rename races remain fail-closed.
+      if Path'Length > PRIV_STAGE_DIR'Length
+        and then Path
+          (Path'First .. Path'First + PRIV_STAGE_DIR'Length) =
+            PRIV_STAGE_DIR & "/"
+      then
+         Anchor := +PRIV_STAGE_DIR;
+         Anchor_Length := PRIV_STAGE_DIR'Length;
+      elsif Path'Length > Var_Omnid'Length
+        and then Path (Path'First .. Path'First + Var_Omnid'Length) =
+          Var_Omnid & "/"
+      then
+         Anchor := +Var_Omnid;
+         Anchor_Length := Var_Omnid'Length;
+      else
+         Anchor := +"/";
+         Anchor_Length := 0;
+      end if;
       Current := Csys.C_Open
-        (IC.To_C ("/"), Csys.O_Rdonly or Csys.O_Nofollow, 0);
+        (IC.To_C (US.To_String (Anchor)), Csys.O_Rdonly or Csys.O_Nofollow, 0);
       if Current < 0 then
          return -1;
       end if;
-      Start := US.To_String (Dir)'First;
+      Start := US.To_String (Dir)'First + Anchor_Length;
       while Start <= US.To_String (Dir)'Last loop
          while Start <= US.To_String (Dir)'Last
            and then US.To_String (Dir) (Start) = '/'
@@ -1570,7 +1628,7 @@ package body Omnid.Sys is
       if Csys.C_Pledge
         (IC.To_C
            ("stdio rpath wpath cpath exec proc inet route wroute" &
-              " unix ps sendfd id getpw dns"),
+              " unix fattr ps sendfd id getpw dns"),
          System.Null_Address) /= 0
       then
          return Op_Status'(False, +"pledge failed");

@@ -41,10 +41,7 @@ package body Omnid.Sha256 with SPARK_Mode is
    --  differential.
    ----------------------------------------------------------------
 
-   function Compress (H : Digest_T; Block_Bytes : String) return Digest_T
-   with
-     Pre => Block_Bytes'Length = 64
-   is
+   function Compress (H : Digest_T; Block_Bytes : String) return Digest_T is
       W : array (0 .. 63) of Word := (others => 0);
       --  initialized for flow hygiene: the schedule loop reads
       --  W (T - 2) written by the FIRST loop; flow analysis

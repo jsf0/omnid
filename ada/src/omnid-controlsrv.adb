@@ -514,9 +514,41 @@ package body Omnid.Controlsrv is
       return (Kind => Request_Ok, Data => Acc);
    end Read_Request;
 
+   --  Long-lived authenticated streams are useful, but they must not be
+   --  able to occupy every ordinary request worker.  Admit at most half
+   --  the pool; excess authenticated follows receive a bounded error.
+   Max_Followers : constant := 4;
+
+   protected Follow_Gate is
+      procedure Acquire (Allowed : out Boolean);
+      procedure Release;
+   private
+      Active : Natural := 0;
+   end Follow_Gate;
+
+   protected body Follow_Gate is
+      procedure Acquire (Allowed : out Boolean) is
+      begin
+         if Active >= Max_Followers then
+            Allowed := False;
+         else
+            Active := Active + 1;
+            Allowed := True;
+         end if;
+      end Acquire;
+
+      procedure Release is
+      begin
+         if Active > 0 then
+            Active := Active - 1;
+         end if;
+      end Release;
+   end Follow_Gate;
+
    procedure Handle_Client
      (Fd : IC.int; Stored : Omnid.Auth.Token)
    is
+      Follow_Acquired : Boolean := False;
    begin
       if not Sys.Peer_Is_Root (Fd) then
          Sys.Syslog (3, "control: rejecting client (getpeereid: not root)");
@@ -531,7 +563,20 @@ package body Omnid.Controlsrv is
          if Req.Kind = Request_Ok
            and then Is_Log_Follow (Txt (Req.Data), Stored)
          then
-            Stream_Log_Follow (Fd, Txt (Req.Data), Stored);
+            Follow_Gate.Acquire (Follow_Acquired);
+            if Follow_Acquired then
+               Stream_Log_Follow (Fd, Txt (Req.Data), Stored);
+               Follow_Gate.Release;
+               Follow_Acquired := False;
+            else
+               R.Decision := Omnid.Control.Accepted;
+               R.Op := Omnid.Control.Op_Log;
+               R.Render.Code := 1;
+               R.Render.Stderr :=
+                 +("omnid-control: too many concurrent log follows"
+                   & " (maximum 4)" & ASCII.LF);
+               if not Raw_Write (Fd, Encode_Response (R)) then null; end if;
+            end if;
          else
             if Req.Kind /= Request_Ok then
                R.Decision := Omnid.Control.Rejected;
@@ -551,6 +596,9 @@ package body Omnid.Controlsrv is
       Csys.C_Close (Fd);
    exception
       when others =>
+         if Follow_Acquired then
+            Follow_Gate.Release;
+         end if;
          Csys.C_Close (Fd);
    end Handle_Client;
 

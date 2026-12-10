@@ -374,7 +374,9 @@ canonical-file type confusion, and RPC late-response desynchronization).
 parent-watchdog drill for the dedicated r1 lab; do not run it concurrently with
 other validation or operator changes. See `RELIABILITY.md` for the completed
 fault findings, exact final r1 evidence, deployment hashes, and residual
-operational limits.
+operational limits. `MEMORY-SAFETY.md` records the separate follow-up memory/
+resource-safety audit, including its open M1–M4 findings; those findings are
+not represented as remediated by the earlier reliability deployment.
 
 - `tests/integration.sh` — root integration suite on a live pf system
   (399 assertions); independently verifies via `pfctl`, `ifconfig`,

@@ -608,9 +608,10 @@ line for a trailing LF), changed_md5_peers (old vs new artifact
 delta — the one signal that catches BOTH a config change AND a
 secret-file rotation picked up by `audit --fix`), and apply's
 per-peer `bgpctl neighbor <peer> clear` (bgpctl(8): md5sig
-changes take effect only at session reset) — best-effort,
-failures logged via the REAL Sys.Syslog on both sides (identical
-messages; not part of the transcript), never fatal.
+changes take effect only at session reset). A reset failure is fatal
+to Apply: the previous artifact is restored, the previous configuration
+is reloaded and its sessions are reset where possible, and the old
+artifact remains as durable retry work for the next repair.
 
 **Both md5 resolvers crossed in the body** (model.rs
 resolve_md5_key / resolve_md5_password): the shared
@@ -650,6 +651,14 @@ teardown-silent / start-fail / no-come-up (2 s) / stop-fail /
 md5-generate-fail; verify x5; state_line present (a real sha256)
 / none; drift x6 (incl. the md5 error-JSON arm).  Stable across
 reruns; all TEN prior suites green.
+
+**F17/F27 remediation update:** the current Ada transcript has 77 lines.
+The two failing-reset cases return detailed errors and each adds exactly
+one old-config reload/reset pair; `security_bgpd_parity.py` normalizes only
+those reviewed pairs and compares every other line against the legacy
+oracle. `run_security_bgpd.sh` also runs `security_bgpd_retry_test`, which
+proves persistent-outage retry and post-outage recovery against real
+artifact files.
 
 ### Safety of the W4.5.7 harness on the production router
 

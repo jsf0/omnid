@@ -746,15 +746,77 @@ package body Omnid.Bgpd is
                            return A;
                         end if;
                      end;
-                     --  v0.11.1: `tcp md5sig` changes only take
-                     --  effect at session reset.  A failed reset is
-                     --  fatal to Apply so the commit cannot claim convergence.
+                     --  `tcp md5sig` changes take effect only at a
+                     --  session reset.  The artifact is written before
+                     --  the reload, so a failed reset must restore the
+                     --  previous artifact as durable pending work;
+                     --  otherwise the next audit sees the new hash and
+                     --  falsely reports convergence without retrying.
                      declare
                         Peers : constant Cfg.Str_Vector.Vector :=
                           Changed_Md5_Peers
                             (US.To_String (Current),
                              US.To_String (G.Err),
                              C.Bgpd);
+
+                        function Restore_Failed_Rotation
+                          (Detail : String) return Str_Result
+                        is
+                           W_Old : constant Sys.Op_Status :=
+                             Sys.Atomic_Write
+                               (Boot_Artifact,
+                                US.To_String (Current), 8#600#);
+                           Rollback_Reset_Failed : Boolean := False;
+                        begin
+                           if not W_Old.Ok then
+                              return Err
+                                (Detail & "; previous artifact restore "
+                                 & "failed: " & US.To_String (W_Old.Err));
+                           end if;
+                           declare
+                              A_Old : constant Str_Result :=
+                                Do_Reload (Reload);
+                           begin
+                              if not A_Old.Ok then
+                                 return Err
+                                   (Detail & "; previous artifact was "
+                                    & "restored, but its reload failed: "
+                                    & US.To_String (A_Old.Err));
+                              end if;
+                           end;
+                           --  If some peers reset before the failure,
+                           --  put them back on the previous credentials
+                           --  too.  Persistent outages leave the old
+                           --  artifact in place, so a later audit retries
+                           --  the complete rotation instead of skipping it.
+                           for J in 1 .. Natural (Sv.Length (Peers)) loop
+                              declare
+                                 Old_Peer : constant String :=
+                                   Sv.Element (Peers, J);
+                                 Old_RR   : constant Run_R :=
+                                   Neighbor_Reset (Old_Peer);
+                              begin
+                                 if (not Old_RR.Ok
+                                     or else Old_RR.Code /= 0)
+                                   and then not Rollback_Reset_Failed
+                                 then
+                                    Rollback_Reset_Failed := True;
+                                    Sys.Syslog
+                                      (3, "bgpd: previous-session reset "
+                                       & "also failed for " & Old_Peer);
+                                 end if;
+                              end;
+                           end loop;
+                           if Rollback_Reset_Failed then
+                              return Err
+                                (Detail & "; previous artifact restored; "
+                                 & "one or more previous-session resets "
+                                 & "also failed; rotation remains pending");
+                           end if;
+                           return Err
+                             (Detail & "; previous artifact and sessions "
+                              & "restored; rotation remains pending");
+                        end Restore_Failed_Rotation;
                      begin
                         for I in 1 .. Natural (Sv.Length (Peers)) loop
                            declare
@@ -764,7 +826,7 @@ package body Omnid.Bgpd is
                                 Neighbor_Reset (Peer);
                            begin
                               if not RR.Ok then
-                                 return Err
+                                 return Restore_Failed_Rotation
                                    ("bgpd: md5 changed for " & Peer
                                     & " but session reset failed: "
                                     & US.To_String (RR.Rpc));
@@ -783,7 +845,7 @@ package body Omnid.Bgpd is
                                          +Trim_Ws
                                            (US.To_String (RR.Outp));
                                     end if;
-                                    return Err
+                                    return Restore_Failed_Rotation
                                       ("bgpd: md5 changed for " & Peer
                                        & " but session reset failed (exit "
                                        & Img (RR.Code) & ": "

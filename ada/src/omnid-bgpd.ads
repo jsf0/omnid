@@ -23,8 +23,10 @@
 --  secret-file rotation), apply (write the artifact, converge;
 --  running+changed -> reload + `bgpctl neighbor <peer> clear`
 --  per changed-md5 peer — bgpctl(8): md5sig changes only take
---  effect at session reset; best-effort, failures logged via
---  syslog(3), never fatal), verify, state_line, drift.
+--  effect at session reset; a reset failure restores the previous
+--  artifact, reloads/resets the previous session state, and returns
+--  an error so the rotation remains visible as retryable work),
+--  verify, state_line, drift.
 --
 --  The md5 secret resolvers (model.rs resolve_md5_key /
 --  resolve_md5_password) ported IN THE BODY: the path fence

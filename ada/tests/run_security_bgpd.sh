@@ -26,4 +26,5 @@ rm -f "$SEC/omnid-bgpd-keymiss"
 rm -rf /tmp/omnid-security-bgpd
 "$A/bin/w4_bgpd_test" /tmp/omnid-security-bgpd > "$OUT/security-bgpd.txt" 2> "$OUT/security-bgpd.err" || true
 rm -f "$SEC"/omnid-bgpd-*
-python3 "$T/security_bgpd_check.py" "$OUT/security-bgpd.txt"
+python3 "$T/security_bgpd_check.py" "$OUT/security-bgpd.txt" && \
+  ksh "$T/run_security_bgpd_retry.sh"

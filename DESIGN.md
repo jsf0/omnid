@@ -378,9 +378,11 @@ routes -> pf -> dhcpd** (v0.4).
   affected sessions with `bgpctl neighbor <peer> clear` (bgpctl(8):
   "Stop and restart the BGP session"; and "Changes to the following
   neighbor options ... only take effect when the session is reset:
-  ipsec and tcp md5sig"). The reset is best-effort and logged, not
-  fatal — the established session drops on its own at the next
-  signed segment either way. bgpctl is exec'd from the parent
+  ipsec and tcp md5sig"). A reset failure is fatal to Apply: the
+  adapter restores the previous artifact, reloads/resets the previous
+  session state where possible, and leaves the old artifact in place so
+  the next audit retries instead of accepting the new hash without a
+  reset. bgpctl is exec'd from the parent
   (BGPCTL rx in the veil, /var/run/bgpd.sock.0 rw name-matched);
   it self-pledges to a subset of the parent's set. The
   `tcp md5sig password <secret>` form shipped in v0.11.1 as

@@ -225,8 +225,17 @@ CHILD_UID=$(ps -o uid= -p "$CHILD_PID" 2>/dev/null | tr -d ' ')
 echo
 echo "== T14: parent respawns a crashed child =="
 kill -9 "$CHILD_PID" && ok "child killed" || bad "kill child failed"
-sleep 5
-if $OMNID status >/dev/null 2>&1; then ok "daemon answering after child crash (respawned)"; else bad "daemon dead after child crash"; fi
+# Respawn can include supervisor crash-rate backoff plus startup convergence.
+# Assert bounded eventual recovery, not an arbitrary five-second schedule.
+READY=0
+I=0
+while [ $I -lt 45 ]; do
+    sleep 2
+    if $OMNID status >/dev/null 2>&1; then READY=1; break; fi
+    I=$((I + 1))
+done
+[ "$READY" -eq 1 ] && ok "daemon answering after child crash (respawned)" \
+    || bad "daemon dead after child crash"
 NEW_CHILD=$(ps -axo pid,uid,command | grep "omnidd" | grep -v grep | awk '$2 != 0 {print $1}' | head -1)
 [ -n "$NEW_CHILD" ] && ok "unprivileged child running again" || bad "no child after respawn"
 

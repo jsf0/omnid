@@ -65,13 +65,17 @@ program uses the checked-in golden maps described above; no Rust tool is run.
 alr -n with gnatprove        # first run downloads GNATprove
 alr -n gnatprove --level=3 -j16 --timeout=120  # 4518/4518, 0 unproved
 alr -n build                      # CLI harness
-sh tests/run_diff.sh              # 19 parity + 2 L3 golden divergences
-sh tests/run_rbidx.sh             # 87/87 rollback differential
-sh tests/run_auth.sh              # 35/35 ct_eq differential
-sh tests/run_net.sh               # 73/73 IPv4/CIDR differential
-sh tests/run_valid.sh              # 158/158 validation golden replay
-sh tests/run_control.sh           # 174/174 W5.1+W5.2 control goldens
+bash tests/run_diff.sh            # 19 parity + 2 L3 golden divergences
+bash tests/run_rbidx.sh           # 87/87 rollback differential
+bash tests/run_auth.sh            # 35/35 ct_eq differential
+bash tests/run_net.sh             # 73/73 IPv4/CIDR differential
+bash tests/run_valid.sh           # 158/158 validation golden replay
+bash tests/run_control.sh         # 174/174 W5.1+W5.2 control goldens
 ```
+
+Use `bash` for the host test drivers. Their fixed shell-RNG golden inputs are
+not portable to POSIX `sh` implementations such as dash, which evaluates an
+exported `RANDOM` as a constant instead of advancing it per expansion.
 
 NOTE: gnatprove analyzes the main's closure — every core package must
 be `with`ed (and referenced) in `src/omnid_core.adb` (see the closure

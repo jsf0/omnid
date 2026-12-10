@@ -410,25 +410,20 @@ package body Omnid.Event is
                   To   : constant String :=
                     Path & "." & Img_U32 (I + 1);
                begin
-                  --  the `let _ = rename` semantics
+                  --  Rotation is part of the bounded-log contract.  A
+                  --  failed rename must abort the append: appending anyway
+                  --  grows the active file forever and can also lose the
+                  --  audit trail during an incident.  Propagate the error;
+                  --  Event.Emit reports it without failing the commit.
                   if Exists (From) then
-                     begin
-                        Ada.Directories.Rename (From, To);
-                     exception
-                        when others => null;
-                     end;
+                     Ada.Directories.Rename (From, To);
                   end if;
                end;
                exit when I = 1;
                I := I - 1;
             end loop;
             if Exists (Path) then
-               begin
-                  Ada.Directories.Rename
-                    (Path, Path & ".1");
-               exception
-                  when others => null;
-               end;
+               Ada.Directories.Rename (Path, Path & ".1");
             end if;
          end;
       end if;

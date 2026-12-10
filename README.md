@@ -361,11 +361,20 @@ See `CHANGELOG.md` for the release history.
 ## Tests
 
 v2.0 contains no Rust or Cargo sources and requires neither tool for its build
-or test program. Eleven host suites run under `spark-core/tests/run_*.sh`;
+or test program. Twelve host suites run under `spark-core/tests/run_*.sh` (invoke
+them with `bash`; the fixed shell-RNG goldens are not POSIX-`sh` portable);
 `sh ada/tests/runall.sh` runs the 22-suite target battery on r1. Both replay
 checked-in golden behavior captured from the final verbatim Rust references at
 tag `v1.6.1`; replay misses fail loudly. See `docs/GOLDEN-ORACLES.md` for the
-provenance and regeneration procedure.
+provenance and regeneration procedure. `sh ada/tests/run_reliability.sh` runs
+the additional isolated reliability fixtures (history corruption, event
+rotation, transaction durability, audit failure handling, confirm overflow,
+canonical-file type confusion, and RPC late-response desynchronization).
+`ksh ada/tests/run_reliability_live.sh` is the separate destructive-but-reversible
+parent-watchdog drill for the dedicated r1 lab; do not run it concurrently with
+other validation or operator changes. See `RELIABILITY.md` for the completed
+fault findings, exact final r1 evidence, deployment hashes, and residual
+operational limits.
 
 - `tests/integration.sh` — root integration suite on a live pf system
   (399 assertions); independently verifies via `pfctl`, `ifconfig`,

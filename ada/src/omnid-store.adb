@@ -1082,10 +1082,14 @@ package body Omnid.Store is
       V    : Hist_Vector := H.Entries;
       W    : Sys.Op_Status;
    begin
-      --  history().unwrap_or_default(): a corrupt index is
-      --  silently replaced (same as the Rust)
+      --  A missing index is legitimately empty; a corrupt or unreadable
+      --  index is not.  Never reset it and never write a sequence-derived
+      --  blob name: doing so can overwrite 1.conf and destroy rollback
+      --  continuity precisely when recovery data is most needed.
       if not H.Ok then
          V.Clear;
+         return Sys.Op_Status'
+           (False, +"history index corrupt; refusing to replace rollback history");
       end if;
       W := Sys.Atomic_Write
         (Join (U (S.Hist_Dir), U (Item.File)), Blob, 8#600#);
@@ -1157,19 +1161,21 @@ package body Omnid.Store is
 
    function Clear_Pending (S : Store_T) return Sys.Op_Status is
       St : Csys.Stat_T;
+      W  : constant Sys.Op_Status :=
+        Sys.Unlink_Durable (U (S.Pending_Path));
    begin
-      if Csys.C_Unlink_Rc (IC.To_C (U (S.Pending_Path))) = 0 then
-         if Csys.C_Lstat (IC.To_C (U (S.Pending_Path)), St) = 0 then
-            return Sys.Op_Status'(False, +"pending clear: path still exists");
-         end if;
-         return Sys.Op_Status'(True, US.Null_Unbounded_String);
+      if not W.Ok then
+         return W;
+      end if;
+      if Csys.C_Lstat (IC.To_C (U (S.Pending_Path)), St) = 0 then
+         return Sys.Op_Status'(False, +"pending clear: path still exists");
       end if;
       if Csys.C_Errno.all = Csys.E_Noent then
          return Sys.Op_Status'(True, US.Null_Unbounded_String);
       end if;
       return Sys.Op_Status'
-        (False, +("pending clear: unlink failed with errno "
-           & Integer'Image (Integer (Csys.C_Errno.all))));
+        (False, +("pending clear verification: errno "
+                  & Integer'Image (Integer (Csys.C_Errno.all))));
    end Clear_Pending;
 
    function Read_State (S : Store_T) return State_Result is
@@ -1215,7 +1221,7 @@ package body Omnid.Store is
       if Fd < 0 then
          return Sys.Op_Status'(False, +"open lock file failed");
       end if;
-      Deadline := Sys.Now_Ms + 25_000;
+      Deadline := Sys.Monotonic_Ms + 25_000;
       loop
          if Csys.C_Flock (Fd, Csys.Lock_Ex_Nb) = 0 then
             Acquired := True;
@@ -1228,7 +1234,7 @@ package body Omnid.Store is
          end if;
          --  v0.13.3: a DEADLINE, not an infinite retry — fail
          --  inside the client's socket timeout window
-         exit when Sys.Now_Ms >= Deadline;
+         exit when Sys.Monotonic_Ms >= Deadline;
          delay Backoff;
          Backoff := Duration'Min (Backoff * 2.0, 2.0);
       end loop;

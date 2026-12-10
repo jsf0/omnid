@@ -424,6 +424,11 @@ package body Omnid.Daemon is
    ----------------------------------------------------------------
    --  Privileged parent + sysctl-setter wire loops
    ----------------------------------------------------------------
+   --  Updated only when the privileged parent completes a child read.
+   --  The child timer pings once per second, making this a liveness
+   --  signal for the RPC loop rather than merely process scheduling.
+   Parent_Last_Activity : Interfaces.Unsigned_64 := 0 with Atomic;
+
    function Error_Rsp (Detail : String) return P.Rsp_T is
      (Kind => P.Rsp_Error, Detail => +Detail, others => <>);
 
@@ -502,6 +507,7 @@ package body Omnid.Daemon is
          declare
             L : constant Sys.Line_Result := Sys.Read_Line_Capped (Conn, Max_Priv_Line);
          begin
+            Parent_Last_Activity := Sys.Monotonic_Ms;
             exit when L.Kind /= Sys.Line_Ok
               or else Proto.Trim (Txt (L.Line))'Length = 0;
             declare
@@ -551,6 +557,47 @@ package body Omnid.Daemon is
    ----------------------------------------------------------------
    Current_Store : St.Store_T;
 
+   --  The heartbeat is emitted only while Parent_Last_Activity is fresh.
+   --  A blind heartbeat would hide a live-wedged RPC loop.
+   Parent_Fresh_Window_Ms : constant Interfaces.Unsigned_64 := 5_000;
+   Supervisor_Watchdog_Ms : constant Interfaces.Unsigned_64 := 45_000;
+
+   task type Parent_Heartbeat_Task_T is
+      entry Start (Fd : IC.int);
+   end Parent_Heartbeat_Task_T;
+
+   task body Parent_Heartbeat_Task_T is
+      Fd_Copy : IC.int := -1;
+   begin
+      accept Start (Fd : IC.int) do
+         Fd_Copy := Fd;
+      end Start;
+      loop
+         declare
+            Now : constant Interfaces.Unsigned_64 := Sys.Monotonic_Ms;
+            Last : constant Interfaces.Unsigned_64 := Parent_Last_Activity;
+         begin
+            if Now >= Last
+              and then Now - Last <= Parent_Fresh_Window_Ms
+            then
+               declare
+                  Buf : String (1 .. 1) := "H";
+                  N : IC.long;
+               begin
+                  N := Csys.C_Write (Fd_Copy, Buf'Address, 1);
+                  if N <= 0 then
+                     Csys.C_Exit (0);
+                  end if;
+               end;
+            end if;
+         end;
+         delay 1.0;
+      end loop;
+   exception
+      when others =>
+         Csys.C_Exit (1);
+   end Parent_Heartbeat_Task_T;
+
    function Watch_Drift (S : St.Store_T) return Boolean is
       V : Jx.Json_Value := Txn.Repair_If_Drift (S, Privops.Ops_Bundle);
       B : constant Boolean := Bool_Field (V, "ok");
@@ -590,6 +637,13 @@ package body Omnid.Daemon is
       Watcher.Watcher_Loop
         (S_Copy, Watch_Drift'Access, Watch_Quarantine'Access,
          Watch_Audit'Access, Watch_Emit'Access);
+      Sys.Syslog (2, "child: watcher exited; restarting the daemon tree");
+      Csys.C_Exit (1);
+   exception
+      when E : others =>
+         Sys.Syslog (2, "child: watcher task failed: "
+           & Ada.Exceptions.Exception_Message (E));
+         Csys.C_Exit (1);
    end Watcher_Task_T;
 
    task type Timer_Task_T is
@@ -628,6 +682,11 @@ package body Omnid.Daemon is
             Csys.C_Exit (0);
          end if;
       end loop;
+   exception
+      when E : others =>
+         Sys.Syslog (2, "child: confirm/parent-liveness timer failed: "
+           & Ada.Exceptions.Exception_Message (E));
+         Csys.C_Exit (1);
    end Timer_Task_T;
 
    procedure Handle_Client (Fd : IC.int; S : St.Store_T) is
@@ -871,7 +930,8 @@ package body Omnid.Daemon is
    --  Server parent + supervisor
    ----------------------------------------------------------------
    procedure Server_Parent
-     (Uid, Gid : Interfaces.Unsigned_32; Setter_Fd : IC.int) is
+     (Uid, Gid : Interfaces.Unsigned_32;
+      Setter_Fd, Heartbeat_Fd : IC.int) is
       Fds : Csys.Fd_Pair_T;
       Pid : IC.int;
       Status : IC.int := 0;
@@ -889,6 +949,7 @@ package body Omnid.Daemon is
       elsif Pid = 0 then
          Csys.C_Close (Fds (0));
          Csys.C_Close (Setter_Fd);
+         Csys.C_Close (Heartbeat_Fd);
          Run_Child (Fds (1));
          Csys.C_Exit (0);
       end if;
@@ -902,8 +963,14 @@ package body Omnid.Daemon is
             Csys.C_Exit (1);
          end if;
       end;
-      Parent_Loop (Fds (0), Setter_Fd, Uid, Gid);
-      if Csys.C_Waitpid (Pid, Status, 0) < 0 then null; end if;
+      Parent_Last_Activity := Sys.Monotonic_Ms;
+      declare
+         Heartbeat : Parent_Heartbeat_Task_T;
+      begin
+         Heartbeat.Start (Heartbeat_Fd);
+         Parent_Loop (Fds (0), Setter_Fd, Uid, Gid);
+         if Csys.C_Waitpid (Pid, Status, 0) < 0 then null; end if;
+      end;
       Csys.C_Exit (0);
    end Server_Parent;
 
@@ -995,7 +1062,7 @@ package body Omnid.Daemon is
          Chown ("root:wheel", "/var/omnid/artifacts/iked.conf");
          Chown ("root:wheel", "/var/omnid/gnmi-token");
          declare
-            Sp : Csys.Fd_Pair_T;
+            Sp, Hb : Csys.Fd_Pair_T;
             Pid, Setter_Pid, Status : IC.int := 0;
          begin
             if Csys.C_Socketpair
@@ -1004,29 +1071,117 @@ package body Omnid.Daemon is
                Sys.Syslog (3, "supervisor: socketpair (setter) failed");
                Csys.C_Exit (1);
             end if;
+            if Csys.C_Pipe (Hb) /= 0 then
+               Csys.C_Close (Sp (0));
+               Csys.C_Close (Sp (1));
+               Sys.Syslog (3, "supervisor: heartbeat pipe failed");
+               Csys.C_Exit (1);
+            end if;
+            if Csys.C_Fcntl (Hb (0), Csys.F_Setfd, Csys.Fd_Cloexec) /= 0
+              or else Csys.C_Fcntl
+                (Hb (1), Csys.F_Setfd, Csys.Fd_Cloexec) /= 0
+            then
+               Csys.C_Close (Sp (0));
+               Csys.C_Close (Sp (1));
+               Csys.C_Close (Hb (0));
+               Csys.C_Close (Hb (1));
+               Sys.Syslog (3, "supervisor: heartbeat CLOEXEC failed");
+               Csys.C_Exit (1);
+            end if;
             Pid := Csys.C_Fork;
             if Pid < 0 then
+               Csys.C_Close (Sp (0));
+               Csys.C_Close (Sp (1));
+               Csys.C_Close (Hb (0));
+               Csys.C_Close (Hb (1));
                Sys.Syslog (3, "supervisor: fork failed");
                Csys.C_Exit (1);
             elsif Pid = 0 then
                Csys.C_Close (Sp (1));
-               Server_Parent (Cred.Uid, Cred.Gid, Sp (0));
+               Csys.C_Close (Hb (0));
+               Server_Parent (Cred.Uid, Cred.Gid, Sp (0), Hb (1));
                Csys.C_Exit (1);
             end if;
             Setter_Pid := Csys.C_Fork;
             if Setter_Pid < 0 then
                Sys.Syslog (3, "supervisor: fork (setter) failed");
                if Csys.C_Kill (Pid, Csys.Sigterm) /= 0 then null; end if;
+               Csys.C_Close (Hb (0));
+               Csys.C_Close (Hb (1));
                Csys.C_Exit (1);
             elsif Setter_Pid = 0 then
                Csys.C_Close (Sp (0));
+               Csys.C_Close (Hb (0));
+               Csys.C_Close (Hb (1));
                Setter_Loop (Sp (1));
                Csys.C_Exit (0);
             end if;
             Server_Pid := Pid;
             Csys.C_Close (Sp (0));
             Csys.C_Close (Sp (1));
-            if Csys.C_Waitpid (Pid, Status, 0) < 0 then null; end if;
+            Csys.C_Close (Hb (1));
+
+            --  A healthy parent completes the child's once-per-second ping.
+            --  Its heartbeat stops when that RPC loop stops making progress.
+            --  Poll nonblocking here so the supervisor can kill a wedged
+            --  parent instead of waiting forever in waitpid().
+            declare
+               type Poll_Array is array (Natural range 0 .. 0)
+                 of aliased Csys.Pollfd_T;
+               pragma Convention (C, Poll_Array);
+               Fds : Poll_Array;
+               Buf : String (1 .. 64);
+               Last_Beat : Interfaces.Unsigned_64 := Sys.Monotonic_Ms;
+               Done : Boolean := False;
+               use type IC.short;
+            begin
+               Fds (0).Fd := Hb (0);
+               while not Done loop
+                  declare
+                     W : IC.int;
+                  begin
+                     W := Csys.C_Waitpid (Pid, Status, Csys.Wnohang);
+                     if W = Pid or else W < 0 then
+                        Done := True;
+                     else
+                        declare
+                           Rc : IC.int;
+                           N  : IC.long;
+                        begin
+                           Fds (0).Events := Csys.Poll_In;
+                           Fds (0).Revents := 0;
+                           Rc := Csys.C_Poll (Fds (0)'Address, 1, 1_000);
+                           if Rc > 0 and then Fds (0).Revents /= 0 then
+                              N := Csys.C_Read
+                                (Fds (0).Fd, Buf'Address, Buf'Length);
+                              if N > 0 then
+                                 Last_Beat := Sys.Monotonic_Ms;
+                              end if;
+                           end if;
+                           declare
+                              Now : constant Interfaces.Unsigned_64 :=
+                                Sys.Monotonic_Ms;
+                           begin
+                              if Now >= Last_Beat
+                                and then Now - Last_Beat
+                                  >= Supervisor_Watchdog_Ms
+                              then
+                                 Sys.Syslog (2,
+                                   "PARENT_WATCHDOG privileged parent made "
+                                   & "no RPC progress for 45s; killing and "
+                                   & "respawning the daemon tree");
+                                 if Csys.C_Kill (Pid, Csys.Sigkill) /= 0 then
+                                    null;
+                                 end if;
+                                 Last_Beat := Now;
+                              end if;
+                           end;
+                        end;
+                     end if;
+                  end;
+               end loop;
+            end;
+            Csys.C_Close (Hb (0));
             if Csys.C_Kill (Setter_Pid, Csys.Sigterm) /= 0 then null; end if;
             if Csys.C_Waitpid (Setter_Pid, Status, 0) < 0 then null; end if;
             Server_Pid := 0;

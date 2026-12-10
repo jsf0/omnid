@@ -51,7 +51,13 @@ and the box resolver, and OpenSSH-style privilege separation.
   table checked via `pfctl -sT` gives that without parsing dumps.
 - **WAL per transaction**: a leftover WAL at daemon startup means a
   commit died between apply and record; the kernel may hold an
-  unrecorded ruleset, so startup reverts to the committed LKG.
+  unrecorded ruleset, so startup reverts to the committed LKG. For a
+  confirmed commit, WAL cleanup is deliberately deferred until
+  `pending.json` is written, renamed, and directory-fsynced; a crash can
+  therefore never leave the new committed blob live without its requested
+  confirmation deadline. Non-confirmed commits clear any older pending
+  timer before dropping their own WAL. WAL and pending unlinks fsync their
+  containing directory before success is reported.
 - **flock** (`/var/omnid/lock`) serializes all mutations; the CLI is a
   thin client over the daemon's Unix socket, so CLI == API == one code
   path.
@@ -146,8 +152,22 @@ never establish the child's wider unveil (the first respawn attempt
 died at `setuid`: privilege drop requires the `setid` promise). So
 respawning is a supervisor concern: when the child dies, the
 server-parent (which served it over a socketpair) exits too, and the
-supervisor forks a fresh, clean server-parent, which forks a clean
-child. Crash-rate limiting lives in the supervisor.
+supervisor forks a fresh, clean server-parent, which forks a clean child.
+Crash-rate limiting lives in the supervisor.
+
+**Liveness is checked through the RPC loop, not just process existence.**
+The privileged parent timestamps each completed child read; the child’s
+once-per-second ping keeps that timestamp fresh during normal operation.
+A parent heartbeat task emits only while the RPC-loop timestamp is fresh,
+and the supervisor polls the heartbeat with nonblocking `waitpid`. If no
+RPC progress is observed for 45 seconds, it emits `PARENT_WATCHDOG`, kills
+the wedged parent, and starts a fresh generation. This covers a stopped or
+live-wedged parent as well as a crashed child timer. Unexpected watcher or
+timer task termination is fatal to the child, so drift enforcement and the
+commit-confirm timer cannot silently disappear while the process looks
+healthy. RPC I/O or decode failure poisons the child’s persistent channel,
+preventing a late reply from being interpreted as the next request’s reply
+and forcing the same clean recovery path.
 
 **Threat model:**
 - All untrusted parsing — TOML, client JSON, tool output — happens in

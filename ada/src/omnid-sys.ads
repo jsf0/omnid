@@ -48,6 +48,7 @@ package Omnid.Sys is
    ----------------------------------------------------------------
    function Now return Interfaces.Unsigned_64;       --  secs, 0 on err
    function Now_Ms return Interfaces.Unsigned_64;     --  msecs, 0 on err
+   function Monotonic_Ms return Interfaces.Unsigned_64;  --  deadlines
 
    ----------------------------------------------------------------
    --  process exec (sys.rs:28 run)
@@ -165,6 +166,11 @@ package Omnid.Sys is
      (Path    : String;
       Content : String;
       Mode    : Interfaces.C.unsigned) return Op_Status;
+
+   --  Unlink and fsync the containing directory before reporting a
+   --  durable state transition.  ENOENT is success; all other errors
+   --  remain loud so confirmation/cleanup cannot silently disarm itself.
+   function Unlink_Durable (Path : String) return Op_Status;
 
    type Stage_Result is record
       Ok   : Boolean := False;

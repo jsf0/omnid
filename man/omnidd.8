@@ -43,6 +43,17 @@ and syslog with a stable
 .Sq EV=
 token.
 .Pp
+The supervisor also requires RPC-loop progress, not merely a living parent
+process.
+The child pings once per second; a freshness-gated parent heartbeat
+lets the supervisor detect a stopped or live-wedged parent.
+After 45 seconds without RPC progress it logs
+.Sq PARENT_WATCHDOG
+and starts a fresh daemon generation.
+Unexpected watcher or timer task
+termination is fatal to the child, and RPC I/O failure poisons the persistent
+channel so a late response cannot be consumed as the next request's response.
+.Pp
 .Em Trust boundary (v1.0.4 pentest) .
 .Pa /dev/log
 is world-writable and syslogd performs no sender authentication \(em
@@ -88,6 +99,12 @@ seconds, full live state every 30 seconds.
 The commit-confirm deadline lives in
 .Pa /var/omnid/pending.json
 and survives both SSH loss and daemon restarts.
+A confirmed commit's WAL
+is not removed until that pending deadline is written, renamed, and its
+containing directory is fsynced, so a crash cannot leave the new committed
+configuration live without its requested timer.
+Pending and WAL unlinks
+fsync their containing directory before reporting success.
 .Pp
 Hand edits of managed files
 .Pa ( /etc/pf.conf ,

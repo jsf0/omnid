@@ -36,14 +36,16 @@ package body Omnid.Privops is
       procedure Open (Socket_Fd : Interfaces.C.int);
       procedure Call (Req : P.Req_T; Answer : out R.Rsp_Result);
    private
-      Fd   : Interfaces.C.int := -1;
-      Conn : Sys.Conn_State;
+      Fd       : Interfaces.C.int := -1;
+      Conn     : Sys.Conn_State;
+      Poisoned : Boolean := False;
    end Client_T;
 
    protected body Client_T is
       procedure Open (Socket_Fd : Interfaces.C.int) is
       begin
          Fd := Socket_Fd;
+         Poisoned := False;
          Sys.Set_Socket_Timeouts (Fd, 30);
          Sys.Conn_Open (Conn, Fd);
       end Open;
@@ -56,8 +58,14 @@ package body Omnid.Privops is
                        Err => +"rpc: channel is not initialized");
             return;
          end if;
+         if Poisoned then
+            Answer := (Ok => False, Rsp => (others => <>),
+                       Err => +"rpc: channel poisoned after I/O failure");
+            return;
+         end if;
          W := Proto.Write_Line (Fd, R.Encode_Req (Req));
          if not W.Ok then
+            Poisoned := True;
             Answer := (Ok => False, Rsp => (others => <>),
                        Err => +("rpc write: " & Txt (W.Err)));
             return;
@@ -69,11 +77,17 @@ package body Omnid.Privops is
             if L.Kind /= Sys.Line_Ok
               or else Proto.Trim (Txt (L.Line))'Length = 0
             then
+               Poisoned := True;
                Answer := (Ok => False, Rsp => (others => <>),
                           Err => +"rpc: parent closed or response overflow");
                return;
             end if;
             Answer := R.Decode_Rsp (Txt (L.Line));
+            if not Answer.Ok then
+               --  A malformed parent response is not safe to resynchronize
+               --  heuristically.  Restart through the existing liveness path.
+               Poisoned := True;
+            end if;
          end;
       end Call;
    end Client_T;

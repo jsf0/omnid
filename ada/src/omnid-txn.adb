@@ -372,6 +372,26 @@ package body Omnid.Txn is
       return O;
    end Revert_Json;
 
+   --  WAL cleanup is a state transition, not a best-effort afterthought.
+   --  A failure leaves conservative crash evidence and is made visible.
+   procedure Cleanup_Wal (S : St.Store_T; Txn : String) is
+      Path : constant String := Join (Txt (S.Wal), Txn & ".json");
+      W    : constant Sys.Op_Status := Sys.Unlink_Durable (Path);
+   begin
+      if not W.Ok then
+         declare
+            D : Jx.Json_Value := Jx.Jobjv;
+         begin
+            Set_Str (D, "wal", Path);
+            Ev.Emit ("WAL_CLEANUP_FAIL",
+              "verified deploy left crash-recovery WAL in place; "
+              & "startup will conservatively reconverge: " & Txt (W.Err),
+              Jx.To_Compact (D), Ev.Warn);
+            Jx.Free_Json (D);
+         end;
+      end if;
+   end Cleanup_Wal;
+
    --  record (txn.rs:103): history entry, canonical mirror,
    --  candidate sync, state file, WAL cleanup.  Err arm = ("store").
    function Record_Deploy
@@ -382,7 +402,8 @@ package body Omnid.Txn is
       Post_Hash : String;
       Ifs      : Cfg.Str_Vector.Vector;
       Pfxs     : Cfg.Str_Vector.Vector;
-      Wgs      : Cfg.Str_Vector.Vector)
+      Wgs      : Cfg.Str_Vector.Vector;
+      Keep_Wal : Boolean)
      return Deploy_R is
       Seq : constant Interfaces.Unsigned_64 := St.Next_Seq (S);
       E   : constant St.Hist_Entry_T :=
@@ -400,21 +421,30 @@ package body Omnid.Txn is
          return (Ok => False, Stage => +"store",
                  Detail => W.Err, others => <>);
       end if;
-      if not St.Write_Committed (S, Blob).Ok then
-         return (Ok => False, Stage => +"store",
-                 Detail => St.Write_Committed (S, Blob).Err,
-                 others => <>);
-      end if;
-      if not St.Publish (S, Blob).Ok then
-         return (Ok => False, Stage => +"store",
-                 Detail => St.Publish (S, Blob).Err,
-                 others => <>);
-      end if;
-      if not St.Write_Candidate (S, Blob).Ok then
-         return (Ok => False, Stage => +"store",
-                 Detail => St.Write_Candidate (S, Blob).Err,
-                 others => <>);
-      end if;
+      declare
+         Wc : constant Sys.Op_Status := St.Write_Committed (S, Blob);
+      begin
+         if not Wc.Ok then
+            return (Ok => False, Stage => +"store",
+                    Detail => Wc.Err, others => <>);
+         end if;
+      end;
+      declare
+         Wp : constant Sys.Op_Status := St.Publish (S, Blob);
+      begin
+         if not Wp.Ok then
+            return (Ok => False, Stage => +"store",
+                    Detail => Wp.Err, others => <>);
+         end if;
+      end;
+      declare
+         Wcand : constant Sys.Op_Status := St.Write_Candidate (S, Blob);
+      begin
+         if not Wcand.Ok then
+            return (Ok => False, Stage => +"store",
+                    Detail => Wcand.Err, others => <>);
+         end if;
+      end;
       declare
          Stt : constant St.State_File_T :=
            (Txn_Id     => +Txn,
@@ -424,19 +454,16 @@ package body Omnid.Txn is
             Universe_Ifaces   => To_Sys_Vec (Ifs),
             Universe_Prefixes => To_Sys_Vec (Pfxs),
             Universe_Wg       => To_Sys_Vec (Wgs));
+         Ws : constant Sys.Op_Status := St.Write_State (S, Stt);
       begin
-         if not St.Write_State (S, Stt).Ok then
+         if not Ws.Ok then
             return (Ok => False, Stage => +"store",
-                    Detail => St.Write_State (S, Stt).Err,
-                    others => <>);
+                    Detail => Ws.Err, others => <>);
          end if;
       end;
-      begin
-         Ada.Directories.Delete_File
-           (Join (Txt (S.Wal), Txn & ".json"));
-      exception
-         when others => null;
-      end;
+      if not Keep_Wal then
+         Cleanup_Wal (S, Txn);
+      end if;
       return (Ok => True, Seq => Seq, Txn_Id => +Txn,
               Pre_Hash => +"", Post_Hash => +Post_Hash,
               others => <>);
@@ -451,7 +478,8 @@ package body Omnid.Txn is
       Comment       : String;
       Expect_Present : Boolean;
       Expect        : String;
-      Wal_Required  : Boolean) return Deploy_R is
+      Wal_Required  : Boolean;
+      Keep_Wal      : Boolean) return Deploy_R is
       Parsed : constant Parse_Cfg_R :=
         Parse_Cfg (Desired_Blob);
    begin
@@ -540,11 +568,7 @@ package body Omnid.Txn is
                  Reg.Apply (Cf, Old, Txn, Sp, Ops);
             begin
                if not A.Ok then
-                  begin
-                     Ada.Directories.Delete_File (Wal_Path);
-                  exception
-                     when others => null;
-                  end;
+                  Cleanup_Wal (S, Txn);
                   return (Ok => False, Stage => +"apply",
                           Detail => A.Err, others => <>);
                end if;
@@ -554,11 +578,7 @@ package body Omnid.Txn is
                  Reg.Verify (Cf, Txn, Sp, Ops);
             begin
                if not V.Ok then
-                  begin
-                     Ada.Directories.Delete_File (Wal_Path);
-                  exception
-                     when others => null;
-                  end;
+                  Cleanup_Wal (S, Txn);
                   return (Ok => False, Stage => +"verify",
                           Detail => V.Err, others => <>);
                end if;
@@ -579,11 +599,7 @@ package body Omnid.Txn is
                if Expect_Present
                  and then Txt (Post.Err) /= Expect
                then
-                  begin
-                     Ada.Directories.Delete_File (Wal_Path);
-                  exception
-                     when others => null;
-                  end;
+                  Cleanup_Wal (S, Txn);
                   return (Ok => False, Stage => +"verify",
                           Detail => +("post-deploy state hash "
                             & Txt (Post.Err)
@@ -600,7 +616,8 @@ package body Omnid.Txn is
                        Post_Hash => Txt (Post.Err),
                        Ifs       => Uv.Ifaces,
                        Pfxs      => Uv.Prefixes,
-                       Wgs       => Uv.Wgs);
+                       Wgs       => Uv.Wgs,
+                       Keep_Wal  => Keep_Wal);
                begin
                   if not R.Ok then
                      return R;
@@ -658,7 +675,8 @@ package body Omnid.Txn is
                       "auto-revert [" & Lb & "] " & Reason,
                     Expect_Present => Rg.Expect_Present,
                     Expect         => Txt (Rg.Expect),
-                    Wal_Required   => False);
+                    Wal_Required   => False,
+                    Keep_Wal       => False);
             begin
                if D.Ok then
                   declare
@@ -772,7 +790,7 @@ package body Omnid.Txn is
       Confirm_Secs    : Interfaces.Unsigned_64;
       Comment         : String) return Jx.Json_Value
    is
-      T0 : constant Interfaces.Unsigned_64 := Sys.Now_Ms;
+      T0 : constant Interfaces.Unsigned_64 := Sys.Monotonic_Ms;
       Res : Jx.Json_Value := Jx.Jobjv;
 
       procedure Locked is
@@ -780,8 +798,16 @@ package body Omnid.Txn is
            Collapse (St.Read_Candidate (S), "candidate");
          Old  : constant Str_Or_Err :=
            Collapse (St.Read_Committed (S), "committed");
+         Now  : constant Interfaces.Unsigned_64 := Sys.Now;
          D    : Deploy_R;
       begin
+         if Confirm_Present
+           and then Confirm_Secs > Interfaces.Unsigned_64'Last - Now
+         then
+            Res := Errv_Json
+              ("confirm", "confirm_secs overflows the on-disk deadline");
+            return;
+         end if;
          if not Cand.Ok then
             Res := Errv_Json ("candidate", Txt (Cand.Err));
             return;
@@ -789,7 +815,7 @@ package body Omnid.Txn is
          D := Run_Deploy
            (S, Ops, Txt (Cand.Text),
             (if Old.Ok then Txt (Old.Text) else ""),
-            Comment, False, "", True);
+            Comment, False, "", True, True);
          if not D.Ok then
             declare
                Short : constant String :=
@@ -851,7 +877,7 @@ package body Omnid.Txn is
          --  deploy ok
          declare
             Dur_S : constant Long_Float :=
-              Long_Float (Sys.Now_Ms - T0) / 1000.0;
+              Long_Float (Sys.Monotonic_Ms - T0) / 1000.0;
             Dv : Jx.Json_Value := Jx.Jobjv;
             O  : Jx.Json_Value := Jx.Jobjv;
          begin
@@ -864,11 +890,11 @@ package body Omnid.Txn is
                declare
                   P : constant St.Pending_T :=
                     (Txn_Id          => D.Txn_Id,
-                     Deadline        => Sys.Now + Confirm_Secs,
+                     Deadline        => Now + Confirm_Secs,
                      Prev_State_Hash => D.Pre_Hash,
                      Prev_Blob       =>
                        (if Old.Ok then Old.Text else +""),
-                     Ts              => Sys.Now);
+                     Ts              => Now);
                begin
                   declare
                      W : constant Sys.Op_Status := St.Write_Pending (S, P);
@@ -895,6 +921,10 @@ package body Omnid.Txn is
                         end;
                      end if;
                   end;
+                  --  Only now is the new commit both recorded and its
+                  --  requested confirmation deadline durable.  Earlier WAL
+                  --  removal would leave a crash window with no timer.
+                  Cleanup_Wal (S, Txt (D.Txn_Id));
                   --  COMMIT_OK is emitted only after the requested
                   --  commit-confirm timer is durably armed.
                   Ev.Emit ("COMMIT_OK",
@@ -931,6 +961,9 @@ package body Omnid.Txn is
                      return;
                   end if;
                end;
+               --  A non-confirmed commit disarms any older timer before
+               --  dropping its own crash-recovery evidence.
+               Cleanup_Wal (S, Txt (D.Txn_Id));
                Ev.Emit ("COMMIT_OK",
                  "commit seq " & U64_Img (D.Seq)
                  & " applied and verified in " & F1 (Dur_S) & "s",
@@ -1019,7 +1052,7 @@ package body Omnid.Txn is
            Run_Deploy
              (S, Ops, Txt (P.Prev_Blob), Cur_Txt,
               "manual rollback of pending commit",
-              True, Txt (P.Prev_State_Hash), True);
+              True, Txt (P.Prev_State_Hash), True, False);
       begin
          declare
             Evd : Jx.Json_Value := Jx.Jobjv;
@@ -1170,7 +1203,7 @@ package body Omnid.Txn is
                     (S, Ops, Txt (Blob_C.Text), Cur_Txt,
                      "rollback " & U64_Img (N) & " to seq "
                      & U64_Img (E.Seq),
-                     False, "", True);
+                     False, "", True, False);
                   if D.Ok then
                      begin
                         if not St.Clear_Pending (S).Ok then
@@ -1293,7 +1326,7 @@ package body Omnid.Txn is
          D := Run_Deploy
            (S, Ops, Txt (P.P.Prev_Blob), Txt (Cur_Txt),
             "commit-confirm expiry",
-            True, Txt (P.P.Prev_State_Hash), True);
+            True, Txt (P.P.Prev_State_Hash), True, False);
          if D.Ok then
             begin
                if not St.Clear_Pending (S).Ok then
@@ -1840,11 +1873,11 @@ package body Omnid.Txn is
                   Universe_Ifaces   => To_Sys_Vec (Uv.Ifaces),
                   Universe_Prefixes => To_Sys_Vec (Uv.Prefixes),
                   Universe_Wg       => To_Sys_Vec (Uv.Wgs));
+               Ws : constant Sys.Op_Status := St.Write_State (S, Stt2);
             begin
-               if not St.Write_State (S, Stt2).Ok then
+               if not Ws.Ok then
                   return (Ok => False, Text => +"",
-                          Err => +Txt
-                            (St.Write_State (S, Stt2).Err));
+                          Err => Ws.Err);
                end if;
             end;
             declare
@@ -1917,7 +1950,11 @@ package body Omnid.Txn is
          File_Drift := Current /= Expected;
          --  running drift: the recorded state hash vs a fresh
          --  hash over the recorded universe
-         if Stt.Ok and then Stt.Present then
+         if not Stt.Ok then
+            Res := Errv_Json ("store", "state file corrupt");
+            return;
+         end if;
+         if Stt.Present then
             declare
                Hx : constant Reg.Str_Result :=
                  Reg.Combined_Hash_Universe
@@ -1930,11 +1967,21 @@ package body Omnid.Txn is
                     Paths    => Sp,
                     Ops      => Ops);
             begin
-               if Hx.Ok then
-                  Running_Drift :=
-                    Txt (Hx.Err) /= Txt (Stt.St.State_Hash);
+               --  "unknown" is never healthy.  A failed live-state read
+               --  must make audit (including --quiet/cron use) fail closed
+               --  instead of silently reporting zero drift.
+               if not Hx.Ok then
+                  Res := Errv_Json
+                    ("audit", "live state hash unavailable: " & Txt (Hx.Err));
+                  return;
                end if;
+               Running_Drift :=
+                 Txt (Hx.Err) /= Txt (Stt.St.State_Hash);
             end;
+         else
+            --  A committed blob without a recorded live-state identity has
+            --  not been shown to converge; repair will establish one.
+            Running_Drift := True;
          end if;
          Dv := Drift_Value (Pc.Conf, Old, Sp, Ops);
          Flags := Flags_Of (Dv);
@@ -2262,10 +2309,17 @@ package body Omnid.Txn is
          Canonical : US.Unbounded_String;
          Committed : Str_Or_Err;
       begin
-         if not (Canon_R.Kind = Sys.Read_Ok) then
+         if Canon_R.Kind = Sys.Read_Absent then
             Res := Jx.Jobjv;
             Set_Bool (Res, "ok", True);
             Set_Str (Res, "action", "none");
+            return;
+         elsif Canon_R.Kind /= Sys.Read_Ok then
+            --  A present-but-unreadable canonical file is drift with an
+            --  unknown cause, not "nothing to quarantine".
+            Res := Errv_Json
+              ("store", "canonical read failed: "
+               & Sys.Read_Kind'Image (Canon_R.Kind));
             return;
          end if;
          Canonical := Canon_R.Content;
@@ -2288,33 +2342,30 @@ package body Omnid.Txn is
               Join (Txt (S.Quarantine),
                     U64_Img (Sys.Now) & ".conf");
          begin
-            if not Sys.Atomic_Write
-                 (Qpath, Txt (Canonical), 8#600#).Ok
-            then
-               Sys.Syslog
-                 (3, "quarantine: stash failed: "
-                  & Txt (Sys.Atomic_Write
-                           (Qpath, Txt (Canonical),
-                            8#600#).Err));
-               Res := Jx.Jobjv;
-               Set_Bool (Res, "ok", False);
-               Set_Str (Res, "detail",
-                 Txt (Sys.Atomic_Write
-                        (Qpath, Txt (Canonical), 8#600#).Err));
-               return;
-            end if;
-            if not Sys.Atomic_Write
-                 (Txt (S.Conf), Txt (Committed.Text),
-                  8#600#).Ok
-            then
-               Res := Jx.Jobjv;
-               Set_Bool (Res, "ok", False);
-               Set_Str (Res, "detail",
-                 Txt (Sys.Atomic_Write
-                        (Txt (S.Conf), Txt (Committed.Text),
-                         8#600#).Err));
-               return;
-            end if;
+            declare
+               W : constant Sys.Op_Status := Sys.Atomic_Write
+                 (Qpath, Txt (Canonical), 8#600#);
+            begin
+               if not W.Ok then
+                  Sys.Syslog
+                    (3, "quarantine: stash failed: " & Txt (W.Err));
+                  Res := Jx.Jobjv;
+                  Set_Bool (Res, "ok", False);
+                  Set_Str (Res, "detail", Txt (W.Err));
+                  return;
+               end if;
+            end;
+            declare
+               W : constant Sys.Op_Status := Sys.Atomic_Write
+                 (Txt (S.Conf), Txt (Committed.Text), 8#600#);
+            begin
+               if not W.Ok then
+                  Res := Jx.Jobjv;
+                  Set_Bool (Res, "ok", False);
+                  Set_Str (Res, "detail", Txt (W.Err));
+                  return;
+               end if;
+            end;
             declare
                Evd : Jx.Json_Value := Jx.Jobjv;
             begin
@@ -2357,11 +2408,13 @@ package body Omnid.Txn is
          if not P.Ok then
             return Errv_Json ("parse", Txt (P.Err));
          end if;
-         if not St.Write_Candidate (S, Content).Ok then
-            return Errv_Json
-              ("store",
-               Txt (St.Write_Candidate (S, Content).Err));
-         end if;
+         declare
+            W : constant Sys.Op_Status := St.Write_Candidate (S, Content);
+         begin
+            if not W.Ok then
+               return Errv_Json ("store", Txt (W.Err));
+            end if;
+         end;
          Set_Bool (O, "ok", True);
          Set_Str (O, "hint",
            "omnid commit to apply (or omnid diff to review)");

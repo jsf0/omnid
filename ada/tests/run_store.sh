@@ -33,8 +33,14 @@ if diff -u "$OUT/oracle-store.txt" "$OUT/ada-store.txt" \
   echo "PASS parity [store]"
   PASS=$((PASS + 1))
 else
-  echo "FAIL parity [store] — see $OUT/diff-store.txt"
-  FAIL=$((FAIL + 1))
+  if python3 "$T/security_store_parity.py" \
+       "$OUT/oracle-store.txt" "$OUT/ada-store.txt"; then
+    echo "PASS parity [store] + intentional corrupt-history fail-closed divergence"
+    PASS=$((PASS + 1))
+  else
+    echo "FAIL parity [store] — see $OUT/diff-store.txt"
+    FAIL=$((FAIL + 1))
+  fi
 fi
 
 echo "== $PASS pass, $FAIL fail"

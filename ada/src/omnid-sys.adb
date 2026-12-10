@@ -1103,6 +1103,27 @@ package body Omnid.Sys is
       return True;
    end Split_Path;
 
+   function Unlink_Durable (Path : String) return Op_Status is
+      Dir, Name : US.Unbounded_String;
+   begin
+      if Has_Nul (Path) or else not Split_Path (Path, Dir, Name) then
+         return Op_Status'(False, +("bad path " & Path));
+      end if;
+      if Csys.C_Unlink_Rc (IC.To_C (Path)) = 0 then
+         if not Fsync_Dir (US.To_String (Dir)) then
+            return Op_Status'
+              (False, +("fsync after unlink " & Path & " failed"));
+         end if;
+         return Op_Status'(True, US.Null_Unbounded_String);
+      end if;
+      if Csys.C_Errno.all = Csys.E_Noent then
+         return Op_Status'(True, US.Null_Unbounded_String);
+      end if;
+      return Op_Status'
+        (False, +("unlink " & Path & ": errno "
+                  & Integer'Image (Integer (Csys.C_Errno.all))));
+   end Unlink_Durable;
+
    --  sys.rs:311 — create_new (O_EXCL) with the FINAL mode up front
    --  (audit H3: no create->chmod window), one stale-tmp retry
    --  (unlinked first — a planted file is refused, never truncated),
@@ -1424,12 +1445,32 @@ package body Omnid.Sys is
    ----------------------------------------------------------------
 
    function Iked_Root_Write (Path, Content : String) return Boolean is
-      St : Csys.Stat_T;
-      Fd : IC.int;
+      St       : Csys.Stat_T;
+      Fd       : IC.int;
+      Recreate : Boolean;
    begin
-      --  Never follow a final-component symlink or truncate through an
-      --  unchecked EEXIST fallback. Validate the actual opened inode.
-      Fd := Openat_Path (Path, Csys.O_Wronly or Csys.O_Nofollow, 0);
+      --  Refuse a FIFO before any open-for-write can block waiting for a
+      --  reader.  Wrong-owner, non-regular, multiply-linked and wrong-mode
+      --  paths are recreated root-owned, as the original Rust parent
+      --  did; unlink failure is loud and an EEXIST race is never truncated.
+      Recreate :=
+        Csys.C_Lstat (IC.To_C (Path), St) = 0
+        and then ((St.Mode and Csys.S_Ifmt) /= Csys.S_Ifreg
+          or else St.Uid /= 0
+          or else St.Nlink /= 1
+          or else (St.Mode and 8#1777#) /= 8#600#);
+      if Recreate
+        and then Csys.C_Unlink_Rc (IC.To_C (Path)) /= 0
+        and then Csys.C_Errno.all /= Csys.E_Noent
+      then
+         return False;
+      end if;
+
+      --  O_NONBLOCK closes the lstat/open race too: a path replaced by a
+      --  FIFO after the check reaches fstat rejection instead of wedging
+      --  the privileged RPC loop.
+      Fd := Openat_Path
+        (Path, Csys.O_Wronly or Csys.O_Nofollow or Csys.O_Nonblock, 0);
       if Fd < 0 and then Csys.C_Errno.all = Csys.E_Noent then
          Fd := Openat_Path
            (Path,

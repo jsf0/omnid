@@ -3,6 +3,43 @@
 All notable changes to omnid. One section per release; the git
 history carries the full detail.
 
+## Unreleased — daemon reliability and recovery hardening (2026-12-10)
+
+### Reliability fixes
+
+- Detect and recover a live-wedged privileged parent through RPC-progress
+  heartbeats, monotonic supervisor polling, and a 45-second watchdog; make
+  unexpected watcher/timer task failure fatal instead of silently disarming
+  drift repair or commit-confirm.
+- Poison a persistent parent RPC channel after timeout, truncation, I/O, or
+  decode failure so a late response can never be consumed by the next request.
+- Retain commit WAL until the requested pending-confirm deadline is fully
+  durable; fsync pending/WAL directory removals and reject confirm deadline
+  overflow before arming a timer.
+- Fail audit loudly when live-state hashing is unavailable, refuse to replace
+  corrupt rollback history, propagate event-rotation failure, and distinguish
+  an absent canonical file from a non-regular or unreadable one.
+- Restore bounded iked FIFO/non-regular artifact self-healing without losing
+  anchored no-follow opens, `fstat` validation, root ownership, 0600 mode, or
+  single-link checks. Existing writes are nonblocking, and error paths no
+  longer repeat side-effecting writes to obtain an error result.
+
+### Verification and operations
+
+- Add isolated history/event/transaction/RPC fault probes plus a reversible
+  installed-parent watchdog drill; document the runbooks and residual limits
+  in `RELIABILITY.md`.
+- Make the child-crash integration assertion wait for bounded eventual
+  recovery rather than a fixed five-second schedule; restore unmanaged live
+  sysctl values in the validation wrapper.
+- Final r1 evidence: 22/22 suites, 399/399 live integration checks, 14/14
+  security scripts, 4/4 scoped ktrace checks, 26/26 authenticated control
+  checks before and after a real cold boot, healthy watchdog soak, autonomous
+  stall recovery, and clean audit with preserved config/token hashes.
+- Host evidence: 12/12 host suites and 4,567 SPARK obligations with no
+  unproved entries. Semgrep reports zero Ada-source findings; all changed
+  paths pass the dedicated per-file Gitleaks gate.
+
 ## 2.0.0 — 2026-12-09
 
 **W6.2 completes the all-Ada end state and removes every Rust/Cargo source.**

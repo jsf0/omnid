@@ -6,7 +6,30 @@ rebuild_child_tree() {
     _tree="$1"
     _owner="$2"
     _check="$3"
+    _check_dir="${_check%/*}"
     _backup="${_tree}.install-backup.$$"
+
+    # Check files are opened with shell redirection below.  Their parent
+    # must be a real root-owned directory that untrusted users cannot write;
+    # otherwise a preplanted symlink can redirect a root write outside the
+    # installer workspace.  Validation plus a private parent closes the race.
+    [ "$_check_dir" != "$_check" ] || _check_dir=.
+    if [ -L "$_check_dir" ] || [ ! -d "$_check_dir" ] || [ -L "$_check" ]; then
+        echo "ERROR: unsafe installer check path: $_check" >&2
+        return 1
+    fi
+    _check_uid=$(stat -f %u "$_check_dir") || return 1
+    _check_mode=$(stat -f %Mp%Lp "$_check_dir") || return 1
+    if [ "$_check_uid" != 0 ]; then
+        echo "ERROR: installer check directory is not root-owned: $_check_dir" >&2
+        return 1
+    fi
+    case "$_check_mode" in
+    *[2367][0-7]|*[2367])
+        echo "ERROR: installer check directory is group/other-writable: $_check_dir" >&2
+        return 1
+        ;;
+    esac
 
     if [ -L "$_tree" ]; then
         echo "ERROR: managed tree is a symlink: $_tree" >&2

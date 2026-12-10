@@ -64,5 +64,24 @@ else
     pass "top-level symlink rejected"
 fi
 
+# The helper itself must reject a check path in a group/other-writable
+# directory.  Otherwise a future caller can reintroduce the fixed-/tmp
+# symlink clobber even when install.sh's present arguments are safe.
+BAD_CHECK=/tmp/omnid-install-var.check
+rm -f -- "$BAD_CHECK"
+mkdir -p "$FIX/check-tree"
+printf 'check-target-must-survive\n' > "$FIX/check-target"
+chmod 0600 "$FIX/check-target"
+HASH=$(sha256 "$FIX/check-target")
+perl -e 'my($u,$g)=(getpwnam("_omnid"))[2,3]; $(=$)=$g+0; $<=$>=$u; exec @ARGV;' \
+  ln -s "$FIX/check-target" "$BAD_CHECK"
+if ! rebuild_child_tree "$FIX/check-tree" _omnid:_omnid "$BAD_CHECK" \
+   && [ "$(sha256 "$FIX/check-target")" = "$HASH" ]; then
+    pass "check path in a writable shared directory is refused before redirection"
+else
+    fail "writable-directory check path boundary"
+fi
+rm -f -- "$BAD_CHECK"
+
 rm -rf "$FIX"
 exit "$FAIL"

@@ -5,8 +5,8 @@
 - **Audit target:** `/home/joe/workspace/omnid`
 - **Revision:** original audit target `86abfe3b35b6bfa037eadcaf06462e80b3e36940` (`master`, tag `v2.0.0`); the continuation started from `33a89b44fcc632aaf5812fed26e4cbedfcc8f1e7` on `fix/security-audit-v2`.
 - **Started:** 2026-12-09; live r1 follow-up and the F27 continuation ran through 2026-12-10.
-- **Current phase:** **COMPLETE**. The original audit, F1–F26 remediations, the F27 continuation fix, focused regressions, full 22-suite r1 battery, live ktrace/control suites, host SPARK suites, GNATprove, final scans, and exact baseline restoration are complete.
-- **Result:** 27 confirmed findings: **1 HIGH, 13 MEDIUM, 13 LOW**, plus one informational generated-code timing observation. No CRITICAL finding, authentication bypass, or unauthenticated remote compromise path was established.
+- **Current phase:** **COMPLETE**. The original audit, F1–F26 remediations, the F27 continuation fix, the independent post-F27 live review, F28/F29 remediations, focused regressions, full 22-suite r1 battery, real-installer verification, final scans, and exact baseline restoration are complete.
+- **Result:** 31 confirmed findings: **4 HIGH, 14 MEDIUM, 13 LOW**, plus one informational generated-code timing observation. F28/F29 are newly confirmed and remediated in this continuation; F30/F31 remain host/operator remediation items. No CRITICAL finding, omnid authentication bypass, or unauthenticated remote omnid compromise path was established.
 - **Method:** exposure × impact ranked system dives; full reads of security-critical traced paths; scoped vulnerability-class passes; existing proof/golden suites plus independent hostile probes. Old v1.x audit results were treated as leads only, not current evidence. The live follow-up used real r1 installation, protocol attacks, compromised-child fixtures, bounded router transactions, process kills, cold-boot verification, and a loopback-only synthetic BGP peering/control-socket fixture.
 - **Live-system scope:** the dedicated r1 lab router underwent real `omnid load/commit`, service restarts, PF/interface operations with baseline-derived candidates, process termination, one reboot, and loopback-only bgpd start/reload/reset paths. Synthetic corpus keys and inert baseline content were used; no production credential was exposed, no external BGP session was manipulated, and FIB updates were disabled for the BGP fixture. Final committed configuration and control-token hashes were preserved.
 - **Baseline workspace at audit completion:** production sources were unchanged at the audited revision and `FINDINGS.md` was the only untracked path. Subsequent remediation is explicitly maintained on `fix/security-audit-v2`; final verification and commit status are recorded below.
@@ -47,7 +47,9 @@ All 23 findings and the authenticator timing-hardening item are implemented on b
 | F20 | TOML failure paths free partial arrays/tables with explicit ownership transfer on attachment. | Malformed peak RSS is 3,456 KiB near the approximately 3,300 KiB valid baseline (baseline leak: 115,240 KiB). |
 | F21 | Redaction understands bare, basic/literal-quoted, and tested Unicode-escaped secret keys while preserving `_file` references. | All 23 differential/security redaction cases pass. |
 | F22 | Installer stops writers, removes symlink/non-regular entries without following them, rejects hardlinks before ownership changes, rebuilds fresh trees with backups/restore-on-failure, creates root staging, and covers `resolv.conf`. | Isolated valid, hardlink, symlink, FIFO, and top-level-link fixtures preserve external sentinels; static boundary gate passes. |
-| F23 | Installer requires restart results, rc checks, both sockets, `omnid status`, and authenticated control status; failure restores previous binaries and exits nonzero. | Static health/rollback gate and ksh syntax checks pass. The real installer was not run against the live router. |
+| F23 | Installer requires restart results, rc checks, both sockets, `omnid status`, and authenticated control status; failure restores previous binaries and exits nonzero. | Static health/rollback gate and multiple real r1 installations with post-install health checks pass. |
+| F28 | Installer check files live in a randomized root-only `0700` workspace; the tree helper also rejects symlink paths and shared-writable check parents. | Six isolated tree cases pass; real installer with both historical hostile symlinks passes 4/4 with external canary and all hashes preserved. |
+| F29 | DNSSEC anchor sources require no-follow, regular, single-link, capped reads; a fresh service-owned inode is staged in a root-owned non-shared parent and atomically renamed. | Six isolated anchor cases pass; real installs preserve anchor content and pass the existing nonregular suite 3/3. |
 | Authenticator | Token comparison uses numeric accumulation rather than data-dependent ghost-counter branching. | 35 functional cases pass; generated-code gate finds no `jne` instructions. This is a specific gate, not a blanket constant-time proof on every platform. |
 
 ## Trust boundaries to verify
@@ -90,6 +92,10 @@ All 23 findings and the authenticator timing-hardening item are implemented on b
 - **F25 — MEDIUM:** frozen parent hardening broke privileged staging and drift repair.
 - **F26 — LOW:** authenticated follow streams could occupy every control worker.
 - **F27 — MEDIUM:** after a failed BGP MD5 session reset, the next audit skipped the reset and reported successful repair.
+- **F28 — HIGH:** fixed installer check paths in `/tmp` let a local user redirect root writes through a preplanted symlink.
+- **F29 — HIGH:** the installer's path-based `_unbound` anchor `chown` can change an external hardlinked inode's owner.
+- **F30 — HIGH:** r1 is missing OpenBSD 8.0 errata 005–035, including local-root, resolver, TCP, kqueue, unveil, and PF fixes.
+- **F31 — MEDIUM:** Internet-facing SSH permits root login and password/keyboard-interactive authentication.
 
 Detailed entries below are retained in discovery order; identifiers above are canonical.
 
@@ -445,3 +451,65 @@ Detailed entries below are retained in discovery order; identifiers above are ca
 - Net and rollback-index golden coverage remains limited by missing pre-v2 oracle material. Independent baseline differential evidence is retained, but missing golden cases are not counted as passes.
 - The 1 MiB load cap and 64-container parser limits are deliberate fail-closed compatibility changes. SHA now processes that bounded input incrementally in the tasked caller, but this is not a general unbounded streaming API or a claim of unbounded safe parsing.
 - EOF-without-newline acceptance, invalid UTF-8 normalization, and default handling of some invalid `log n` values remain documented compatibility observations. No security impact or specification violation was established for them.
+
+## Independent post-F27 live review (2026-12-10)
+
+This pass independently reran the deployed generation on r1 before editing it. All 81 production files in `ada/src`, `spark-core/src`, the release build script, and both installer scripts matched the local/r1 SHA-256 manifests; installed `omnidd`, `omnid`, and `omnid_control` also matched the rebuilt r1 artifacts. The pre-remediation revision was `4f8d307006a84702a5ed66fea6e55ca552e20387`.
+
+The live batteries passed **198/198** checks: 67 authenticated-control, 52 daemon protocol/resource, 49 compromised-child, 10 redaction/unprivileged-isolation, and 20 race/recovery checks. Recovery after every batch restored committed SHA `faf8bd7caa28bb2f44c5a97f1b16794e3633e605b5a9c30dbfa3ff984d474174` and live/recorded state hash `21f15fa5c67aed4f48689e95be3315e320956879c192c7bd0c4e0533abf20f98`. Fresh Semgrep coverage completed with 293 rules/156 targets/zero findings; gitleaks reproduced the same 24 synthetic-corpus/identifier matches and no new path or rule. The new findings below were found by manual trust-boundary review and live probes, not by those generic scanners.
+
+### F28 — HIGH: fixed `/tmp` installer check files permit a root-file clobber
+
+**Pre-remediation locations:** `install.sh:114-115` passed `/tmp/omnid-install-var.check` and `/tmp/omnid-install-etc.check` to `rebuild_child_tree`; `install-tree.sh:35,40` opened the caller-selected path twice with root shell redirection. `/tmp` is world-writable and the names are fixed.
+
+**Reachability and impact:** any local user who can create either name before root runs the installer can plant a symlink to an arbitrary root-writable target. The installer follows the link and truncates/writes the target with `find` output. A zero-entry result silently truncates it. This can destroy boot, authentication, firewall, or application configuration. The demonstration establishes arbitrary root-file truncation/overwrite, not arbitrary attacker-selected content or command execution.
+
+**Live RED evidence:** an `_omnid`-owned `/tmp/omnid-install-var.check` symlink pointed to a synthetic root-owned `0600` canary. The real `rebuild_child_tree` returned success while the canary changed from 30 bytes with SHA `68744b987214c6609deef111fa7240520f0daf44737ebd7148954d7211f5fd2d` to zero bytes with the empty-file SHA `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`. No production file was targeted.
+
+**Remediation:** `install.sh` now creates a randomized `0700` root-only `_install_work` and places both check files inside it, cleaning that directory on success and failure. `rebuild_child_tree` additionally refuses symlink check paths and any check parent that is not a real root-owned, non-group/other-writable directory. The permanent RED regression failed on the old helper by truncating the canary; after remediation all six isolated tree cases pass, including the new shared-`/tmp` refusal.
+
+### F29 — HIGH: `_unbound` can hardlink the DNSSEC anchor to an external inode
+
+**Pre-remediation locations:** `install.sh:52-63` generated into `/var/unbound/db/root.key` and ran `chown _unbound:_unbound` on that path. The directory is deliberately `_unbound`-writable for RFC5011 updates; live ownership was `/var/unbound` root-owned and `/var/unbound/db` `_unbound`-owned.
+
+**Reachability and impact:** a process with the `_unbound` identity can hardlink `root.key` to an external same-filesystem inode before an install/upgrade. The root installer then changes the external inode's owner. A symlink also crosses the path-based ownership boundary. This is the same external-inode class as F22 but at a different service-account boundary and before the F22 tree rebuild runs. The demonstrated impact is owner modification; arbitrary command execution was not claimed.
+
+**Live RED evidence:** `_unbound` planted a hardlink between `db/root.key` and a synthetic root-owned `0600` canary. The exact production primitive `[ -f "$DB/root.key" ] && chown _unbound:_unbound "$DB/root.key"` changed both directory entries from `root:wheel` to `_unbound:_unbound`; the external canary's inode number and content remained unchanged, isolating the ownership effect.
+
+**Remediation:** `tools/install_unbound_anchor.py` opens an existing anchor with no-follow/nonblocking semantics, requires a regular single-link inode with a 1 MiB cap, and refuses unsafe sources. It writes or generates only in the root-owned `/var/unbound` staging parent, normalizes the fresh descriptor to `_unbound`/`0600`, and atomically renames the new inode over the directory entry. It never chowns an attacker-selected existing inode. The dynamic regression was RED because the helper was absent, then passed **6/6**: valid-anchor preservation, hardlink refusal with external owner/content intact, symlink refusal, bounded FIFO refusal, shared-staging-parent refusal, and mocked missing-anchor generation.
+
+### F30 — HIGH: r1 has 31 pending OpenBSD 8.0 errata, including a local-root fix
+
+**Observed state:** `syspatch -l` contained only `001_ppp`, `002_nsd`, `003_aesgmac`, and `004_video`; `syspatch -c` listed `005_dbupdate` through `035_pfafto` as pending. The official OpenBSD 8.0 errata page independently lists those 31 pending updates.[1]
+
+**Security relevance:** this is not a claim that every pending patch is exploitable in the committed configuration. It includes a documented local root exploit through the vnode-pager/`kbind(2)` reference-count race, plus fixes for the libc stub DNS resolver, TCP SACK/SYN-cache/reassembly handling, unveil, kqueue, pty/vnode operations, and PF.[1][4] Omnid directly relies on unveil, kqueue, PF, DNS, and long-lived network-facing TCP operation, so host patch posture is part of its actual security boundary. Errata 008/031/034 require FQ-CoDel, NAT-state insertion, or TCP scrub paths respectively; the live `pfctl -v -sr` output showed no matching queue/NAT/scrub rules, so those specific packet exploits were not claimed. No global IPv6 address was present on `vio0`, limiting the present external IPv6 DAD/PF paths.
+
+**Behavioral TCP confirmation:** a single self-identified invalid SSH session was left half-open after the server sent FIN. Its tuple `45.77.111.139:22 ↔ 96.242.114.181:45931` remained `FIN_WAIT_2` for more than 665 seconds (over ten minutes). The official errata 029 patch changes the erroneous 16-hour timeout to ten minutes, matching the observed vulnerable behavior.[2] The control was then closed. Errata 033 separately fixes peer-segment refreshes of closed `FIN_WAIT_2` connections; that distinct behavior was not fuzzed.[3]
+
+**Safety boundary and fix:** no kernel-crash, use-after-free, packet-corruption, or local-root PoC was run. Patch the host through the normal signed `syspatch`/kernel-update process and reboot under an operator-approved maintenance window, then rerun network and omnid health checks. The pending list alone is version/configuration exposure; the timed TCP control is the only behavioral confirmation in this finding.
+
+### F31 — MEDIUM: public SSH permits password-based root attack surface
+
+**Observed state:** effective `sshd -T` output included `PermitRootLogin yes`, `PasswordAuthentication yes`, and `KbdInteractiveAuthentication yes`; PF passes IPv4 and IPv6 TCP from any source to `(egress)` port 22, and the public IPv4 listener was reachable. Root SSH keys are used for administration, but password and keyboard-interactive paths remain enabled. No password guessing or credential attack was performed.
+
+**Impact and fix:** this exposes the highest-value account to online password attacks and makes any root password compromise sufficient without a second factor. Prefer `PermitRootLogin prohibit-password`, disable password and keyboard-interactive authentication, restrict omnid management networks to actual administrative sources, and retain an out-of-band recovery path before applying those changes. This is a hardening/configuration finding, not an omnid authentication bypass.
+
+### Independent review limitations
+
+- The 198 checks are the exact rerun totals, not a claim of exhaustive fuzzing. They supplement the earlier full source reads and remediation suites; they do not prove the absence of every race or parser defect.
+- F28/F29 used synthetic canaries in isolated paths. F30 used primary vendor evidence and one bounded TCP behavior control, not destructive kernel exploitation. F31 is effective-configuration evidence only.
+- The secondary CVE refresh returned 18 historical candidates with no truncated NVD queries. Four Ubuntu enrichment URLs for obsolete unrelated CVEs returned 404, so that run is `PARTIAL`; CNA records and the complete official OpenBSD errata/patch pages were available and drove the applicable conclusions. No relevant WireGuard-tools, dhcpleased, or ntpd CVE candidate was returned by those queries.
+
+### Independent remediation deployment verification
+
+- The independent pre-remediation `ada/tests/runall.sh` completed with `ALL-SUITES-GREEN` across all 22 suites. The only production changes after that run were installer/helper files; no Ada or SPARK source changed.
+- The final 82-file local/r1 production manifest matched exactly. Isolated gates passed 6/6 tree-security and 6/6 anchor-security cases. The real installer with both historical hostile check symlinks passed 4/4: canary preservation, committed-config/token/anchor-content preservation, exact installed/rebuilt binary identity, and healthy services/audit/convergence/authenticated control. The existing two-install nonregular regression then passed 3/3.
+- Final installed/rebuilt SHA pairs remained `b0a1dbbfd1cd8cd3b36f89621059fc025b7617fb23e8b710d6fcf09aae69950e` for omnidd, `a8a152a33ffd4b1886e56d9cb504b55f87e4ae4dc09fff571699efd5bdb217df` for the CLI, and `06b5522c8a35cbcc485211561cd565ee55f1d7d0c563f5ffc26d1ed15accc6b4` for omnid_control.
+- Final r1 checks showed clean audit, candidate equals committed, live equals committed, matching original live/recorded state hash `21f15fa5c67aed4f48689e95be3315e320956879c192c7bd0c4e0533abf20f98`, healthy rc services and authenticated control, working outbound TCP and DNS, and no probe user, wg9 interface, pending transaction, test secret, historical check symlink, or fixture canary. The raw independent control-token backup and temporary upload helpers were removed; root-only logs and configuration evidence remain under `/root/pentest-v2-independent`.
+
+## Sources
+
+[1] https://www.openbsd.org/errata80.html — OpenBSD 8.0 Errata
+[2] https://ftp.openbsd.org/pub/OpenBSD/patches/8.0/common/029_tcpfinwait.patch.sig — OpenBSD 8.0 errata 029
+[3] https://ftp.openbsd.org/pub/OpenBSD/patches/8.0/common/033_tcpfinkeep.patch.sig — OpenBSD 8.0 errata 033
+[4] https://ftp.openbsd.org/pub/OpenBSD/patches/8.0/common/014_kbind.patch.sig — OpenBSD 8.0 errata 014

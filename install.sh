@@ -43,24 +43,19 @@ fi
 
 # v0.8.0: DNSSEC root KSK trust anchor for [unbound] dnssec = true.
 # unbound.conf(5): the RFC5011 anchor file is WRITTEN by the daemon on
-# every probe — "the Unbound user must have write permission. Write
-# permission to the file, but also to the directory it is in (to
-# create a temporary file...)". So db/ and root.key are owned by
-# _unbound, not left root-owned as a plain unbound-anchor run does
-# (including the one /etc/rc.d/unbound performs — same root-owned
-# result, which silently breaks RFC5011 updates on a stock box too).
-if [ ! -f /var/unbound/db/root.key ]; then
-    install -d -o _unbound -g _unbound -m 0755 /var/unbound/db
-    if unbound-anchor -a /var/unbound/db/root.key; then
-        echo "seeded DNSSEC root anchor (/var/unbound/db/root.key)"
-    else
-        echo "WARNING: unbound-anchor failed (offline box?); [unbound] dnssec"
-        echo "commits will fail until this installer is re-run with network."
+# every probe, so db/ and root.key must be _unbound-owned.  That also makes
+# db/ an untrusted boundary: never path-chown an inode selected there.
+# The helper rejects hardlinked/non-regular sources and atomically installs
+# a fresh service-owned inode from the root-owned /var/unbound parent.
+for _anchor_dir in /var/unbound /var/unbound/db; do
+    if [ -L "$_anchor_dir" ] || \
+       { [ -e "$_anchor_dir" ] && [ ! -d "$_anchor_dir" ]; }; then
+        echo "ERROR: $_anchor_dir must be a real directory, not a symlink."
+        exit 1
     fi
-fi
-# upgrade path: fix ownership of an existing anchor + directory
-install -d -o _unbound -g _unbound -m 0755 /var/unbound/db 2>/dev/null
-[ -f /var/unbound/db/root.key ] && chown _unbound:_unbound /var/unbound/db/root.key
+done
+install -d -o _unbound -g _unbound -m 0755 /var/unbound/db
+python3 tools/install_unbound_anchor.py /var/unbound/db/root.key _unbound
 
 # W6.1: the production artifact is all-Ada. Keep one generation of the
 # previously installed Ada defaults for recovery; Rust rollback binaries are
@@ -76,6 +71,7 @@ install -m 0755 ada/bin/omnidd-ada /usr/local/sbin/omnidd
 install -m 0755 ada/bin/omnid-ada  /usr/local/bin/omnid
 install -m 0755 ada/bin/omnid-control-ada /usr/local/sbin/omnid_control
 
+_install_work=''
 rollback_on_exit() {
     _rc=$?
     if [ "$_rc" != 0 ]; then
@@ -89,9 +85,12 @@ rollback_on_exit() {
         rcctl restart omnid 2>/dev/null || true
         rcctl restart omnid_control 2>/dev/null || true
     fi
+    [ -z "$_install_work" ] || rm -rf -- "$_install_work"
 }
 trap rollback_on_exit EXIT
 mkdir -p /var/omnid
+_install_work=$(mktemp -d /tmp/omnid-install.XXXXXX)
+chmod 0700 "$_install_work"
 
 # W6.1: retire the old Rust rollback pair and the gNMI gateway from the
 # target, including upgrades where an older installer enabled the gateway.
@@ -111,8 +110,8 @@ fi
 # chown over the old child-writable tree: hardlinks would escape it.
 rcctl stop omnid_control 2>/dev/null || true
 rcctl stop omnid 2>/dev/null || true
-rebuild_child_tree /var/omnid _omnid:_omnid /tmp/omnid-install-var.check
-rebuild_child_tree /etc/omnid _omnid:_omnid /tmp/omnid-install-etc.check
+rebuild_child_tree /var/omnid _omnid:_omnid "$_install_work/var.check"
+rebuild_child_tree /etc/omnid _omnid:_omnid "$_install_work/etc.check"
 if [ -L /var/omnid-priv ]; then
     echo "ERROR: /var/omnid-priv must not be a symlink."
     exit 1
@@ -471,6 +470,8 @@ if [ "$_ready" != 1 ]; then
     echo "ERROR: post-install daemon/control health checks failed." >&2
     exit 1
 fi
+rm -rf -- "$_install_work"
+_install_work=''
 trap '' EXIT
 echo "installed: all-Ada omnidd daemon + omnid client + omnid_control listener (W6.1; no Cargo/Rust/gNMI)"
 echo "rollback: previous Ada defaults at *.previous"

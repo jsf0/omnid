@@ -384,6 +384,9 @@ fault findings, exact final r1 evidence, deployment hashes, and residual
 operational limits. `MEMORY-SAFETY.md` records the follow-up memory/resource
 audit, the deployed ABI validation layer, and the verified remediation of all
 M1–M4 findings with their original and final probe evidence.
+`ROBUSTNESS-AUDIT.md` records the later second-pass audit: nine new N1–N9
+findings with isolated reproductions and scoped severity. That pass was
+audit-only; those findings are not represented as fixed.
 
 - `tests/integration.sh` — root integration suite on a live pf system
   (399 assertions); independently verifies via `pfctl`, `ifconfig`,

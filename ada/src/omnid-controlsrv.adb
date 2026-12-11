@@ -5,12 +5,14 @@ with Ada.Text_IO;
 with Interfaces;
 with Interfaces.C;
 with System;
+with Omnid.Abiio;
 with Omnid.Csys;
 with Omnid.Jsonx;
 with Omnid.Proto;
 with Omnid.Sys;
 
 package body Omnid.Controlsrv is
+   package Abiio renames Omnid.Abiio;
    package Jx renames Omnid.Jsonx;
    package IC renames Interfaces.C;
    use type IC.int;
@@ -88,9 +90,7 @@ package body Omnid.Controlsrv is
       N    : IC.long;
    begin
       while Done < S'Length loop
-         N := Csys.C_Write
-           (Fd, S (S'First + Done)'Address,
-            IC.size_t (S'Length - Done));
+         N := Abiio.Write (Fd, S, Done);
          if N <= 0 then return False; end if;
          Done := Done + Integer (N);
       end loop;
@@ -455,7 +455,7 @@ package body Omnid.Controlsrv is
             Want  : constant Natural := Natural'Min (4096, 4097 - Total);
          begin
             exit when Want = 0;
-            N := Csys.C_Read (Fd, Buf'Address, IC.size_t (Want));
+            N := Abiio.Read (Fd, Buf, Want);
             exit when N <= 0;
             US.Append (Acc, Buf (1 .. Integer (N)));
          end;
@@ -497,8 +497,7 @@ package body Omnid.Controlsrv is
    begin
       loop
          declare
-            N : constant IC.long :=
-              Csys.C_Read (Fd, Buf'Address, IC.size_t (Buf'Length));
+            N : constant IC.long := Abiio.Read (Fd, Buf, Buf'Length);
          begin
             if N < 0 then
                return (Kind => Request_Io_Err, Data => US.Null_Unbounded_String);

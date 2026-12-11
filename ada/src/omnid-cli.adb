@@ -6,12 +6,14 @@ with Ada.Text_IO;
 with Interfaces;
 with Interfaces.C;
 with System;
+with Omnid.Abiio;
 with Omnid.Csys;
 with Omnid.Jsonx;
 with Omnid.Proto;
 with Omnid.Sys;
 
 package body Omnid.Cli is
+   package Abiio renames Omnid.Abiio;
    package IC renames Interfaces.C;
    use type IC.int;
    use type IC.long;
@@ -35,9 +37,7 @@ package body Omnid.Cli is
       N    : IC.long;
    begin
       while Done < S'Length loop
-         N := Csys.C_Write
-           (Fd, S (S'First + Done)'Address,
-            IC.size_t (S'Length - Done));
+         N := Abiio.Write (Fd, S, Done);
          exit when N <= 0;
          Done := Done + Integer (N);
       end loop;
@@ -530,7 +530,7 @@ package body Omnid.Cli is
             Want : constant Natural := Natural'Min (4096, 4097 - Total);
             N : IC.long;
          begin
-            N := Csys.C_Read (0, Buf'Address, IC.size_t (Want));
+            N := Abiio.Read (0, Buf, Want);
             exit when N <= 0;
             US.Append (Acc, Buf (1 .. Integer (N)));
             Total := Total + Integer (N);

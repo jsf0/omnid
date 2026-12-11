@@ -720,7 +720,7 @@ package body Omnid.Iface is
       declare
          Hp : constant String :=
            Hostname_Artifact_Path (Artifacts, Name);
-         Rr : constant Sys.Read_Result := Sys.Read_Regfile (Hp);
+         Rr : constant Sys.Read_Result := Sys.Read_Regfile_Capped (Hp, Sys.Artifact_Read_Cap);
       begin
          if Rr.Kind = Sys.Read_Ok then
             declare
@@ -800,11 +800,13 @@ package body Omnid.Iface is
          end;
       end if;
       declare
-         RR : constant Sys.Read_Result := Sys.Read_Regfile (F);
+         RR : constant Sys.Read_Result := Sys.Read_Regfile_Capped (F, Sys.Secret_Read_Cap);
       begin
          if RR.Kind = Sys.Read_Absent then
             return Err ("secret file " & F
               & " missing (create it with `omnid secret set`)");
+         elsif RR.Kind = Sys.Read_Too_Big then
+            return Err ("secret file " & F & " too large");
          elsif RR.Kind /= Sys.Read_Ok then
             return Err ("secret file " & F
               & ": read error (" & Sys.Read_Kind'Image (RR.Kind)

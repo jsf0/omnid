@@ -40,6 +40,26 @@ history carries the full detail.
   unproved entries. Semgrep reports zero Ada-source findings; all changed
   paths pass the dedicated per-file Gitleaks gate.
 
+### ABI validation and memory-safety follow-up
+
+- Add a proved `Omnid.Abi` contract layer for external counts, request bounds,
+  file sizes, and non-wrapping total arithmetic, plus typed `Omnid.Abiio`
+  wrappers for every variable-length production read, write, and kqueue call.
+  Invalid requests fail before C; returned counts are checked before slicing,
+  offset advancement, or event consumption.
+- Remediate M3 with per-domain caps for config, secrets, events, resolver text,
+  history, state, and artifacts, including metadata and actual-byte checks and
+  exception-safe descriptor cleanup. The original 32 MiB probe now returns
+  `READ_TOO_BIG` in 0.01 seconds with 1,916 KiB RSS instead of buffering the
+  whole file at 105,976 KiB RSS.
+- Verification: 1,347 hostile ABI cases; 4,581 SPARK obligations across 11
+  units with no unproved entries; 22/22 r1 suites; 15/15 focused security
+  suites; 13/13 host suites; 399/399 live integration checks; 4/4 ktrace
+  checks; and 26/26 control checks before and after a cold boot with preserved
+  config/token/binary hashes.
+- M1 (redaction stack), M2 (base64 destination capacity), and M4 (redaction
+  fail-open) remain explicitly open in `MEMORY-SAFETY.md`.
+
 ## 2.0.0 — 2026-12-09
 
 **W6.2 completes the all-Ada end state and removes every Rust/Cargo source.**

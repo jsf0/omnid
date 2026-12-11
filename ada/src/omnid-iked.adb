@@ -198,11 +198,13 @@ package body Omnid.Iked is
       end if;
       --  read_secret_file (model.rs:999): the guarded read
       declare
-         R : constant Sys.Read_Result := Sys.Read_Regfile (F);
+         R : constant Sys.Read_Result := Sys.Read_Regfile_Capped (F, Sys.Secret_Read_Cap);
       begin
          if R.Kind = Sys.Read_Absent then
             return Err ("secret file " & F
               & " missing (create it with `omnid secret set`)");
+         elsif R.Kind = Sys.Read_Too_Big then
+            return Err ("secret file " & F & " too large");
          elsif R.Kind /= Sys.Read_Ok then
             --  the Rust propagates sys::read_regfile's Err text;
             --  the Ada sys layer is kinds-only — recorded

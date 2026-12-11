@@ -3,11 +3,12 @@
 with Ada.Strings.Unbounded;
 with Interfaces.C;
 with System;
+with Omnid.Abiio;
 with Omnid.Csys;
 with Omnid.Store;
 
 package body Omnid.Watcher is
-
+   package Abiio renames Omnid.Abiio;
    package Csys renames Omnid.Csys;
    package US   renames Ada.Strings.Unbounded;
 
@@ -61,8 +62,7 @@ package body Omnid.Watcher is
                     or Csys.Note_Extend or Csys.Note_Revoke,
          Data   => 0,
          Udata  => System.Null_Address);
-      return Csys.C_Kevent
-          (Kq, Ev'Access, 1, null, 0, null) = 0;
+      return Abiio.Kevent_Add (Kq, Ev);
    end Add_Vnode_Watch;
 
    ----------------------------------------------------------------
@@ -121,11 +121,11 @@ package body Omnid.Watcher is
             --  detached (the T10 race) is caught by the next poll.
             --  Content comparison is the real drift detector.
             declare
-               Evs : array (0 .. 3) of aliased Csys.Kevent_T;
+               Evs : Abiio.Kevent_Array;
                Ts  : aliased Csys.Timespec_T := (Sec => 3, Nsec => 0);
-               N   : constant IC.int :=
-                 Csys.C_Kevent
-                   (Kq, null, 0, Evs (0)'Access, 4, Ts'Access);
+               R   : constant Abiio.Chunk_Result :=
+                 Abiio.Kevent_Read (Kq, Evs, 4, Ts'Access);
+               N   : constant Natural := R.Count;
             begin
                if Artifact_Fd >= 0 then
                   Csys.C_Close (Artifact_Fd);

@@ -2305,7 +2305,7 @@ package body Omnid.Txn is
       Res : Jx.Json_Value := Jx.Jobjv;
       procedure Locked is
          Canon_R : constant Sys.Read_Result :=
-           Sys.Read_Regfile (Txt (S.Conf));
+           Sys.Read_Regfile_Capped (Txt (S.Conf), Sys.Config_Read_Cap);
          Canonical : US.Unbounded_String;
          Committed : Str_Or_Err;
       begin

@@ -1,7 +1,9 @@
 with System;
+with Omnid.Abiio;
 with Omnid.Csys;
 
 package body Omnid.Proto is
+   package Abiio renames Omnid.Abiio;
    use type Interfaces.Unsigned_64;
    use type Interfaces.Integer_64;
    use type IC.int;
@@ -113,9 +115,7 @@ package body Omnid.Proto is
       use type IC.long;
    begin
       while Done < S'Length loop
-         N := Csys.C_Write
-           (Fd, S (S'First + Done)'Address,
-            IC.size_t (S'Length - Done));
+         N := Abiio.Write (Fd, S, Done);
          if N <= 0 then
             return (Ok => False,
                     Err => US.To_Unbounded_String ("write failed"));
@@ -125,7 +125,7 @@ package body Omnid.Proto is
       declare
          LF : constant Character := ASCII.LF;
       begin
-         N := Csys.C_Write (Fd, LF'Address, 1);
+         N := (if Abiio.Write_Byte (Fd, LF) then 1 else 0);
       end;
       if N /= 1 then
          return (Ok => False,

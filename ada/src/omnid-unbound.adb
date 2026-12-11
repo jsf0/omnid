@@ -565,7 +565,7 @@ package body Omnid.Unbound is
    begin
       declare
          F : constant Sys.Read_Result :=
-           Sys.Read_Regfile (Boot_Artifact);
+           Sys.Read_Regfile_Capped (Boot_Artifact, Sys.Artifact_Read_Cap);
       begin
          if F.Kind = Sys.Read_Ok then
             declare

@@ -314,11 +314,13 @@ package body Omnid.Wg is
          end;
       end if;
       declare
-         RR : constant Sys.Read_Result := Sys.Read_Regfile (F);
+         RR : constant Sys.Read_Result := Sys.Read_Regfile_Capped (F, Sys.Secret_Read_Cap);
       begin
          if RR.Kind = Sys.Read_Absent then
             return Err ("secret file " & F
               & " missing (create it with `omnid secret set`)");
+         elsif RR.Kind = Sys.Read_Too_Big then
+            return Err ("secret file " & F & " too large");
          elsif RR.Kind /= Sys.Read_Ok then
             return Err ("secret file " & F
               & ": read error (" & Sys.Read_Kind'Image (RR.Kind) & ")");

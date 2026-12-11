@@ -138,12 +138,12 @@ package body Omnid.Store is
 
    function Read_Candidate (S : Store_T) return Sys.Read_Result is
    begin
-      return Sys.Read_Regfile (U (S.Candidate));
+      return Sys.Read_Regfile_Capped (U (S.Candidate), Sys.Config_Read_Cap);
    end Read_Candidate;
 
    function Read_Committed (S : Store_T) return Sys.Read_Result is
    begin
-      return Sys.Read_Regfile (U (S.Committed));
+      return Sys.Read_Regfile_Capped (U (S.Committed), Sys.Config_Read_Cap);
    end Read_Committed;
 
    function Write_Committed
@@ -172,7 +172,7 @@ package body Omnid.Store is
       if Csys.C_Stat (IC.To_C (U (S.Conf)), St) /= 0 then
          return False;
       end if;
-      Rc := Sys.Read_Regfile (U (S.Conf));
+      Rc := Sys.Read_Regfile_Capped (U (S.Conf), Sys.Config_Read_Cap);
       if Rc.Kind = Sys.Read_Ok
         and then Sys.Atomic_Write
           (U (S.Committed), U (Rc.Content), 8#600#).Ok
@@ -1050,7 +1050,8 @@ package body Omnid.Store is
       V  : Hist_Vector;
       Ok : Boolean;
    begin
-      Rd := Sys.Read_Regfile (Join (U (S.Hist_Dir), "index.json"));
+      Rd := Sys.Read_Regfile_Capped
+        (Join (U (S.Hist_Dir), "index.json"), Sys.History_Read_Cap);
       if Rd.Kind = Sys.Read_Absent then
          return Hist_Result'(True, V);
       elsif Rd.Kind /= Sys.Read_Ok then
@@ -1115,7 +1116,8 @@ package body Omnid.Store is
          return Sys.Read_Result'
         (Sys.Read_Bad_Path, US.Null_Unbounded_String);
       end if;
-      return Sys.Read_Regfile (Join (U (S.Hist_Dir), File));
+      return Sys.Read_Regfile_Capped
+        (Join (U (S.Hist_Dir), File), Sys.Config_Read_Cap);
    end History_Blob;
 
    function Next_Seq (S : Store_T) return Interfaces.Unsigned_64 is
@@ -1138,7 +1140,7 @@ package body Omnid.Store is
    begin
       --  v1.0.2: only a MISSING file is "no pending"; tampered or
       --  corrupt must be LOUD (the commit-confirm safety net)
-      Rd := Sys.Read_Regfile (U (S.Pending_Path));
+      Rd := Sys.Read_Regfile_Capped (U (S.Pending_Path), Sys.State_Read_Cap);
       if Rd.Kind = Sys.Read_Absent then
          return Pending_Result'(True, False, Pn);
       elsif Rd.Kind /= Sys.Read_Ok then
@@ -1183,7 +1185,7 @@ package body Omnid.Store is
       St : State_File_T;
       Ok : Boolean;
    begin
-      Rd := Sys.Read_Regfile (U (S.State_Path));
+      Rd := Sys.Read_Regfile_Capped (U (S.State_Path), Sys.State_Read_Cap);
       if Rd.Kind = Sys.Read_Absent then
          return State_Result'(True, False, St);
       elsif Rd.Kind /= Sys.Read_Ok then

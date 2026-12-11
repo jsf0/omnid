@@ -206,6 +206,49 @@ parent every second and exits when the parent dies, so rcctl stop never
 orphans anything. The client socket is 0600 owned by `_omnid`; root
 clients connect by bypassing DAC checks.
 
+## C ABI validation boundary (2026-12-10)
+
+The all-Ada runtime still crosses OpenBSD's C ABI. That boundary is split into
+three explicit layers:
+
+```text
+daemon/adapters -> Omnid.Abiio -> Omnid.Csys -> libc/kernel
+                         ^
+                  Omnid.Abi (pure SPARK result/count validators)
+```
+
+`spark-core/src/omnid-abi.ads` is the proved contract layer. `Read_Count`
+accepts exactly `0 .. capacity`, `Write_Count` accepts exactly
+`1 .. remaining`, `Request_Ok` pins request capacity, `File_Size_Ok` rejects
+negative or over-cap metadata, and `Add_Within_Cap` rejects `Total > Cap`
+before subtraction and `Amount > Cap - Total` before addition. The hostile
+result suite covers negative, over-cap, `Integer_64` extreme, and `2^64`
+wrap cases (1,347 checks). The whole core is 4,581 obligations across 11 units
+with no unproved entries.
+
+`ada/src/omnid-abiio.adb` is the only production unit that performs raw
+address-based variable-length `read`, `write`, and `kevent` calls. Invalid
+requests fail before C. External counts are validated before conversion,
+slicing, offset advancement, or event consumption; invalid writes return zero
+rather than advancing. `Kevent_Add` passes an aliased local record, and
+`Kevent_Read` bounds both the requested and returned counts by the actual
+four-event array. Fixed-layout syscalls remain in `Omnid.Csys`; their target
+layouts are checked by the r1 C ABI probe and are not mislabeled SPARK-proved.
+The kernel's data truth and libc behavior remain external assumptions backed
+by those probes, real-I/O controls, differentials, and ktrace.
+
+Regular-file reads carry per-domain caps: config and event data 1 MiB, secrets
+4 KiB, resolver text 64 KiB, and history/state/artifacts 16 MiB. The generic
+regular-file fallback is also capped at 16 MiB. Both fstat metadata and the
+actual running byte total are checked, so growing a file after fstat cannot
+defeat the cap; over-cap and exception paths close the descriptor. Existing
+operator-facing secret-size errors are preserved when the cap fires.
+
+This proves omnid's count/capacity handling, not C's semantic truth or the
+whole daemon. M1 (redaction task stack), M2 (base64 destination capacity), and
+M4 (redaction fail-open) are separate plain-Ada findings tracked in
+`MEMORY-SAFETY.md`.
+
 ## Adapters (v0.2)
 
 Every adapter is a **declarative diff-applier**: given the desired

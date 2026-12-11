@@ -660,7 +660,7 @@ package body Omnid.Event is
    is
       use type Sev;
       Rr : constant Sys.Read_Result :=
-        Sys.Read_Regfile (Log_Path);
+        Sys.Read_Regfile_Capped (Log_Path, Sys.Event_Read_Cap);
       Text : constant String :=
         (if Rr.Kind = Sys.Read_Ok then Txt (Rr.Content) else "");
       --  absent or non-regular (planted FIFO) reads as EMPTY

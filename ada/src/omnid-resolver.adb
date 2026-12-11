@@ -525,7 +525,7 @@ package body Omnid.Resolver is
                   if Contains (Live, "nameserver 127.0.0.1") then
                      declare
                         Seed_R : constant Sys.Read_Result :=
-                          Sys.Read_Regfile (Resolv_Seed);
+                          Sys.Read_Regfile_Capped (Resolv_Seed, Sys.Resolver_Read_Cap);
                      begin
                         if Seed_R.Kind = Sys.Read_Absent then
                            --  Ok(None) -> "resolv seed X: missing"
@@ -677,7 +677,7 @@ package body Omnid.Resolver is
    begin
       declare
          F : constant Sys.Read_Result :=
-           Sys.Read_Regfile (Resolv_Artifact);
+           Sys.Read_Regfile_Capped (Resolv_Artifact, Sys.Resolver_Read_Cap);
       begin
          if F.Kind = Sys.Read_Ok then
             declare

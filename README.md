@@ -361,12 +361,16 @@ See `CHANGELOG.md` for the release history.
 ## Tests
 
 v2.0 contains no Rust or Cargo sources and requires neither tool for its build
-or test program. Twelve host suites run under `spark-core/tests/run_*.sh` (invoke
+or test program. Thirteen host suites run under `spark-core/tests/run_*.sh` (invoke
 them with `bash`; the fixed shell-RNG goldens are not POSIX-`sh` portable);
 `sh ada/tests/runall.sh` runs the 22-suite target battery on r1. Both replay
 checked-in golden behavior captured from the final verbatim Rust references at
 tag `v1.6.1`; replay misses fail loudly. See `docs/GOLDEN-ORACLES.md` for the
-provenance and regeneration procedure. `sh ada/tests/run_reliability.sh` runs
+provenance and regeneration procedure. `bash spark-core/tests/run_abi.sh`
+checks the proved ABI count/capacity contracts over 1,347 adversarial cases;
+`sh ada/tests/run_security_abiio.sh` exercises the typed runtime wrapper,
+file-cap boundaries, and kqueue request bounds on r1.
+`sh ada/tests/run_reliability.sh` runs
 the additional isolated reliability fixtures (history corruption, event
 rotation, transaction durability, audit failure handling, confirm overflow,
 canonical-file type confusion, and RPC late-response desynchronization).
@@ -375,8 +379,8 @@ parent-watchdog drill for the dedicated r1 lab; do not run it concurrently with
 other validation or operator changes. See `RELIABILITY.md` for the completed
 fault findings, exact final r1 evidence, deployment hashes, and residual
 operational limits. `MEMORY-SAFETY.md` records the separate follow-up memory/
-resource-safety audit, including its open M1–M4 findings; those findings are
-not represented as remediated by the earlier reliability deployment.
+resource-safety audit and the deployed ABI validation/M3 remediation; M1, M2,
+and M4 remain open and are not represented as fixed.
 
 - `tests/integration.sh` — root integration suite on a live pf system
   (399 assertions); independently verifies via `pfctl`, `ifconfig`,

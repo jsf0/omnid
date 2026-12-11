@@ -8,6 +8,8 @@ with Interfaces;
 with Interfaces.C;
 with Interfaces.C.Strings;
 with System;
+with Omnid.Abi;
+with Omnid.Abiio;
 with Omnid.Csys;
 with Omnid.Sha256;
 
@@ -16,6 +18,8 @@ package body Omnid.Sys is
    package IC renames Interfaces.C;
    package ICS renames Interfaces.C.Strings;
    package SF renames Ada.Strings.Fixed;
+   package Abi renames Omnid.Abi;
+   package Abiio renames Omnid.Abiio;
    package Csys renames Omnid.Csys;
 
    use type IC.int;
@@ -369,7 +373,7 @@ package body Omnid.Sys is
             Ebuf (1) :=
               Character'Val
                 (Interfaces.Unsigned_32 (Csys.C_Errno.all) and 16#FF#);
-            if Csys.C_Write (Sync_Fds (1), Ebuf'Address, 1) < 0 then
+            if Abiio.Write (Sync_Fds (1), Ebuf, 0) <= 0 then
                null;   --  best effort: the parent reads EOF
             end if;
             Csys.C_Exit (127);
@@ -428,7 +432,7 @@ package body Omnid.Sys is
                if Rc > 0 then
                   for I in 0 .. 2 loop
                      if Open (I) and then Fds (I).Revents /= 0 then
-                        N := Csys.C_Read (Fds (I).Fd, Buf'Address, Buf'Length);
+                        N := Abiio.Read (Fds (I).Fd, Buf, Buf'Length);
                         if N > 0 then
                            if I = 2 then
                               Failed := +("exec " & Cmd & ": errno "
@@ -596,8 +600,7 @@ package body Omnid.Sys is
          end if;
          --  refill the internal buffer when exhausted
          if C.Start > C.Valid then
-            N := Csys.C_Read
-              (C.Fd, C.Buf'Address, C.Buf'Length);
+            N := Abiio.Read (C.Fd, C.Buf, C.Buf'Length);
             if N < 0 then
                return Line_Result'(Line_Io_Err, Acc);
             elsif N = 0 then
@@ -737,8 +740,7 @@ package body Omnid.Sys is
                N : IC.long;
             begin
                exit when Remaining = 0;
-               N := Csys.C_Read
-                 (Fd, Buf'Address, IC.size_t (Remaining));
+               N := Abiio.Read (Fd, Buf, Natural (Remaining));
                exit when N <= 0;
                US.Append (Acc, Buf (1 .. Integer (N)));
                Total := Total + Interfaces.Unsigned_64 (N);
@@ -759,15 +761,20 @@ package body Omnid.Sys is
       end;
    end Read_File_Capped;
 
-   function Read_Regfile (Path : String) return Read_Result is
-      Fd : IC.int;
-      St : Csys.Stat_T;
-      Buf : String (1 .. 4096);
-      Acc : US.Unbounded_String;
-      N   : IC.long;
+   Default_Regfile_Cap : constant Interfaces.Unsigned_64 := 16 * 1024 * 1024;
+
+   function Read_Regfile_Capped
+     (Path : String; Cap : Interfaces.Unsigned_64) return Read_Result
+   is
+      Fd    : IC.int := -1;
+      St    : Csys.Stat_T;
+      Buf   : String (1 .. 4096);
+      Acc   : US.Unbounded_String;
+      Total : Interfaces.Unsigned_64 := 0;
+      N     : IC.long;
    begin
-      --  v1.0.2 pentest class: O_NONBLOCK defeats the planted-FIFO
-      --  block; fstat then requires a REGULAR file, fail-closed.
+      --  O_NONBLOCK defeats planted-FIFO blocking. fstat checks the type
+      --  and metadata size; the live byte total closes a growth race.
       if Has_Nul (Path) then
          return Err (Read_Bad_Path);
       end if;
@@ -787,12 +794,28 @@ package body Omnid.Sys is
          Csys.C_Close (Fd);
          return Err (Read_Not_Regular);
       end if;
+      if not Abi.File_Size_Ok (Interfaces.Integer_64 (St.Size), Cap) then
+         Csys.C_Close (Fd);
+         return Err (Read_Too_Big);
+      end if;
       loop
-         N := Csys.C_Read (Fd, Buf'Address, Buf'Length);
+         N := Abiio.Read (Fd, Buf, Buf'Length);
          exit when N <= 0;
-         US.Append (Acc, Buf (1 .. Integer (N)));
+         declare
+            Next : constant Abi.Total_Result :=
+              Abi.Add_Within_Cap
+                (Total, Interfaces.Unsigned_64 (N), Cap);
+         begin
+            if not Next.Ok then
+               Csys.C_Close (Fd);
+               return Err (Read_Too_Big);
+            end if;
+            US.Append (Acc, Buf (1 .. Integer (N)));
+            Total := Next.Total;
+         end;
       end loop;
       Csys.C_Close (Fd);
+      Fd := -1;
       if N < 0 then
          return Err (Read_Io_Err);
       end if;
@@ -805,6 +828,17 @@ package body Omnid.Sys is
             return Read_Result'(Read_Ok, +S);
          end if;
       end;
+   exception
+      when others =>
+         if Fd >= 0 then
+            Csys.C_Close (Fd);
+         end if;
+         raise;
+   end Read_Regfile_Capped;
+
+   function Read_Regfile (Path : String) return Read_Result is
+   begin
+      return Read_Regfile_Capped (Path, Default_Regfile_Cap);
    end Read_Regfile;
 
    function Split_Path
@@ -940,19 +974,25 @@ package body Omnid.Sys is
          Csys.C_Close (Fd);
          return Err (Read_Not_Regular);
       end if;
-      if St.Size > 0 and then Interfaces.Unsigned_64 (St.Size) > Cap then
+      if not Abi.File_Size_Ok (Interfaces.Integer_64 (St.Size), Cap) then
          Csys.C_Close (Fd);
          return Err (Read_Too_Big);
       end if;
       loop
-         N := Csys.C_Read (Fd, Buf'Address, Buf'Length);
+         N := Abiio.Read (Fd, Buf, Buf'Length);
          exit when N <= 0;
-         if Total + Interfaces.Unsigned_64 (N) > Cap then
-            Csys.C_Close (Fd);
-            return Err (Read_Too_Big);
-         end if;
-         Total := Total + Interfaces.Unsigned_64 (N);
-         US.Append (Acc, Buf (1 .. Integer (N)));
+         declare
+            Next : constant Abi.Total_Result :=
+              Abi.Add_Within_Cap
+                (Total, Interfaces.Unsigned_64 (N), Cap);
+         begin
+            if not Next.Ok then
+               Csys.C_Close (Fd);
+               return Err (Read_Too_Big);
+            end if;
+            Total := Next.Total;
+            US.Append (Acc, Buf (1 .. Integer (N)));
+         end;
       end loop;
       Csys.C_Close (Fd);
       if N < 0 then
@@ -971,7 +1011,8 @@ package body Omnid.Sys is
    function Read_File_Or_Default (Path : String)
      return US.Unbounded_String
    is
-      R : constant Read_Result := Read_Regfile (Path);
+      R : constant Read_Result :=
+        Read_Regfile_Capped (Path, Config_Read_Cap);
    begin
       --  .ok().flatten().unwrap_or_default(): any Err reads as ""
       if R.Kind = Read_Ok then
@@ -1041,9 +1082,7 @@ package body Omnid.Sys is
       N    : IC.long;
    begin
       while Done < Content'Length loop
-         N := Csys.C_Write
-           (Fd, Content (Content'First + Done)'Address,
-            IC.size_t (Content'Length - Done));
+         N := Abiio.Write (Fd, Content, Done);
          if N <= 0 then
             return False;
          end if;
@@ -1375,11 +1414,14 @@ package body Omnid.Sys is
    --  write is in-place O_TRUNC + fsync, never a rename)
    ----------------------------------------------------------------
 
-   function Read_All_Utf8 (Path : String) return Read_Result is
-      Fd  : IC.int;
-      Buf : String (1 .. 4096);
-      Acc : US.Unbounded_String;
-      N   : IC.long := 0;
+   function Read_All_Utf8_Capped
+     (Path : String; Cap : Interfaces.Unsigned_64) return Read_Result
+   is
+      Fd    : IC.int := -1;
+      Buf   : String (1 .. 4096);
+      Acc   : US.Unbounded_String;
+      Total : Interfaces.Unsigned_64 := 0;
+      N     : IC.long := 0;
    begin
       if Has_Nul (Path) then
          return Err (Read_Bad_Path);
@@ -1389,11 +1431,23 @@ package body Omnid.Sys is
          return Err (Read_Open_Err);
       end if;
       loop
-         N := Csys.C_Read (Fd, Buf'Address, Buf'Length);
+         N := Abiio.Read (Fd, Buf, Buf'Length);
          exit when N <= 0;
-         US.Append (Acc, Buf (1 .. Integer (N)));
+         declare
+            Next : constant Abi.Total_Result :=
+              Abi.Add_Within_Cap
+                (Total, Interfaces.Unsigned_64 (N), Cap);
+         begin
+            if not Next.Ok then
+               Csys.C_Close (Fd);
+               return Err (Read_Too_Big);
+            end if;
+            US.Append (Acc, Buf (1 .. Integer (N)));
+            Total := Next.Total;
+         end;
       end loop;
       Csys.C_Close (Fd);
+      Fd := -1;
       if N < 0 then
          return Err (Read_Io_Err);
       end if;
@@ -1406,6 +1460,17 @@ package body Omnid.Sys is
             return Read_Result'(Read_Ok, +S);
          end if;
       end;
+   exception
+      when others =>
+         if Fd >= 0 then
+            Csys.C_Close (Fd);
+         end if;
+         raise;
+   end Read_All_Utf8_Capped;
+
+   function Read_All_Utf8 (Path : String) return Read_Result is
+   begin
+      return Read_All_Utf8_Capped (Path, Resolver_Read_Cap);
    end Read_All_Utf8;
 
    function Resolv_Read return Read_Result is

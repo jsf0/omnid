@@ -8,6 +8,7 @@ with Ada.Text_IO;
 with Interfaces;
 with Interfaces.C;
 with System;
+with Omnid.Abiio;
 with Omnid.Cfg;
 with Omnid.Csys;
 with Omnid.Event;
@@ -23,6 +24,7 @@ with Omnid.Watcher;
 with Omnid.Wg;
 
 package body Omnid.Daemon is
+   package Abiio renames Omnid.Abiio;
    package US  renames Ada.Strings.Unbounded;
    package Jx  renames Omnid.Jsonx;
    package St  renames Omnid.Store;
@@ -584,7 +586,7 @@ package body Omnid.Daemon is
                   Buf : String (1 .. 1) := "H";
                   N : IC.long;
                begin
-                  N := Csys.C_Write (Fd_Copy, Buf'Address, 1);
+                  N := Abiio.Write (Fd_Copy, Buf, 0);
                   if N <= 0 then
                      Csys.C_Exit (0);
                   end if;
@@ -1152,8 +1154,7 @@ package body Omnid.Daemon is
                            Fds (0).Revents := 0;
                            Rc := Csys.C_Poll (Fds (0)'Address, 1, 1_000);
                            if Rc > 0 and then Fds (0).Revents /= 0 then
-                              N := Csys.C_Read
-                                (Fds (0).Fd, Buf'Address, Buf'Length);
+                              N := Abiio.Read (Fds (0).Fd, Buf, Buf'Length);
                               if N > 0 then
                                  Last_Beat := Sys.Monotonic_Ms;
                               end if;

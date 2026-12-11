@@ -43,6 +43,17 @@ package Omnid.Sys is
    --  mirrors Omnid.Sha256.Max_Hash_Input (the recorded bound)
    Max_Hash_Input : constant := 2**20;
 
+   --  Per-domain regular-file allocation bounds. Large state/artifact
+   --  values retain compatibility with existing deployments; config and
+   --  secrets use their established wire/input bounds.
+   Config_Read_Cap   : constant := Max_Hash_Input;
+   Secret_Read_Cap   : constant := 4096;
+   State_Read_Cap    : constant := 16 * 1024 * 1024;
+   History_Read_Cap  : constant := 16 * 1024 * 1024;
+   Artifact_Read_Cap : constant := 16 * 1024 * 1024;
+   Event_Read_Cap    : constant := Max_Hash_Input;
+   Resolver_Read_Cap : constant := 64 * 1024;
+
    ----------------------------------------------------------------
    --  time (sys.rs:13 now, :20 now_ms)
    ----------------------------------------------------------------
@@ -136,6 +147,8 @@ package Omnid.Sys is
       Cap  : Interfaces.Unsigned_64) return Read_Result;
 
    function Read_Regfile (Path : String) return Read_Result;
+   function Read_Regfile_Capped
+     (Path : String; Cap : Interfaces.Unsigned_64) return Read_Result;
 
    --  Privileged source-file read: anchored openat traversal rejects
    --  symlink components, then fstat on the opened inode enforces
@@ -202,6 +215,8 @@ package Omnid.Sys is
    ----------------------------------------------------------------
    --  resolv.conf (sys.rs:427/:436 — parent-side in-place write)
    ----------------------------------------------------------------
+   function Read_All_Utf8_Capped
+     (Path : String; Cap : Interfaces.Unsigned_64) return Read_Result;
    function Resolv_Read return Read_Result;
    function Resolv_Write (Content : String) return Op_Status;
 

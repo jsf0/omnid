@@ -9,6 +9,8 @@
 with Ada.Command_Line;
 with Ada.Direct_IO;
 with Ada.Text_IO;
+with Interfaces;
+with Omnid.Abi;
 with Omnid.Auth;
 with Omnid.Control;
 with Omnid.History;
@@ -28,6 +30,8 @@ procedure Omnid_Core is
    --  Closure anchors: gnatprove analyzes the main's closure, so every
    --  core package is anchored here (each anchor doubles as a
    --  compile-time smoke check of its contract).
+   Abi_Anchor    : constant Boolean :=
+                     Omnid.Abi.Read_Count (0, 0).Ok;
    Auth_Anchor   : constant Boolean :=
                      Omnid.Auth.Ct_Equal
                        ((Len => 1, Bytes => (1 => 'x', others => ASCII.NUL)),
@@ -63,8 +67,8 @@ procedure Omnid_Core is
                      Omnid.Valid.Parse_Endpoint ("10.0.0.1:51820").Ok
                      or else Omnid.Valid.Valid_Secret_Path
                                ("/var/omnid/secrets/wg-peer");
-   pragma Unreferenced (Auth_Anchor, Control_Anchor, Ladder_Anchor, Net_Anchor,
-                        Model_Anchor, Valid_Anchor);
+   pragma Unreferenced (Abi_Anchor, Auth_Anchor, Control_Anchor, Ladder_Anchor,
+                        Net_Anchor, Model_Anchor, Valid_Anchor);
 
    Mode : constant String := Ada.Command_Line.Argument (1);
 
@@ -1538,8 +1542,127 @@ procedure Omnid_Core is
       end if;
    end Do_Vbgpd;
 
+   procedure Do_Abi is
+      use type Interfaces.Integer_64;
+      use type Interfaces.Unsigned_64;
+      Checks    : Natural := 0;
+      Failures  : Natural := 0;
+
+      procedure Check (Condition : Boolean; Name : String) is
+      begin
+         Checks := Checks + 1;
+         if not Condition then
+            Failures := Failures + 1;
+            Ada.Text_IO.Put_Line ("FAIL abi " & Name);
+         end if;
+      end Check;
+
+      procedure Check_Read
+        (Value : Interfaces.Integer_64; Capacity : Natural)
+      is
+         R : constant Omnid.Abi.Count_Result :=
+           Omnid.Abi.Read_Count (Value, Capacity);
+         Expected : constant Boolean :=
+           Value >= 0 and then Value <= Interfaces.Integer_64 (Capacity);
+      begin
+         Check (R.Ok = Expected, "read accept language");
+         if R.Ok and then Expected then
+            Check (R.Count = Natural (Value), "read result count");
+         end if;
+      end Check_Read;
+
+      procedure Check_Write
+        (Value : Interfaces.Integer_64; Capacity : Natural)
+      is
+         R : constant Omnid.Abi.Count_Result :=
+           Omnid.Abi.Write_Count (Value, Capacity);
+         Expected : constant Boolean :=
+           Value > 0 and then Value <= Interfaces.Integer_64 (Capacity);
+      begin
+         Check (R.Ok = Expected, "write accept language");
+         if R.Ok and then Expected then
+            Check (R.Count = Natural (Value), "write result count");
+         end if;
+      end Check_Write;
+
+      procedure Check_Request (Request, Capacity : Natural) is
+      begin
+         Check
+           (Omnid.Abi.Request_Ok (Request, Capacity)
+              = (Request <= Capacity),
+            "request accept language");
+      end Check_Request;
+
+      procedure Check_Add
+        (Total, Amount, Capacity : Interfaces.Unsigned_64)
+      is
+         R : constant Omnid.Abi.Total_Result :=
+           Omnid.Abi.Add_Within_Cap (Total, Amount, Capacity);
+         Expected : constant Boolean :=
+           Total <= Capacity and then Amount <= Capacity - Total;
+      begin
+         Check (R.Ok = Expected, "total accept language");
+         if R.Ok and then Expected then
+            Check (R.Total = Total + Amount, "total result value");
+         end if;
+      end Check_Add;
+
+      procedure Check_Size
+        (Value : Interfaces.Integer_64; Capacity : Interfaces.Unsigned_64)
+      is
+         Expected : constant Boolean :=
+           Value >= 0
+           and then Interfaces.Unsigned_64 (Value) <= Capacity;
+      begin
+         Check
+           (Omnid.Abi.File_Size_Ok (Value, Capacity) = Expected,
+            "file-size accept language");
+      end Check_Size;
+   begin
+      for Capacity in 0 .. 16 loop
+         for Value in -2 .. 18 loop
+            Check_Read (Interfaces.Integer_64 (Value), Capacity);
+            Check_Write (Interfaces.Integer_64 (Value), Capacity);
+         end loop;
+         for Request in 0 .. 18 loop
+            Check_Request (Request, Capacity);
+         end loop;
+      end loop;
+      Check_Read (Interfaces.Integer_64'First, 16);
+      Check_Read (Interfaces.Integer_64'Last, 16);
+      Check_Write (Interfaces.Integer_64'First, 16);
+      Check_Write (Interfaces.Integer_64'Last, 16);
+      Check_Add (0, 0, 0);
+      Check_Add (0, Interfaces.Unsigned_64'Last,
+                 Interfaces.Unsigned_64'Last);
+      Check_Add (Interfaces.Unsigned_64'Last, 0,
+                 Interfaces.Unsigned_64'Last);
+      Check_Add (Interfaces.Unsigned_64'Last, 1,
+                 Interfaces.Unsigned_64'Last);
+      Check_Add (Interfaces.Unsigned_64'Last - 1, 1,
+                 Interfaces.Unsigned_64'Last);
+      Check_Add (17, 23, 40);
+      Check_Add (18, 23, 40);
+      Check_Add (41, 0, 40);
+      Check_Size (-1, Interfaces.Unsigned_64'Last);
+      Check_Size (0, 0);
+      Check_Size (1, 0);
+      Check_Size (Interfaces.Integer_64'Last,
+                  Interfaces.Unsigned_64'Last);
+      Ada.Text_IO.Put_Line
+        ("abi checks=" & Natural'Image (Checks)
+         & " failures=" & Natural'Image (Failures));
+      if Failures = 0 then
+         Ada.Text_IO.Put_Line ("ABI-VALIDATORS-GREEN");
+      else
+         Ada.Command_Line.Set_Exit_Status (1);
+      end if;
+   end Do_Abi;
+
 begin
-   if Mode = "rbidx" then
+   if Mode = "abi" then
+      Do_Abi;
+   elsif Mode = "rbidx" then
       Do_Rbidx;
    elsif Mode = "cteq" then
       Do_Cteq;

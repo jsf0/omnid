@@ -3,7 +3,9 @@
 **Date:** 2026-12-10  
 **Audited source revision:** `0be0518dec9a96492bdc4b25c6c0c55394b5c525`  
 **Target used for compilation and probes:** r1, OpenBSD 8.0 / amd64  
-**Disposition:** audit only; production implementation files were not modified.
+**Disposition:** the initial pass was audit-only. The follow-up ABI validation
+layer and M3 remediation are implemented and deployed in the current change
+set; M1, M2, and M4 remain open and are not represented as fixed.
 
 This pass followed the completed reliability deployment. It looked specifically
 for bounds/capacity errors, excessive stack allocation, unbounded allocation,
@@ -17,10 +19,10 @@ Three defects were reproduced in the exact production functions:
 
 | ID | Severity | Finding | Observed result |
 |---|---|---|---|
-| M1 | Medium | Tasked redaction allocates roughly 15× input on the stack | 1 MiB input terminated with exit 132 / SIGILL; small control passed |
-| M2 | Medium | Base64 decoding does not check output-buffer capacity | 128 characters returned `False`; 132 raised `CONSTRAINT_ERROR` at `omnid-wgcrypt.adb:465` |
-| M3 | Medium | Regular-file and resolver reads buffer arbitrary file sizes | A 32 MiB file reached 105,976 KiB peak RSS; the function returned all 33,554,432 bytes |
-| M4 | Low / latent | Redaction overflow returns the original, potentially secret text | Source-confirmed fail-open branch; normal-size reproduction was not claimed |
+| M1 (open) | Medium | Tasked redaction allocates roughly 15× input on the stack | 1 MiB input terminated with exit 132 / SIGILL; small control passed |
+| M2 (open) | Medium | Base64 decoding does not check output-buffer capacity | 128 characters returned `False`; 132 raised `CONSTRAINT_ERROR` at `omnid-wgcrypt.adb:465` |
+| M3 (remediated) | Medium | Regular-file and resolver reads buffer arbitrary file sizes | Before: a 32 MiB file reached 105,976 KiB RSS. After: `READ_TOO_BIG`, 1,916 KiB RSS |
+| M4 (open) | Low / latent | Redaction overflow returns the original, potentially secret text | Source-confirmed fail-open branch; normal-size reproduction was not claimed |
 
 No silent out-of-bounds write, use-after-free, double-free, or C structure
 overwrite was demonstrated. Ada's bounds checks converted M2 into an exception;
@@ -185,6 +187,36 @@ secret, event, state, and history limits should be deliberate; history needs
 bounded retention rather than an arbitrary truncation that destroys rollback
 continuity.
 
+### Remediation implemented
+
+`Read_Regfile_Capped` now enforces `Omnid.Abi.File_Size_Ok` on fstat metadata
+and `Omnid.Abi.Add_Within_Cap` on every actual read total. The legacy
+`Read_Regfile` is a 16 MiB capped fallback rather than an unbounded reader;
+config/event callers use 1 MiB, secrets 4 KiB, resolver content 64 KiB, and
+history/state/artifacts 16 MiB. `Read_All_Utf8_Capped` applies the same
+actual-byte-total rule to resolver data. Descriptor exception paths are
+covered, and the
+secret readers translate `READ_TOO_BIG` back to their established friendly
+`secret file … too large` errors.
+
+The variable-length I/O calls are centralized in `ada/src/omnid-abiio.adb`.
+Pure result/count/capacity validation is proved in
+`spark-core/src/omnid-abi.ads`: 1,347 adversarial checks pass, and the full
+SPARK result is 4,581 obligations across 11 units with no unproved entries.
+`ada/security_abiio_test.adb` covers invalid requests before C, valid I/O,
+exact/over-cap files, a 17 MiB default-cap rejection, and kqueue capacity.
+
+The original 32 MiB A/B probe now returns `READ_TOO_BIG` with zero content
+bytes in 0.01 seconds and 1,916 KiB peak RSS, versus `READ_OK` with all
+33,554,432 bytes in 1.50 seconds and 105,976 KiB peak RSS before the fix.
+
+Final verification after installation: 22/22 r1 suites, 15/15 focused security
+scripts (including the new ABI suite), 13/13 host suites, 399/399 live
+integration checks with exact baseline restoration, 4/4 scoped ktrace checks,
+and 26/26 authenticated control checks before and after a real cold boot. The
+cold boot preserved the config/token/installed binary hashes, produced fresh
+boot events, passed audit, and retained working DNS and outbound TCP.
+
 ## M4 — Low / latent: redaction overflow returns unredacted input
 
 At `ada/src/omnid-txn.adb:171-176`, any non-`Status_OK` result falls through to:
@@ -244,14 +276,15 @@ After the probes:
   committed;
 - `omnid` and `omnid_control` remained healthy;
 - no router configuration was loaded, committed, or reverted;
-- no service was restarted for these isolated probes.
+- no service was restarted for these isolated probes. Subsequent remediation
+  used the real installer, full live integration, and one cold boot as recorded
+  in the M3 remediation section.
 
-## Recommended remediation order
+## Remaining remediation order
 
 1. Fix M1 and M4 together; add the 1 MiB tasked redaction regression and a
    fail-closed overflow test.
 2. Fix M2's preflight length/capacity checks; add the exact 128/132 boundary.
-3. Introduce per-domain capped reads, starting with resolver and secret files,
-   then state/history with an explicit retention policy.
-4. Re-run the focused security suites, all 22 r1 suites, live control/ktrace,
-   and cold-boot verification before deployment.
+3. Re-run the focused security suites, all 22 r1 suites, live control/ktrace,
+   and cold-boot verification before deploying those remaining fixes. M3 is
+   already implemented and verified as documented above.

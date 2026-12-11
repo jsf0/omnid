@@ -25,6 +25,13 @@ package Omnid.Wgcrypt is
    function X25519_Public_Key (Private_Key : Bytes32)
      return Bytes32;
 
+   --  Strict standard base64 decoding with an explicit destination bound.
+   --  Returns False without writing past Out_Buf when malformed or when the
+   --  exact decoded length (including padding) exceeds Out_Buf'Length.
+   function B64_Decode
+     (S : String; Out_Buf : out String; Out_Len : out Natural)
+     return Boolean;
+
    --  wg_public_from_private (crypto.rs:358): derive the 44-char
    --  b64 public key from a b64 private key; False if malformed
    --  (bad b64, or not exactly 32 decoded bytes).  Pub'Length

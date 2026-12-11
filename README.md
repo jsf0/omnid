@@ -370,6 +370,9 @@ provenance and regeneration procedure. `bash spark-core/tests/run_abi.sh`
 checks the proved ABI count/capacity contracts over 1,347 adversarial cases;
 `sh ada/tests/run_security_abiio.sh` exercises the typed runtime wrapper,
 file-cap boundaries, and kqueue request bounds on r1.
+`sh ada/tests/run_security_redact.sh` and `sh ada/tests/run_security_b64.sh`
+retain the tasked 1 MiB redaction, fail-closed error, and decoder-capacity
+regressions that closed M1, M2, and M4.
 `sh ada/tests/run_reliability.sh` runs
 the additional isolated reliability fixtures (history corruption, event
 rotation, transaction durability, audit failure handling, confirm overflow,
@@ -378,9 +381,9 @@ canonical-file type confusion, and RPC late-response desynchronization).
 parent-watchdog drill for the dedicated r1 lab; do not run it concurrently with
 other validation or operator changes. See `RELIABILITY.md` for the completed
 fault findings, exact final r1 evidence, deployment hashes, and residual
-operational limits. `MEMORY-SAFETY.md` records the separate follow-up memory/
-resource-safety audit and the deployed ABI validation/M3 remediation; M1, M2,
-and M4 remain open and are not represented as fixed.
+operational limits. `MEMORY-SAFETY.md` records the follow-up memory/resource
+audit, the deployed ABI validation layer, and the verified remediation of all
+M1–M4 findings with their original and final probe evidence.
 
 - `tests/integration.sh` — root integration suite on a live pf system
   (399 assertions); independently verifies via `pfctl`, `ifconfig`,

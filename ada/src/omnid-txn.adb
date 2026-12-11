@@ -21,10 +21,8 @@ with Omnid.Wg;
 
 package body Omnid.Txn is
 
-   package US  renames Ada.Strings.Unbounded;
    package Cfg renames Omnid.Cfg;
    package Ev  renames Omnid.Event;
-   package Sys renames Omnid.Sys;
 
    use type Interfaces.Unsigned_64;
    use type Ada.Strings.Unbounded.Unbounded_String;
@@ -150,30 +148,86 @@ package body Omnid.Txn is
       end case;
    end Collapse;
 
-   --  a 1-based copy (Redact_Text's Pre)
-   function One_Based (S : String) return String is
-      T : constant String (1 .. S'Length) := S;
+   function Redact_Secrets_Checked (Text : String) return Redact_Result is
+      Acc : US.Unbounded_String := US.Null_Unbounded_String;
+      I   : Integer := Text'First;
+      E   : Integer;
+      Line_End : Integer;
+
+      function Failure (Message : String) return Redact_Result is
+      begin
+         return (Ok => False, Err => US.To_Unbounded_String (Message));
+      end Failure;
+
+      function Append_Bounded (S : String) return Boolean is
+      begin
+         if S'Length > Max_Redact_Output
+           or else US.Length (Acc) > Max_Redact_Output - S'Length
+         then
+            return False;
+         end if;
+         US.Append (Acc, S);
+         return True;
+      end Append_Bounded;
    begin
-      return T;
-   end One_Based;
+      if Text'Length = 0 then
+         return (Ok => True, Text => US.Null_Unbounded_String);
+      end if;
+      if Text'First < 1 then
+         return Failure ("redaction input has an unsupported string base");
+      end if;
+      if Text'Length > Max_Redact_Input then
+         return Failure ("redaction input exceeds the 2 MiB bound");
+      end if;
+      if Text'Last > Redact.Max_Input then
+         return Failure ("redaction input index exceeds the core bound");
+      end if;
+
+      --  The proved classification/index primitives own the security decision.
+      --  Compose Redact_Line's documented result directly into Acc instead of
+      --  returning attacker-sized String temporaries onto the task stack.
+      while I <= Text'Last loop
+         E := I;
+         while E <= Text'Last and then Text (E) /= ASCII.LF loop
+            E := E + 1;
+         end loop;
+         Line_End := E - 1;
+         if Line_End >= I and then Text (Line_End) = ASCII.CR then
+            Line_End := Line_End - 1;
+         end if;
+         if Line_End >= I then
+            declare
+               Eq : constant Natural := Redact.Eq_Pos (Text (I .. Line_End));
+               Secret : constant Boolean :=
+                 Redact.Is_Secret (Text (I .. Line_End));
+            begin
+               if Secret and then Eq > 0 then
+                  if not Append_Bounded (Text (I .. Eq))
+                    or else not Append_Bounded (Redact.Redaction_Suffix)
+                  then
+                     return Failure ("redaction output exceeds its bound");
+                  end if;
+               elsif not Append_Bounded (Text (I .. Line_End)) then
+                  return Failure ("redaction output exceeds its bound");
+               end if;
+            end;
+         end if;
+         if not Append_Bounded (String'(1 => ASCII.LF)) then
+            return Failure ("redaction output exceeds its bound");
+         end if;
+         exit when E > Text'Last;
+         I := E + 1;
+      end loop;
+      return (Ok => True, Text => Acc);
+   end Redact_Secrets_Checked;
 
    function Redact_Secrets (Text : String) return String is
-      use type Redact.Status_Kind;
-      T    : constant String := One_Based (Text);
-      Maxb : constant Natural :=
-        (if T'Length < 2 ** 26 then T'Length * 15 + 16
-         else 2 ** 27 - 1);
-      Outp : String (1 .. Maxb);
-      N    : Natural;
-      Stat : Redact.Status_Kind;
+      R : constant Redact_Result := Redact_Secrets_Checked (Text);
    begin
-      Redact.Redact_Text (T, Outp, N, Stat);
-      if Stat = Redact.Status_OK then
-         return Outp (1 .. N);
+      if R.Ok then
+         return Txt (R.Text);
       end if;
-      --  fails closed upstream (the proved core's Overflow arm);
-      --  unreachable for config-sized inputs
-      return T;
+      return "";
    end Redact_Secrets;
 
    --  one-decimal image (the masked commit duration; {:.1} shape)
@@ -1604,11 +1658,19 @@ package body Omnid.Txn is
             end if;
             Changed :=
               Find_Sub (Txt (D.Text), "(no changes)") = 0;
-            Set_Bool (O, "ok", True);
-            Set_Bool (O, "changed", Changed);
-            Set_Str (O, "detail",
-                     Redact_Secrets (Txt (D.Text)));
-            return O;
+            declare
+               R : constant Redact_Result :=
+                 Redact_Secrets_Checked (Txt (D.Text));
+            begin
+               if not R.Ok then
+                  Jx.Free_Json (O);
+                  return Errv_Json ("redact", Txt (R.Err));
+               end if;
+               Set_Bool (O, "ok", True);
+               Set_Bool (O, "changed", Changed);
+               Set_Str (O, "detail", Txt (R.Text));
+               return O;
+            end;
          end;
       end;
    end Diff;

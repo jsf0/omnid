@@ -57,8 +57,22 @@ history carries the full detail.
   suites; 13/13 host suites; 399/399 live integration checks; 4/4 ktrace
   checks; and 26/26 control checks before and after a cold boot with preserved
   config/token/binary hashes.
-- M1 (redaction stack), M2 (base64 destination capacity), and M4 (redaction
-  fail-open) remain explicitly open in `MEMORY-SAFETY.md`.
+
+### Remaining memory-safety closure
+
+- Replace redaction's 15× stack buffer and raw-text failure fallback with a
+  checked streaming result: bounded heap accumulation, direct use of the proved
+  secret classification/index contracts, explicit production errors, and empty
+  compatibility output on failure. The original 1 MiB tasked probe now exits 0
+  with correct output and 6,616 KiB RSS instead of SIGILL.
+- Add WireGuard private/public 44-character preflight checks and an independent
+  exact decoded-capacity check in `B64_Decode`. The original 132/4096-character
+  probes now return `False` with exit 0; direct 99-into-96 rejection and
+  99-into-99 acceptance are permanent regression cases.
+- Close the remaining findings with 22/22 r1 suites, 17/17 focused security
+  suites, 13/13 host suites, reliability fixtures, 399/399 live integration,
+  4/4 ktrace, and 26/26 control checks before and after cold boot. M1–M4 are
+  all remediated in `MEMORY-SAFETY.md`.
 
 ## 2.0.0 — 2026-12-09
 

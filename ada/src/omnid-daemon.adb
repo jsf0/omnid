@@ -176,12 +176,21 @@ package body Omnid.Daemon is
               Sys.Read_File_Or_Default (Txt (S.Committed));
             Candidate : constant US.Unbounded_String :=
               Sys.Read_File_Or_Default (Txt (S.Candidate));
+            CR : constant Txn.Redact_Result :=
+              Txn.Redact_Secrets_Checked (Txt (Committed));
+            NR : constant Txn.Redact_Result :=
+              Txn.Redact_Secrets_Checked (Txt (Candidate));
          begin
+            if not CR.Ok or else not NR.Ok then
+               Jx.Free_Json (V);
+               if not CR.Ok then
+                  return Errv ("redact", Txt (CR.Err));
+               end if;
+               return Errv ("redact", Txt (NR.Err));
+            end if;
             Jx.Set (V, "ok", Jx.Jboolv (True));
-            Jx.Set (V, "committed",
-              Jx.Jstrv (Txn.Redact_Secrets (Txt (Committed))));
-            Jx.Set (V, "candidate",
-              Jx.Jstrv (Txn.Redact_Secrets (Txt (Candidate))));
+            Jx.Set (V, "committed", Jx.Jstrv (Txt (CR.Text)));
+            Jx.Set (V, "candidate", Jx.Jstrv (Txt (NR.Text)));
             return V;
          end;
       elsif Op = "diff" then

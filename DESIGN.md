@@ -245,9 +245,10 @@ defeat the cap; over-cap and exception paths close the descriptor. Existing
 operator-facing secret-size errors are preserved when the cap fires.
 
 This proves omnid's count/capacity handling, not C's semantic truth or the
-whole daemon. M1 (redaction task stack), M2 (base64 destination capacity), and
-M4 (redaction fail-open) are separate plain-Ada findings tracked in
-`MEMORY-SAFETY.md`.
+whole daemon. The follow-up redaction and decoder work closed the remaining
+plain-Ada M1/M2/M4 findings with bounded streaming results and destination-
+capacity guards; `MEMORY-SAFETY.md` records all four remediations and their
+original versus final probe evidence.
 
 ## Adapters (v0.2)
 

@@ -34,10 +34,13 @@ with Omnid.Cfg;
 with Omnid.Jsonx;
 with Omnid.Registry;
 with Omnid.Store;
+with Omnid.Sys;
 
 package Omnid.Txn is
 
    package St  renames Omnid.Store;
+   package Sys renames Omnid.Sys;
+   package US  renames Ada.Strings.Unbounded;
    package Reg renames Omnid.Registry;
    package Jx  renames Omnid.Jsonx;
 
@@ -166,6 +169,24 @@ package Omnid.Txn is
    --  — no embedded private_key/preshared_key/wpakey VALUE can
    --  reach a terminal or log, by construction.
    ----------------------------------------------------------------
+   Max_Redact_Input  : constant := 2 * Sys.Max_Hash_Input;
+   Max_Redact_Output : constant := 30 * 1024 * 1024 + 16;
+
+   type Redact_Result (Ok : Boolean) is record
+      case Ok is
+         when True  => Text : US.Unbounded_String;
+         when False => Err  : US.Unbounded_String;
+      end case;
+   end record;
+
+   --  Streaming, heap-backed redaction. Invalid size/base or an output-bound
+   --  failure is explicit and carries no original text. Two config inputs may
+   --  contribute to one diff, hence the 2 MiB input bound.
+   function Redact_Secrets_Checked (Text : String) return Redact_Result;
+
+   --  Compatibility for differential callers: identical successful output;
+   --  failure suppresses output completely instead of returning raw secrets.
+   --  New production callers must use Redact_Secrets_Checked.
    function Redact_Secrets (Text : String) return String;
 
 end Omnid.Txn;

@@ -439,7 +439,14 @@ package body Omnid.Wgcrypt is
       end loop;
       declare
          O : Natural := Out_Buf'First - 1;
+         Required : constant Natural := (S'Length / 4) * 3 - Pads;
       begin
+         --  M2: the decoder is public and may receive arbitrary input. Reject
+         --  before the first output write, independently of Wg_Public's 44-char
+         --  preflight. Pads is at most two and a nonempty quantum has 3 bytes.
+         if Required > Out_Buf'Length then
+            return False;
+         end if;
          for Chunk in 0 .. S'Length / 4 - 1 loop
             declare
                C0 : constant Character := S (S'First + Chunk * 4);
@@ -490,6 +497,11 @@ package body Omnid.Wgcrypt is
       Priv : Bytes32 := (others => 0);
       PubBytes : Bytes32;
    begin
+      --  Both buffers are fixed-capacity WireGuard keys. Reject malformed
+      --  caller buffers before Pub assignment or base64 decoding can write.
+      if Private_B64'Length /= 44 or else Pub'Length /= 44 then
+         return False;
+      end if;
       Pub (Pub'First .. Pub'First + 43) := (others => '=');  --  hygiene
       if not B64_Decode (Private_B64, Raw, Raw_Len) then
          return False;

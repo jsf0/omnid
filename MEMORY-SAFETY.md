@@ -3,9 +3,10 @@
 **Date:** 2026-12-10  
 **Audited source revision:** `0be0518dec9a96492bdc4b25c6c0c55394b5c525`  
 **Target used for compilation and probes:** r1, OpenBSD 8.0 / amd64  
-**Disposition:** the initial pass was audit-only. The follow-up ABI validation
-layer and M3 remediation are implemented and deployed in the current change
-set; M1, M2, and M4 remain open and are not represented as fixed.
+**Disposition:** the initial pass was audit-only. Follow-up remediation for the
+ABI boundary and all four M1–M4 findings is implemented, deployed, and
+regression-tested. The original failure evidence is retained below with the
+verified after-results.
 
 This pass followed the completed reliability deployment. It looked specifically
 for bounds/capacity errors, excessive stack allocation, unbounded allocation,
@@ -19,10 +20,10 @@ Three defects were reproduced in the exact production functions:
 
 | ID | Severity | Finding | Observed result |
 |---|---|---|---|
-| M1 (open) | Medium | Tasked redaction allocates roughly 15× input on the stack | 1 MiB input terminated with exit 132 / SIGILL; small control passed |
-| M2 (open) | Medium | Base64 decoding does not check output-buffer capacity | 128 characters returned `False`; 132 raised `CONSTRAINT_ERROR` at `omnid-wgcrypt.adb:465` |
-| M3 (remediated) | Medium | Regular-file and resolver reads buffer arbitrary file sizes | Before: a 32 MiB file reached 105,976 KiB RSS. After: `READ_TOO_BIG`, 1,916 KiB RSS |
-| M4 (open) | Low / latent | Redaction overflow returns the original, potentially secret text | Source-confirmed fail-open branch; normal-size reproduction was not claimed |
+| M1 (remediated) | Medium | Tasked redaction allocated roughly 15× input on the stack | Before: 1 MiB caused exit 132 / SIGILL. After: correct output, exit 0, 6,616 KiB RSS |
+| M2 (remediated) | Medium | Base64 decoding did not check output-buffer capacity | Before: 132/4096 characters raised `CONSTRAINT_ERROR`. After: both return `False`, exit 0 |
+| M3 (remediated) | Medium | Regular-file and resolver reads buffered arbitrary file sizes | Before: a 32 MiB file reached 105,976 KiB RSS. After: `READ_TOO_BIG`, 1,916 KiB RSS |
+| M4 (remediated) | Low / latent | Redaction overflow returned the original, potentially secret text | Before: source-confirmed raw-text fallback. After: explicit checked error or empty compatibility output |
 
 No silent out-of-bounds write, use-after-free, double-free, or C structure
 overwrite was demonstrated. Ada's bounds checks converted M2 into an exception;
@@ -87,6 +88,24 @@ regression and a small valid-output control. M4 must be fixed at the same time
 rather than moving this allocation to heap while retaining the raw-text error
 return.
 
+### Remediation implemented
+
+`Redact_Secrets_Checked` now streams lines into a bounded heap-backed
+`Unbounded_String`. It accepts up to 2 MiB so two maximum-size configs can
+contribute to one diff, and bounds output at 30 MiB + 16 bytes with checked
+arithmetic before every append. It composes the proved `Is_Secret`/`Eq_Pos`
+contracts directly instead of calling `Redact_Line`, whose attacker-sized
+`String` return would otherwise add another whole-line stack temporary.
+Production config/diff callers propagate checked errors.
+
+The exact original tasked probe now returns the correct 1,048,577-byte output
+for 1,048,576 input bytes, exits 0, and completes in 0.09 seconds with 6,616
+KiB peak RSS. The 16-byte control still returns 17 bytes. The permanent
+`security_redact_test.adb` covers the small control, tasked 1 MiB case,
+explicit over-limit failure, and empty legacy compatibility output. An
+intermediate version that still returned whole-line strings was rejected by
+the original probe before this final version passed.
+
 ## M2 — Medium: file-backed WireGuard keys can exceed the base64 output buffer
 
 ### Location and reachability
@@ -129,6 +148,21 @@ Reject non-44-character private-key text before decoding, and also make
 `B64_Decode` itself capacity-safe by calculating the required output size and
 returning `False` before any write when it exceeds `Out_Buf'Length`. Add 44,
 128, 132, and 4096-character cases plus a valid 32-byte known-answer control.
+
+### Remediation implemented
+
+`Wg_Public_From_Private` now rejects private-key text whose length is not 44
+and rejects a public destination whose length is not 44 before either output
+assignment or decoding. `B64_Decode` independently computes the exact decoded
+length, `(S'Length / 4) * 3 - Pads`, and returns `False` before its first write
+when that exceeds `Out_Buf'Length`. The checked primitive is exported so its
+capacity behavior is tested independently of the outer key-length guard.
+
+`security_b64_test.adb` verifies the published public-key control, direct valid
+decoding, a 32-byte decode into 31 bytes, 99 bytes into 96 (reject) and 99
+(accept), a short public destination, and 44/128/132/4096-character public-key
+inputs. The original 132/4096 probes now return `ok=FALSE` with exit 0 instead
+of raising `CONSTRAINT_ERROR`.
 
 ## M3 — Medium: uncapped file reads permit large transient and retained allocations
 
@@ -236,6 +270,17 @@ important when M1 is repaired. Change the wrapper to return an explicit error
 result that callers propagate, or otherwise suppress output entirely; never
 return the original text on redactor failure.
 
+### Remediation implemented
+
+The raw-text fallback is removed. `Redact_Secrets_Checked` returns a
+discriminated `Redact_Result`: success carries redacted text, while failure
+carries only an error string. The daemon's `config` path and `Txn.Diff`
+propagate a `redact` error instead of emitting content. The compatibility
+`Redact_Secrets` function retains the successful differential contract but
+returns an empty string on failure, never the original input. The permanent
+over-limit regression verifies both the explicit error and empty compatibility
+result.
+
 ## C ABI and ownership review
 
 A C probe compiled on r1 confirmed the deployed declarations' relevant sizes
@@ -280,11 +325,23 @@ After the probes:
   used the real installer, full live integration, and one cold boot as recorded
   in the M3 remediation section.
 
-## Remaining remediation order
+## Closure verification
 
-1. Fix M1 and M4 together; add the 1 MiB tasked redaction regression and a
-   fail-closed overflow test.
-2. Fix M2's preflight length/capacity checks; add the exact 128/132 boundary.
-3. Re-run the focused security suites, all 22 r1 suites, live control/ktrace,
-   and cold-boot verification before deploying those remaining fixes. M3 is
-   already implemented and verified as documented above.
+All four M1–M4 findings are remediated and deployed. Final verification after
+the M1/M2/M4 changes included:
+
+- the original M1 1 MiB probe: exit 0, correct output, 6,616 KiB RSS;
+- the original M2 44/128/132/4096 probes: clean `False` results with exit 0;
+- 22/22 r1 suites, including 928-line transaction and 113-line WireGuard
+  differentials, and 17/17 focused security suites including the two new
+  regression drivers;
+- 13/13 host suites and the reliability fixture/source-invariant suite;
+- 399/399 live integration checks with exact baseline restoration, 4/4 ktrace
+  checks, and 26/26 authenticated control checks before and after a real cold
+  boot;
+- preserved config/token/installed binary hashes, clean audit, fresh boot
+  events, working DNS and outbound TCP, and healthy services.
+
+No M1–M4 finding remains open. This does not claim that the plain-Ada runtime,
+libc, or kernel is wholly proved; the scoped external-contract assumptions and
+operational residual risks remain documented above and in `RELIABILITY.md`.

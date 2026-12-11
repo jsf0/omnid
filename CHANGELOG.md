@@ -5,6 +5,30 @@ history carries the full detail.
 
 ## Unreleased — daemon reliability and recovery hardening (2026-12-10)
 
+### Native syntax generation audit (2026-12-11)
+
+- Reject protected management rules with an empty network list, DHCP lease
+  values outside `10..4294967295` (including independently supplied fields),
+  BGP multihop distances below the native minimum of two, wireless modes
+  outside `11a/11b/11g/11n/11ac`, and IKE policy names containing backslashes.
+  Each case previously passed model loading but could produce invalid native
+  syntax or bypass a documented range check; valid full-surface forms continue
+  through the native validators unchanged.
+- Add `run_native_syntax.sh`: 97/97 source-derived typed semantic fields and
+  33/33 model/native-parser cases, including pf/bgpd/iked negative controls
+  and exact candidate/secret restoration. Add the separate reversible
+  `run_command_syntax_live.sh` with 19/19 assertions for interface, route,
+  WireGuard, strict-mode, and wireless-artifact command construction.
+- Correct the operator documentation for strict mode, wireless modes,
+  management preconditions, lease ranges, and IKE names. Remove the incorrect
+  claim that bgpd neighbor blocks accept filter rules and document the typed
+  `networks` limits. See `SYNTAX-AUDIT.md`.
+- Verification: 23/23 r1 suites, 399/399 integration checks, 13/13 host
+  suites, 4,581/4,581 SPARK obligations with zero unproved, 18/18 focused
+  security scripts, reliability fixtures, 26/26 control checks, and 4/4
+  ktrace checks. The real installer preserved config/token hashes and the
+  integration/live probes restored the exact committed hash.
+
 ### Reliability fixes
 
 - Detect and recover a live-wedged privileged parent through RPC-progress

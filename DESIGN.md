@@ -494,14 +494,16 @@ routes -> pf -> dhcpd** (v0.4).
     the hex `md5_key_file`).
   - **`extra = [...]`**: raw neighbor-block clauses — the long tail
     of bgpd neighbor options (max-prefix, announce, holdtime,
-    add-path, per-neighbor allow/deny/match filter rules). Same
+    add-path, ...). Top-level allow/deny/match filters belong in
+    `[bgpd.policy]`, not in this neighbor-block surface. Same
     lexeme discipline as [bgpd.policy]; clauses owned by the typed
     fields (remote-as, descr, local-address, multihop,
     route-reflector) and any md5sig secret are rejected at load
-    time; `bgpd -n` is the gate. With this, every construct in
-    bgpd.conf(5) is expressible: typed clauses for the common
-    fields, `extra` for the rest of the neighbor language, and
-    `[bgpd.policy]` for sets and the filter.
+    time; `bgpd -n` is the gate. The typed fields plus these two raw
+    surfaces cover the intended neighbor and policy workflows without
+    implying that arbitrary raw input is valid. Typed `networks` are
+    literal prefixes; the native `network connected/static/priority/
+    rtlabel` statement forms are not currently exposed.
 - **IKEv2 daemon** (`[iked]`, v0.12.0) — the last daemon of the
   original adapter contract. The pf/dhcpd/unbound/bgpd artifact
   pattern:

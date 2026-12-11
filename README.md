@@ -363,7 +363,7 @@ See `CHANGELOG.md` for the release history.
 v2.0 contains no Rust or Cargo sources and requires neither tool for its build
 or test program. Thirteen host suites run under `spark-core/tests/run_*.sh` (invoke
 them with `bash`; the fixed shell-RNG goldens are not POSIX-`sh` portable);
-`sh ada/tests/runall.sh` runs the 22-suite target battery on r1. Both replay
+`sh ada/tests/runall.sh` runs the 23-suite target battery on r1. Both replay
 checked-in golden behavior captured from the final verbatim Rust references at
 tag `v1.6.1`; replay misses fail loudly. See `docs/GOLDEN-ORACLES.md` for the
 provenance and regeneration procedure. `bash spark-core/tests/run_abi.sh`
@@ -376,10 +376,17 @@ regressions that closed M1, M2, and M4.
 `sh ada/tests/run_security_robustness.sh` retains the second-pass N1–N8
 regressions: wire-sized names, history sequence attacks, injected read/EOF/
 FIFO/kqueue failures, malformed store JSON, and the JSON node budget.
-`sh ada/tests/run_reliability.sh` runs
-the additional isolated reliability fixtures (history corruption, event
+`sh ada/tests/run_reliability.sh` runs the
+additional isolated reliability fixtures (history corruption, event
 rotation, transaction durability, audit failure handling, confirm overflow,
 canonical-file type confusion, and RPC late-response desynchronization).
+`sh ada/tests/run_native_syntax.sh` checks every typed `Omnid.Cfg` field
+against the production model and native OpenBSD validators (97 fields, 33
+cases, including negative controls) without committing a candidate.
+`sh ada/tests/run_command_syntax_live.sh` is the separate 19-assertion,
+destructive-but-reversible command-side lab check for interfaces, routes,
+WireGuard, strict mode, and wireless artifacts; see `SYNTAX-AUDIT.md` for the
+scope, findings, and exact restoration contract.
 `ksh ada/tests/run_reliability_live.sh` is the separate destructive-but-reversible
 parent-watchdog drill for the dedicated r1 lab; do not run it concurrently with
 other validation or operator changes. See `RELIABILITY.md` for the completed

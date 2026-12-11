@@ -1,4 +1,4 @@
-.Dd $Mdocdate: November 11 2026$
+.Dd $Mdocdate: December 11 2026$
 .Dt OMNID.CONF 5
 .Os
 .Sh NAME
@@ -52,6 +52,12 @@ from
 so a commit cannot sever SSH.
 .Ic protect = false
 (default true) removes the injected rule.
+When protection is enabled, both
+.Ic ports
+and
+.Ic nets
+must be non-empty; an empty list is rejected at load rather than generating
+an invalid or ineffective pf rule.
 .Ss [firewall]
 Raw
 .Xr pf.conf 5
@@ -71,6 +77,10 @@ Per-interface configuration:
 .Ic mtu ,
 .Ic up
 (bring the link up/down),
+.Ic strict
+(when true, remove every live address not listed in
+.Ic ips ;
+when false, remove only addresses omnid previously managed),
 .Ic create
 (create pseudo-devices such as
 .Xr vether 4 ,
@@ -91,9 +101,18 @@ table:
 for the secret store),
 .Ic chan ,
 .Ic mode
-.Pq e.g. hostap
+(one of
+.Li 11a ,
+.Li 11b ,
+.Li 11g ,
+.Li 11n ,
+or
+.Li 11ac )
 and
-.Ic hostap .
+.Ic hostap
+(whether to emit
+.Li mediaopt hostap ;
+default true).
 Wireless config is applied at boot through the managed
 .Pa /etc/hostname.<if>
 artifact and live through netstart's per-line action, so the wpakey
@@ -130,6 +149,9 @@ against what
 .Xr wg 4
 reports, or the commit fails.
 .Ic listen_port ,
+.Ic strict
+(when true, remove every live peer not present in the candidate; when false,
+remove only peers omnid previously managed),
 and
 .Ic peers
 as an array of tables:
@@ -151,6 +173,8 @@ The ISC DHCP server:
 .Ic dns ,
 .Ic default_lease_time ,
 .Ic max_lease_time ;
+each supplied lease time must be in the range 10 through 4294967295 seconds,
+and when both are present the default must not exceed the maximum;
 subnets keyed by prefix in
 .Ic subnets
 (each:
@@ -220,8 +244,8 @@ as an array of tables:
 .Ic cluster_id ,
 and
 .Ic extra
-(raw neighbor clauses: max-prefix, announce, holdtime, per-neighbor
-filters, ...; clauses owned by typed fields are rejected at load).
+(raw neighbor clauses: max-prefix, announce, holdtime, add-path, ...;
+clauses owned by typed fields are rejected at load).
 .Ic policy
 is the raw policy surface:
 .Ic defines
@@ -252,7 +276,7 @@ and
 .Ic policies
 as an array of tables:
 .Ic name
-(unique),
+(unique, 1 through 64 printable ASCII bytes without quotes or backslashes),
 .Ic proto
 .Pq esp default, or ah ,
 .Ic from

@@ -237,7 +237,7 @@ four-poll stdout/stderr and request parity, JSON/severity propagation,
 deduplication, continuation through an empty middle frame, the exact retry
 note and recovery after a one-poll daemon EOF, status service during an active
 follow, and listener survival/reuse after client disconnect. The suite is
-invoked by `run_controlsrv.sh`, so the existing 22-suite battery includes it.
+invoked by `run_controlsrv.sh`, so the existing 23-suite battery includes it.
 
 W5.3 adds production build/install and rc enablement. The installer creates
 the root-owned `/var/omnid-control` authentication island after normalizing

@@ -251,7 +251,7 @@ lines, successful `one.one.one.one` resolution, and a successful TCP connect to
 - `sh ada/tests/run_reliability.sh` — isolated fault fixtures and RPC probe.
 - `ksh ada/tests/run_reliability_live.sh` — destructive-but-reversible parent
   watchdog drill; dedicated r1 lab only, never concurrent with other changes.
-- `sh ada/tests/runall.sh` — 22-suite target battery.
+- `sh ada/tests/runall.sh` — 23-suite target battery.
 - `ksh tests/integration.sh` — live 399-check integration battery; snapshot
   first and always restore through `omnid load` + `omnid commit` + `audit`.
 - `sh ada/tests/run_ktrace_live.sh` and `sh ada/tests/run_control_live.sh` —

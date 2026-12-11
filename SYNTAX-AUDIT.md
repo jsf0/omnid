@@ -1,0 +1,238 @@
+# omnid native syntax generation audit
+
+- **Audit date:** 2026-12-11
+- **Audited base:** `d138451` on `fix/security-audit-v2`
+- **Target:** dedicated r1 lab, OpenBSD 8.0, GNAT 16.1
+- **Native validators exercised:** pf, dhcpd, unbound-checkconf, OpenBGPD 9.3,
+  and OpenIKED 7.4. Command-side checks additionally used `ifconfig`, `route`,
+  `wg`, sysctl, and omnid's own apply/verify/drift pipeline.
+
+## Scope and guarantee
+
+This audit asked whether omnid generates valid native syntax for every option
+it can express. The resulting guarantee is deliberately precise:
+
+1. **Every typed semantic field is covered.** The matrix reads
+   `ada/src/omnid-cfg.ads` and requires every non-`Present` component of the
+   configuration records to appear in at least one case. Adding a future
+   field without adding coverage makes the suite fail. The current inventory
+   is **97/97 fields**.
+2. **Every file-backed adapter goes through the production path.** Cases run
+   `omnid load` followed by `omnid check`, reaching the same registry and
+   native validation calls used before a real commit. No test candidate is
+   committed by the native matrix.
+3. **Documented raw construct classes have representative valid cases.** pf
+   rules/tables/management; BGP sets, RTR/ASPA/ROA definitions, filter rules,
+   and neighbor extras; and IKE globals plus every accepted policy-extra
+   position are exercised. Raw text remains an open-ended native-language
+   surface, not a finite set of omnid-owned options.
+4. **Negative controls are mandatory.** Deliberately invalid pf, bgpd, and
+   iked raw statements must pass omnid's lexical load stage and then fail at
+   native validation. This prevents a vacuous matrix that never reaches the
+   native parsers.
+5. **Command-side construction is verified live.** A separate transactional
+   lab test proves interface, route, WireGuard, strict-mode, and wireless
+   artifact behavior, then restores the original committed blob and checks
+   its SHA-256 and audit state.
+
+A successful check proves that the generated syntax is accepted and that the
+tested apply paths converge. It does not prove that an arbitrary raw rule has
+the operator's intended policy semantics, that every possible value is
+meaningful on every hardware device, or that every valid statement in a native
+configuration language is represented by a typed omnid field.
+
+## Permanent coverage
+
+### Native/model matrix
+
+Run on the dedicated target as root, after installing the audited build:
+
+```sh
+sh ada/tests/run_native_syntax.sh
+```
+
+`native_syntax_matrix.py` covers:
+
+- management protection, ports/nets, protected and unprotected forms, and the
+  empty-network rejection;
+- pf tables, macros, options, filter/NAT rules, and native rejection;
+- interface addresses, descriptions, MTU, up/down, create, DHCP, and strict
+  ownership;
+- wireless embedded and secret-file passphrases, channel, every renderer
+  position, hostap, and the five accepted modes;
+- gateway, host, and interface static routes;
+- plain and DNS-over-TLS Unbound configurations, ACLs, DNSSEC, multiple local
+  zones, and native loopback duplication avoidance;
+- DHCP globals, leases, plain/shared subnets, per-subnet options, ranges, host
+  reservations, and independent lease-field boundaries;
+- IKE globals, ESP/AH policies, selectors, IDs, secret-file PSKs including the
+  2048-hex-character boundary, and `ikesa`, `childsa`, `lifetime`, `config`,
+  `iface`, `tag`, and `tap` positions;
+- BGP AS bounds, IPv4/IPv6 neighbors, both MD5 secret forms, multihop,
+  route-reflector/cluster forms, originated networks, valid neighbor extras,
+  prefix/AS/origin/ROA/ASPA sets, RTR, filters, and native rejection;
+- WireGuard embedded and secret-file private keys and PSKs, strict mode,
+  listen ports, multiple peers, allowed IPs, literal/hostname endpoints,
+  keepalives, and descriptions;
+- representative arbitrary sysctl knobs with native read-back validation.
+
+Final result: **33/33 cases**, **97/97 typed fields**, clean restoration.
+
+The runner rebuilds the production entry points and requires the installed
+CLI/daemon hashes to match that build. This prevents accidentally certifying a
+stale daemon. It also refuses pre-existing test-secret collisions.
+
+### Live command matrix
+
+Run only on the dedicated reversible lab, never concurrently with another
+operator or validation workload:
+
+```sh
+sh ada/tests/run_command_syntax_live.sh
+```
+
+The live matrix makes a real candidate commit containing unique test-owned
+interfaces and routes. It verifies:
+
+- interface address, description, and non-default MTU application;
+- WireGuard listen ports, embedded/file private keys and PSKs, peers,
+  allowed IPs, endpoints, keepalives, and descriptions;
+- gateway, `/32`, and interface routes;
+- byte-exact embedded and secret-file wireless artifacts with 0600 modes;
+- `strict = true` removal of a deliberately added foreign interface alias and
+  foreign WireGuard peer;
+- final convergence and clean audit.
+
+Final result: **19/19 assertions**, followed by exact transactional restore.
+The wrapper waits a bounded interval for the post-restore audit to converge
+rather than treating an immediate transient audit failure as a product bug.
+
+## Findings and remediations
+
+### S1 — protected management with no networks generated invalid pf
+
+- **Before:** `protect = true`, `ports = [22]`, and `nets = []` passed load but
+  `pfctl -n` rejected the generated rule.
+- **Fix:** require a non-empty network list whenever management protection is
+  enabled, matching the existing non-empty-port requirement.
+- **Regression:** `management-protected-empty-nets-rejected`.
+
+### S2 — DHCP lease values exceeded the native parser range
+
+- **Before:** values above `4294967295`, up to TOML's signed-64-bit maximum,
+  passed load but `dhcpd -n` rejected the artifact. Independently supplied
+  values below ten also bypassed the existing both-fields-present check.
+- **Fix:** enforce `10..4294967295` for each supplied lease field and retain
+  `default <= max` when both are present.
+- **Regression:** independent lower/upper cases for both fields, the
+  `4294967295` acceptance boundary, `4294967296`, and `9223372036854775807`.
+
+### S3 — BGP multihop accepted a native-invalid lower boundary
+
+- **Before:** the model accepted `multihop = 1`; `bgpd -n` reported `invalid
+  multihop distance 1`.
+- **Fix:** enforce the native `2..255` range. The full matrix separately
+  accepts two and 255 and the existing model already rejected zero and values
+  above 255.
+- **Regression:** `bgpd-multihop-1-rejected`.
+
+### S4 — wireless mode accepted arbitrary alphanumeric strings
+
+- **Before:** any 1–8 character alphanumeric mode passed the model, although
+  OpenBSD 8.0 documents only `11a`, `11b`, `11g`, `11n`, and `11ac`. The man
+  page also incorrectly suggested `hostap` as a `mode` example.
+- **Fix:** accept exactly the five native modes; keep `hostap` as the separate
+  boolean controlling `mediaopt hostap`.
+- **Regression:** reject both `banana` and `hostap` as `mode`; accept all five
+  native values explicitly (`11a`, `11b`, `11g`, `11n`, and `11ac`).
+
+### S5 — IKE policy names could escape into invalid quoted syntax
+
+- **Before:** a policy name ending in a backslash passed load. The renderer
+  placed it unescaped inside quotes and `iked -n` reported `reached end of
+  file while parsing quoted string`.
+- **Fix:** reject backslashes in policy names, consistent with the existing
+  quote exclusion and BGP description handling.
+- **Regression:** `iked-policy-name-backslash-rejected`.
+
+### Documentation corrections
+
+- Added interface and WireGuard `strict` semantics to `omnid.conf(5)`.
+- Documented management non-empty preconditions, DHCP lease ranges, exact
+  wireless modes, and IKE policy-name restrictions.
+- Removed the unsupported claim that bgpd neighbor blocks accept
+  `allow/deny/match` filter clauses; top-level filters belong in
+  `[bgpd.policy]`. Both attempted neighbor-local forms were rejected by the
+  native parser.
+- Corrected the overbroad design statement that every `bgpd.conf(5)` construct
+  is expressible. Typed `networks` are literal prefixes; native
+  `network connected/static/priority/rtlabel` forms are not currently exposed.
+
+## RED → GREEN evidence
+
+The audit used production-path failing cases before each validator change:
+
+1. The initial matrix exposed native failures for oversized DHCP leases and
+  `multihop = 1`; fixture-only pf/Unbound/IKE/BGP errors were corrected
+  separately rather than misreported as product defects.
+2. The expanded boundary matrix reached **22/29**, with exactly seven
+  intended DHCP/BGP rejection failures. The first two fixes produced
+  **29/29**.
+3. Additional typed-edge probes produced **29/33**, with the intended
+  management, wireless-mode, and IKE-name failures. Native output confirmed
+  the pf and IKE syntax defects directly.
+4. The final matrix and both packaged runners pass, with no committed-config
+  hash change and a clean audit.
+
+## Validation limits
+
+- **Raw languages:** no finite test can enumerate every arbitrary string
+  accepted by pf, bgpd, or iked. Their raw lines are gated by native parsers;
+  the matrix covers each documented injection position and representative
+  valid construct classes.
+- **Wireless hardware:** r1 has no physical radio. The audit verifies the
+  exact `hostname.if` bytes, allowed modes against the native manual, and the
+  existing netstart/artifact integration path. It does not claim a live WPA
+  radio apply in this run.
+- **Hardware-dependent values:** interface MTU/channel and similar settings
+  can be syntactically valid but inappropriate for a particular device.
+- **Raw semantics:** native parser acceptance is not a policy proof. Review
+  `omnid diff` and test the actual service after every commit.
+
+## Full regression evidence
+
+Beyond the two new matrices, the audited build completed all of the following:
+
+| Gate | Result |
+|---|---|
+| Real `./install.sh` on r1 | Passed; committed config and control-token hashes preserved; clean audit |
+| r1 conformance battery | **23/23 suites**, `ALL-SUITES-GREEN` |
+| Live integration | **399 PASS, 0 FAIL**, original committed hash restored |
+| Host differential suites | **13/13 passed** |
+| SPARK proof | **4,581 obligations, zero unproved**, 11 units, level 3, `-j16 --timeout=120` |
+| Focused r1 security scripts | **18/18 passed** |
+| Reliability fixtures | Source invariants, RPC, history, event, transaction, and rotation controls passed |
+| Authenticated control | **26/26 checks** |
+| Scoped ktrace | **4/4 checks**, zero production pledge violations |
+| Man page | `mandoc -T lint` and ASCII render completed; only expected literal-section/off-target-reference style notices |
+| Installed man lookup | `man omnid.conf` renders the new constraints without a stale-database warning |
+
+The transaction differential initially caught two changed legacy error strings.
+The validator was adjusted to preserve those old strings for the old
+structural/upper-bound cases while emitting accurate new messages for the new
+lower-bound/enum failures. The final 928-line transaction replay is identical;
+no exception or weakened golden comparison was introduced.
+
+## Restoration contract
+
+The native matrix never commits. It requires a clean candidate/live baseline,
+restores the committed candidate, removes test secrets, and checks the
+committed hash and audit.
+
+The live matrix snapshots `/var/omnid/committed.conf`, restores through
+`omnid load` plus `omnid commit`, runs `omnid audit --fix`, removes test
+secrets, and preserves empty wireless artifacts as managed-subset teardown
+state (deleting them would invalidate the recorded state hash). It requires
+the original committed SHA-256, `candidate differs: false`, and
+`live == committed: true`. The shell wrapper supplies an independent
+restore-on-failure path and bounded post-restore convergence check.

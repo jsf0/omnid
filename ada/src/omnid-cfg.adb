@@ -618,6 +618,12 @@ package body Omnid.Cfg is
          return Errv
            ("management.protect is true but no ports configured");
       end if;
+      if C.Management.Protect
+        and then Str_Vector.Is_Empty (C.Management.Nets)
+      then
+          return Errv
+            ("management.protect is true but no nets configured");
+      end if;
       declare
          N : Str_Vector.Cursor :=
            Str_Vector.First (C.Management.Nets);
@@ -723,6 +729,13 @@ package body Omnid.Cfg is
                         then
                            return Errv ("interfaces." & Name
                              & ".wireless: bad mode " & Dq (M));
+                        elsif M /= "11a" and then M /= "11b"
+                          and then M /= "11g" and then M /= "11n"
+                          and then M /= "11ac"
+                        then
+                           return Errv ("interfaces." & Name
+                             & ".wireless: bad mode " & Dq (M)
+                             & " (want 11a, 11b, 11g, 11n or 11ac)");
                         end if;
                      end;
                   end if;
@@ -1107,11 +1120,12 @@ package body Omnid.Cfg is
                           & " md5_password_file (both set)");
                      end if;
                      if N.Multihop_Present then
-                        if N.Multihop = 0
-                          or else N.Multihop > 255
-                        then
+                        if N.Multihop > 255 then
                            return Errv ("bgpd.neighbors[" & II
                              & "]: multihop must be 1-255");
+                        elsif N.Multihop < 2 then
+                           return Errv ("bgpd.neighbors[" & II
+                             & "]: multihop must be 2-255");
                         end if;
                      end if;
                      if N.Local_Address_Present
@@ -1277,6 +1291,7 @@ package body Omnid.Cfg is
                      if Nam'Length = 0 or else Nam'Length > 64
                        or else not All_Graphic_Or_Space (Nam)
                        or else Contains_Sub (Nam, """")
+                       or else Contains_Sub (Nam, "\")
                      then
                         return Errv ("iked.policies[" & KS
                           & "]: bad name " & Dq (Nam));
@@ -1477,14 +1492,24 @@ package body Omnid.Cfg is
                   Str_Vector.Next (Vc);
                end loop;
             end;
-            if D.Default_Lease_Present
-              and then D.Max_Lease_Present
-              and then
-              (D.Default_Lease < 10 or else D.Max_Lease < 10
-               or else D.Default_Lease > D.Max_Lease)
+            if (D.Default_Lease_Present
+              and then D.Default_Lease > 4294967295)
+              or else (D.Max_Lease_Present
+                and then D.Max_Lease > 4294967295)
             then
-               return Errv ("dhcpd: lease times must be"
-                 & " >= 10 and default <= max");
+                return Errv ("dhcpd: lease times must be"
+                  & " <= 4294967295");
+            end if;
+            if (D.Default_Lease_Present
+              and then D.Default_Lease < 10)
+              or else (D.Max_Lease_Present
+                and then D.Max_Lease < 10)
+              or else (D.Default_Lease_Present
+                and then D.Max_Lease_Present
+                and then D.Default_Lease > D.Max_Lease)
+            then
+                return Errv ("dhcpd: lease times must be"
+                  & " >= 10 and default <= max");
             end if;
             CurS := Subnet_Maps.First (D.Subnets);
             while CurS /= Subnet_Maps.No_Element loop

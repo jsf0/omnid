@@ -74,6 +74,23 @@ history carries the full detail.
   4/4 ktrace, and 26/26 control checks before and after cold boot. M1–M4 are
   all remediated in `MEMORY-SAFETY.md`.
 
+### Second-pass robustness remediation
+
+- Close N1–N8: eliminate wire-sized secret-name stack allocation; enforce
+  history sequence/order/filename integrity before blob writes; propagate read
+  errors and reject short snapshots and non-regular resolver paths; parse
+  unknown store JSON strictly; return for supervised restart on kqueue errors;
+  and cap JSON parsing at 100,001 nodes including the root.
+- Add `run_security_robustness.sh` with injected read/EOF/FIFO/kqueue faults,
+  sentinel rollback fixtures, wire-sized tasked names, malformed store JSON,
+  and JSON budget boundaries. N9 was retracted after revalidation proved its
+  zero-based Ada `String` fixture unrepresentable; valid two-based decoder
+  controls pass unchanged.
+- Verify 22/22 r1 suites, 18/18 focused security suites, 13/13 host suites,
+  reliability fixtures, 399/399 integration with exact restore, 4/4 ktrace,
+  and 26/26 control before and after cold boot with preserved hashes and a
+  valid 4,770-entry final history.
+
 ## 2.0.0 — 2026-12-09
 
 **W6.2 completes the all-Ada end state and removes every Rust/Cargo source.**

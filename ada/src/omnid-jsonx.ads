@@ -120,6 +120,10 @@ package Omnid.Jsonx is
       Ok    : Boolean := False;
       Value : Json_Value;
    end record;
+   --  Aggregate parsed-value budget, including the root container. This
+   --  permits a 100,000-member array while bounding structural amplification.
+   Max_Parse_Nodes : constant := 100001;
+
    function Parse_Ok (S : String) return Parse_Result;
 
    --  recursive release of a built document (arrays/objects own

@@ -74,6 +74,19 @@ begin
       Check (not Wg.Wg_Public_From_Private (Alice_Priv, Short_Pub),
              "b64 public output destination capacity rejected");
    end;
+   declare
+      Based_Output : String (2 .. 33);
+   begin
+      Check (Wg.B64_Decode (Alice_Priv, Based_Output, N) and then N = 32,
+             "b64 two-based output accepted");
+   end;
+   declare
+      Based_Pub : String (2 .. 45);
+   begin
+      Check (Wg.Wg_Public_From_Private (Alice_Priv, Based_Pub)
+             and then Based_Pub = Alice_Pub,
+             "b64 two-based public output accepted");
+   end;
    if Failures = 0 then
       Ada.Text_IO.Put_Line ("SECURITY-B64-GREEN");
    else

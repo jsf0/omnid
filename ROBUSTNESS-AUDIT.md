@@ -3,8 +3,9 @@
 **Date:** 2026-12-10
 **Audited source revision:** `7974ed5ff79c220794ca5b22a4783b2a8e126104`
 **Target:** r1, OpenBSD 8.0 / amd64
-**Disposition:** audit and isolated probes only; no production implementation
-files were modified and no live configuration or service state was changed.
+**Disposition:** the initial pass was audit-only. Follow-up remediation for
+N1–N8 is implemented, deployed, and verified. N9 was retracted during
+revalidation: its zero-based Ada `String` fixture is unrepresentable.
 
 This is a fresh pass after the ABI and M1–M4 remediations. It covered the new
 I/O wrappers, allocation-before-validation patterns, history/state invariants,
@@ -15,24 +16,25 @@ re-reported as new bugs.
 
 ## Result
 
-Nine new findings were confirmed. N2 can destroy rollback history and N1 is a
-wire-size-reachable worker crash. The remaining findings concern partial or
-malformed state acceptance, privileged liveness, error-driven CPU churn, and
-resource/API boundaries. The root-authenticated socket and the need for
-corrupt/racing state in several cases limit exploitability; those constraints
-are stated per finding rather than omitted.
+Eight defects were confirmed and subsequently remediated. N2 could destroy
+rollback history and N1 was a wire-size-reachable worker crash. The remaining
+fixes concern partial or malformed state acceptance, privileged liveness,
+error-driven CPU churn, and resource budgets. N9 was retracted after the probe
+was shown to fail before any production call. The root-authenticated socket
+and corrupt/racing-state preconditions limit exploitability; those constraints
+remain stated per finding.
 
 | ID | Severity | Finding | Dynamic result |
 |---|---|---|---|
-| N1 | Medium / availability | Secret-name validation copies up to wire-sized input onto the task stack before rejecting it | 3 MiB and 4 MiB-minus-1-KiB names terminated with SIGILL/exit 132 |
-| N2 | High / rollback integrity | History order and sequence overflow are not validated before sequence-derived blob writes | Reordered and max-sequence indexes both replaced `ORIGINAL-ROLLBACK-BLOB` |
-| N3 | Medium / state integrity | `Read_File_Capped` converts a mid-read error into `READ_OK` with a prefix | Injected error after 4 KiB returned `READ_OK`, 4096 bytes |
-| N4 | Medium / concurrency | fstat-based readers accept a short prefix after premature EOF | Both regular and privileged readers returned `READ_OK`, 4096 bytes, after an injected early EOF on 1 MiB metadata |
-| N5 | Medium / privileged liveness | Resolver reads can block before their byte cap on a non-regular path | An isolated FIFO left the exact reader blocked until SIGKILL |
-| N6 | Medium / corrupt-state validation | Store `Skip_Value` accepts malformed JSON in unknown fields | `[garbage]` and mismatched `[}` both produced `History.Ok=True` |
-| N7 | Medium / availability | Watcher ignores `kevent` error status and loses its intended delay | 1000 drift iterations completed in 19 ms under persistent injected errors |
-| N8 | Low / resource budget | JSON byte caps do not bound structural heap amplification | A 1,000,001-byte array reached 58,000 KiB RSS; a similar string used 9,780 KiB |
-| N9 | Low / public API | Zero-based output buffers crash base64/public-key functions | `decode0` and `pub0` raised `CONSTRAINT_ERROR`; nonzero-based input worked |
+| N1 (remediated) | Medium / availability | Secret-name validation copied wire-sized input onto the task stack before rejecting it | Before: 3 MiB and 4 MiB-minus-1-KiB names caused SIGILL. After: normal `False`, exit 0 |
+| N2 (remediated) | High / rollback integrity | History order and sequence overflow were not validated before sequence-derived blob writes | Before: both fixtures replaced rollback content. After: appends refused and sentinel blobs preserved |
+| N3 (remediated) | Medium / state integrity | `Read_File_Capped` converted a mid-read error into `READ_OK` with a prefix | Before: `READ_OK`, 4096 bytes. After: `READ_IO_ERR`, zero content |
+| N4 (remediated) | Medium / concurrency | fstat-based readers accepted a short prefix after premature EOF | Before: `READ_OK`, 4096 bytes. After: `READ_IO_ERR`, zero content |
+| N5 (remediated) | Medium / privileged liveness | Resolver reads could block before their byte cap on a non-regular path | Before: FIFO blocked until SIGKILL. After: immediate `READ_NOT_REGULAR` |
+| N6 (remediated) | Medium / corrupt-state validation | Store `Skip_Value` accepted malformed JSON in unknown fields | Before: both malformed cases returned `History.Ok=True`. After: both return `False` |
+| N7 (remediated) | Medium / availability | Watcher ignored `kevent` error status and lost its intended delay | Before: 1000 iterations in 19 ms. After: supervised-return path with zero drift iterations |
+| N8 (remediated) | Low / resource budget | JSON byte caps did not bound structural heap amplification | A 100,001-node total budget accepts 100,000 members and rejects 100,001/500,000 |
+| N9 (retracted) | Invalid fixture | Zero-based Ada `String` declarations fail before the API can be called | Valid two-based input/output controls pass with the original implementation |
 
 Evidence is under `/root/omnid-reliability-audit/second-pass/`. Probe sources
 were kept outside the production tree. Large fixtures, FIFOs, generated cores,
@@ -337,32 +339,18 @@ a normal parse error at a defined budget. Consider per-request memory budgets
 that include concurrency, not only per-document input bytes. Retain the array
 and scalar A/B measurements.
 
-## N9 — zero-based output buffers raise in base64 APIs
+## N9 — retracted: zero-based Ada `String` is unrepresentable
 
-### Location and reachability
+The original probe declared `String (0 .. 31)` and `String (0 .. 43)`. Ada's
+`String` index subtype is `Positive`, so those declarations themselves raise
+`CONSTRAINT_ERROR` before any decoder or public-key call. Mapping the exception
+to the caller's declaration line initially caused the failure to be attributed
+to the callee incorrectly.
 
-`ada/src/omnid-wgcrypt.adb:441` initializes `O : Natural` from
-`Out_Buf'First - 1`; a zero-based output underflows before decoding.
-`Wg_Public_From_Private` also uses a whole-array assignment at line 523 rather
-than assigning the caller's slice by position. The public specs do not declare
-a 1-based precondition. Production uses 1-based buffers, so this is an API
-robustness bug, not a live daemon exploit.
-
-### Reproduction
-
-```text
-decode0 -> CONSTRAINT_ERROR, exit 2
-pub0    -> CONSTRAINT_ERROR, exit 2
-input2  -> ok=TRUE len=32, exit 0
-```
-
-The nonzero-based input control works; output indexing is the failing side.
-
-### Required fix
-
-Use an integer output cursor initialized from `Out_Buf'First - 1`, and assign
-`Pub (Pub'First .. Pub'First + 43)` from the encoded result. Add zero-, one-,
-and two-based input/output controls, plus the existing capacity cases.
+The unnecessary production edits were reverted. Valid two-based direct-output
+and public-output controls pass with the original implementation and are now
+permanent `security_b64_test.adb` cases. N9 is therefore not a production bug
+and requires no remediation.
 
 ## Broad sweep results
 
@@ -411,9 +399,44 @@ outside the effective coverage of those suites.
    fail before partial content reaches a consumer; cap CLI load at the domain
    bound.
 3. **N6/N7:** restore strict state parsing and explicit watcher error handling.
-4. **N8/N9:** add parser memory budgets and total string-base-safe decoder API
-   tests.
+4. **N8 and N9 revalidation:** add the parser memory budget, then re-check the
+   decoder fixture before changing production. That revalidation retracted N9.
 
 After implementation, rerun the original probes, all 22 r1 suites, all focused
 security suites, host proof/differentials, 399-check live integration,
 ktrace/control, baseline restoration, and cold boot before deployment.
+
+## Follow-up remediation and deployment evidence
+
+The N1–N8 fixes are implemented and deployed:
+
+- N1 validates the proved 48-byte secret-name domain directly without a
+  wire-sized stack temporary.
+- N2 enforces nonzero strictly increasing sequences and exact sequence/file
+  agreement at history load, and independently refuses invalid appends before
+  opening a blob. Sequence exhaustion uses the unwritable zero sentinel.
+- N3 propagates negative reads; `omnid load` now uses the 1 MiB capped,
+  nonblocking regular-file reader. N4 requires final byte totals to match the
+  validated fstat size. N5 adds nonblocking open, regular-target fstat checks,
+  and the same snapshot rule to resolver reads.
+- N6 replaces delimiter counting with strict bounded recursive validation of
+  unknown JSON values, including numbers, strings, separators, and matching
+  delimiters.
+- N7 emits `WATCHER_KEVENT_FAILED` and returns for supervised restart on any
+  kqueue error.
+- N8 adds `Jsonx.Max_Parse_Nodes = 100001`, including the root. The permanent
+  suite accepts 100,000 members and rejects 100,001 and 500,000, with normal
+  scalar-string controls.
+- N9 is retracted as documented above; the decoder implementation was left
+  unchanged and two-based output controls were retained.
+
+The real r1 history passed the new invariants read-only with 4,698 entries
+before installation. Final verification: 22/22 r1 suites, 18/18 focused
+security suites including `run_security_robustness.sh`, 13/13 host suites,
+reliability fixtures, 399/399 live integration checks with exact baseline
+restoration, 4/4 ktrace checks, and 26/26 authenticated control checks before
+and after a real cold boot. The cold boot preserved config/token/installed
+binary hashes, passed audit, emitted fresh events, parsed the final 4,770-entry
+history, and retained working DNS and outbound TCP. An initial runfile-stat
+race in the post-boot harness was corrected with a bounded wait and the checks
+were rerun successfully on the same boot.

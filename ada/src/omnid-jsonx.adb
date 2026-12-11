@@ -298,9 +298,10 @@ package body Omnid.Jsonx is
    type Json_String_Ref is access all String;
 
    type P_State is record
-      S   : Json_String_Ref := null;  -- one heap-owned input copy
-      Pos : Natural := 0;              -- cursor (1-based index)
-      Bad : Boolean := False;
+      S     : Json_String_Ref := null;  -- one heap-owned input copy
+      Pos   : Natural := 0;              -- cursor (1-based index)
+      Nodes : Natural := 0;              -- aggregate structure budget
+      Bad   : Boolean := False;
    end record;
 
    procedure Skip_WS (P : in out P_State) is
@@ -555,6 +556,13 @@ package body Omnid.Jsonx is
          P.Bad := True;
          return Jnullv;
       end if;
+      --  N8: depth alone does not bound a wide document's heap tree. The
+      --  budget includes the root and permits exactly 100,000 array members.
+      if P.Nodes >= Max_Parse_Nodes then
+         P.Bad := True;
+         return Jnullv;
+      end if;
+      P.Nodes := P.Nodes + 1;
       declare
          C : constant Character := T (P.Pos + 1);
       begin

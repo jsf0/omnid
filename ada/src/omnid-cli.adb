@@ -624,7 +624,7 @@ package body Omnid.Cli is
          declare
             Path : constant String := Ada.Command_Line.Argument (2);
             R : constant Sys.Read_Result :=
-              Sys.Read_File_Capped (Path, Interfaces.Unsigned_64'Last - 1);
+              Sys.Read_Regfile_Capped (Path, Sys.Config_Read_Cap);
          begin
             if R.Kind /= Sys.Read_Ok then
                Put_Err ("omnid: read " & Path & ": " & Sys.Read_Kind'Image (R.Kind));

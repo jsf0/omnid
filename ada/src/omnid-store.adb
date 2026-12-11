@@ -121,12 +121,16 @@ package body Omnid.Store is
    function Secret_Path (S : Store_T; Name : String)
      return Path_Result
    is
-      Msg : constant String (1 .. Name'Length) := Name;
    begin
-      if Name'Length > Omnid.Valid.Max_Input then
+      --  N1: enforce the proved 1..48-byte domain before any work. The
+      --  validator accepts an arbitrary non-zero-based slice, so no
+      --  wire-sized stack temporary is needed.
+      if Name'First < 1 or else Name'Length = 0 or else Name'Length > 48
+        or else Name'Last > Omnid.Valid.Max_Input
+      then
          return Path_Result'(False, US.Null_Unbounded_String);
       end if;
-      if not Omnid.Valid.Valid_Secret_Name (Msg) then
+      if not Omnid.Valid.Valid_Secret_Name (Name) then
          return Path_Result'(False, US.Null_Unbounded_String);
       end if;
       return Path_Result'(True, +Join (U (S.Secrets), Name));
@@ -567,6 +571,9 @@ package body Omnid.Store is
    end Parse_U64;
 
    procedure Skip_Value (T : String; P : in out Natural; Ok : out Boolean);
+   procedure Skip_Nested
+     (T : String; P : in out Natural; Ok : out Boolean; Depth : Natural);
+   procedure Skip_Number (T : String; P : in out Natural; Ok : out Boolean);
 
    procedure Skip_Literal
      (T : String; P : in out Natural; Lit : String; Ok : out Boolean)
@@ -582,11 +589,53 @@ package body Omnid.Store is
       end if;
    end Skip_Literal;
 
-   procedure Skip_Value (T : String; P : in out Natural; Ok : out Boolean)
+   procedure Skip_Number (T : String; P : in out Natural; Ok : out Boolean) is
+   begin
+      Ok := False;
+      if T (P) = '-' then
+         P := P + 1;
+         if P > T'Last then
+            return;
+         end if;
+      end if;
+      if T (P) = '0' then
+         P := P + 1;
+      elsif T (P) in '1' .. '9' then
+         P := P + 1;
+         while P <= T'Last and then T (P) in '0' .. '9' loop
+            P := P + 1;
+         end loop;
+      else
+         return;
+      end if;
+      if P <= T'Last and then T (P) = '.' then
+         P := P + 1;
+         if P > T'Last or else T (P) not in '0' .. '9' then
+            return;
+         end if;
+         while P <= T'Last and then T (P) in '0' .. '9' loop
+            P := P + 1;
+         end loop;
+      end if;
+      if P <= T'Last and then (T (P) = 'e' or else T (P) = 'E') then
+         P := P + 1;
+         if P <= T'Last and then (T (P) = '+' or else T (P) = '-') then
+            P := P + 1;
+         end if;
+         if P > T'Last or else T (P) not in '0' .. '9' then
+            return;
+         end if;
+         while P <= T'Last and then T (P) in '0' .. '9' loop
+            P := P + 1;
+         end loop;
+      end if;
+      Ok := True;
+   end Skip_Number;
+
+   procedure Skip_Nested
+     (T : String; P : in out Natural; Ok : out Boolean; Depth : Natural)
    is
       S : US.Unbounded_String;
-      V : Interfaces.Unsigned_64;
-      P0 : Natural := P;
    begin
       Ok := False;
       Skip_Ws (T, P);
@@ -596,67 +645,78 @@ package body Omnid.Store is
       case T (P) is
          when '"' =>
             Parse_Str (T, P, S, Ok);
-         when '{' | '[' =>
-            declare
-               Depth : Natural := 0;
-            begin
-               while P <= T'Last loop
-                  if T (P) = '"' then
-                     Parse_Str (T, P, S, Ok);
-                     if not Ok then
-                        return;
-                     end if;
-                  else
-                     if T (P) = '{' or else T (P) = '[' then
-                        Depth := Depth + 1;
-                     elsif T (P) = '}' then
-                        Depth := Depth - 1;
-                        if Depth = 0 then
-                           P := P + 1;
-                           exit;
-                        end if;
-                     elsif T (P) = ']' then
-                        Depth := Depth - 1;
-                        if Depth = 0 then
-                           P := P + 1;
-                           exit;
-                        end if;
-                     end if;
-                     P := P + 1;
-                  end if;
-               end loop;
-               Ok := Depth = 0;
-            end;
-         when '-' | '0' .. '9' =>
-            if T (P) = '-' then
-               P := P + 1;
-            end if;
-            if P > T'Last or else T (P) not in '0' .. '9' then
+         when '{' =>
+            if Depth >= 64 then
                return;
             end if;
-            while P <= T'Last and then T (P) in '0' .. '9' loop
+            P := P + 1;
+            Skip_Ws (T, P);
+            if P <= T'Last and then T (P) = '}' then
+               P := P + 1;
+               Ok := True;
+               return;
+            end if;
+            loop
+               if P > T'Last or else T (P) /= '"' then
+                  return;
+               end if;
+               Parse_Str (T, P, S, Ok);
+               if not Ok then
+                  return;
+               end if;
+               Skip_Ws (T, P);
+               if P > T'Last or else T (P) /= ':' then
+                  Ok := False;
+                  return;
+               end if;
+               P := P + 1;
+               Skip_Nested (T, P, Ok, Depth + 1);
+               if not Ok then
+                  return;
+               end if;
+               Skip_Ws (T, P);
+               if P <= T'Last and then T (P) = '}' then
+                  P := P + 1;
+                  Ok := True;
+                  exit;
+               end if;
+               if P > T'Last or else T (P) /= ',' then
+                  Ok := False;
+                  return;
+               end if;
+               P := P + 1;
+               Skip_Ws (T, P);
+            end loop;
+         when '[' =>
+            if Depth >= 64 then
+               return;
+            end if;
+            P := P + 1;
+            Skip_Ws (T, P);
+            if P <= T'Last and then T (P) = ']' then
+               P := P + 1;
+               Ok := True;
+               return;
+            end if;
+            loop
+               Skip_Nested (T, P, Ok, Depth + 1);
+               if not Ok then
+                  return;
+               end if;
+               Skip_Ws (T, P);
+               if P <= T'Last and then T (P) = ']' then
+                  P := P + 1;
+                  Ok := True;
+                  exit;
+               end if;
+               if P > T'Last or else T (P) /= ',' then
+                  Ok := False;
+                  return;
+               end if;
                P := P + 1;
             end loop;
-            if P <= T'Last
-              and then (T (P) = '.' or else T (P) = 'e'
-                        or else T (P) = 'E')
-            then
-               P := P + 1;
-               if P <= T'Last
-                 and then (T (P) = '+' or else T (P) = '-')
-               then
-                  P := P + 1;
-               end if;
-               while P <= T'Last
-                 and then (T (P) in '0' .. '9'
-                             or else T (P) = '.' or else T (P) = 'e'
-                             or else T (P) = 'E'
-                             or else T (P) = '+' or else T (P) = '-')
-               loop
-                  P := P + 1;
-               end loop;
-            end if;
-            Ok := True;
+         when '-' | '0' .. '9' =>
+            Skip_Number (T, P, Ok);
          when 't' =>
             Skip_Literal (T, P, "true", Ok);
          when 'f' =>
@@ -666,6 +726,12 @@ package body Omnid.Store is
          when others =>
             null;
       end case;
+   end Skip_Nested;
+
+   procedure Skip_Value (T : String; P : in out Natural; Ok : out Boolean) is
+   begin
+      --  N6: unknown fields are ignored semantically, never grammatically.
+      Skip_Nested (T, P, Ok, 0);
    end Skip_Value;
 
    --  a small helper to iterate object fields: parse key, expect
@@ -1066,10 +1132,21 @@ package body Omnid.Store is
       --  name poisoned `rollback` into deploying attacker files
       --  (live-proven).  Refuse the WHOLE index.
       for I in 1 .. Natural (V.Length) loop
-         if not Valid_Hist_File (U (V.Element (I).File)) then
-            V.Clear;
-            return Hist_Result'(False, V);
-         end if;
+         declare
+            E : constant Hist_Entry_T := V.Element (I);
+         begin
+            --  N2: strict order and exact sequence/file correspondence make
+            --  duplicate or reusable rollback identities unrepresentable.
+            if not Valid_Hist_File (U (E.File))
+              or else E.Seq = 0
+              or else U (E.File) /= U64_Img (E.Seq) & ".conf"
+              or else (I > 1
+                and then E.Seq <= V.Element (I - 1).Seq)
+            then
+               V.Clear;
+               return Hist_Result'(False, V);
+            end if;
+         end;
       end loop;
       return Hist_Result'(True, V);
    end History;
@@ -1091,6 +1168,16 @@ package body Omnid.Store is
          V.Clear;
          return Sys.Op_Status'
            (False, +"history index corrupt; refusing to replace rollback history");
+      end if;
+      --  Revalidate the new entry BEFORE opening its sequence-derived blob.
+      --  Zero is reserved for exhaustion and every append must extend history.
+      if Item.Seq = 0
+        or else U (Item.File) /= U64_Img (Item.Seq) & ".conf"
+        or else (V.Length > 0
+          and then Item.Seq <= V.Element (Natural (V.Length)).Seq)
+      then
+         return Sys.Op_Status'
+           (False, +"history append invalid; refusing to replace rollback history");
       end if;
       W := Sys.Atomic_Write
         (Join (U (S.Hist_Dir), U (Item.File)), Blob, 8#600#);
@@ -1125,6 +1212,13 @@ package body Omnid.Store is
    begin
       if not H.Ok or else H.Entries.Length = 0 then
          return 1;
+      end if;
+      --  Zero is not a valid sequence. Append_History rejects it, making it
+      --  a fail-closed exhaustion sentinel rather than a reusable blob name.
+      if H.Entries.Element (Natural (H.Entries.Length)).Seq =
+        Interfaces.Unsigned_64'Last
+      then
+         return 0;
       end if;
       return H.Entries.Element (Natural (H.Entries.Length)).Seq + 1;
    end Next_Seq;

@@ -708,9 +708,10 @@ package body Omnid.Sys is
      (Path : String;
       Cap  : Interfaces.Unsigned_64) return Read_Result
    is
-      Fd      : IC.int;
+      Fd      : IC.int := -1;
       Buf     : String (1 .. 4096);
       Acc     : US.Unbounded_String;
+      N       : IC.long := 0;
    begin
       if Has_Nul (Path) then
          return Err (Read_Bad_Path);
@@ -737,7 +738,6 @@ package body Omnid.Sys is
             declare
                Remaining : constant Interfaces.Unsigned_64 :=
                  Interfaces.Unsigned_64'Min (Take_Limit - Total, 4096);
-               N : IC.long;
             begin
                exit when Remaining = 0;
                N := Abiio.Read (Fd, Buf, Natural (Remaining));
@@ -748,6 +748,11 @@ package body Omnid.Sys is
          end loop;
       end;
       Csys.C_Close (Fd);
+      Fd := -1;
+      --  N3: an I/O failure is not EOF and must never yield a valid prefix.
+      if N < 0 then
+         return Err (Read_Io_Err);
+      end if;
       declare
          S : constant String := US.To_String (Acc);
       begin
@@ -759,6 +764,12 @@ package body Omnid.Sys is
             return Read_Result'(Read_Ok, +S);
          end if;
       end;
+   exception
+      when others =>
+         if Fd >= 0 then
+            Csys.C_Close (Fd);
+         end if;
+         raise;
    end Read_File_Capped;
 
    Default_Regfile_Cap : constant Interfaces.Unsigned_64 := 16 * 1024 * 1024;
@@ -817,6 +828,11 @@ package body Omnid.Sys is
       Csys.C_Close (Fd);
       Fd := -1;
       if N < 0 then
+         return Err (Read_Io_Err);
+      end if;
+      --  N4: EOF before (or beyond) the validated metadata size is a
+      --  changed/short snapshot, never a successful partial state read.
+      if Total /= Interfaces.Unsigned_64 (St.Size) then
          return Err (Read_Io_Err);
       end if;
       declare
@@ -996,6 +1012,9 @@ package body Omnid.Sys is
       end loop;
       Csys.C_Close (Fd);
       if N < 0 then
+         return Err (Read_Io_Err);
+      end if;
+      if Total /= Interfaces.Unsigned_64 (St.Size) then
          return Err (Read_Io_Err);
       end if;
       declare
@@ -1418,6 +1437,7 @@ package body Omnid.Sys is
      (Path : String; Cap : Interfaces.Unsigned_64) return Read_Result
    is
       Fd    : IC.int := -1;
+      St    : Csys.Stat_T;
       Buf   : String (1 .. 4096);
       Acc   : US.Unbounded_String;
       Total : Interfaces.Unsigned_64 := 0;
@@ -1426,9 +1446,24 @@ package body Omnid.Sys is
       if Has_Nul (Path) then
          return Err (Read_Bad_Path);
       end if;
-      Fd := Csys.C_Open (IC.To_C (Path), Csys.O_Rdonly, 0);
+      --  N5: follow resolver symlinks but never wait on a planted FIFO or
+      --  consume another non-regular target. fstat validates the opened target.
+      Fd := Csys.C_Open
+        (IC.To_C (Path), Csys.O_Rdonly or Csys.O_Nonblock, 0);
       if Fd < 0 then
          return Err (Read_Open_Err);
+      end if;
+      if Csys.C_Fstat (Fd, St) /= 0 then
+         Csys.C_Close (Fd);
+         return Err (Read_Io_Err);
+      end if;
+      if (St.Mode and Csys.S_Ifmt) /= Csys.S_Ifreg then
+         Csys.C_Close (Fd);
+         return Err (Read_Not_Regular);
+      end if;
+      if not Abi.File_Size_Ok (Interfaces.Integer_64 (St.Size), Cap) then
+         Csys.C_Close (Fd);
+         return Err (Read_Too_Big);
       end if;
       loop
          N := Abiio.Read (Fd, Buf, Buf'Length);
@@ -1449,6 +1484,11 @@ package body Omnid.Sys is
       Csys.C_Close (Fd);
       Fd := -1;
       if N < 0 then
+         return Err (Read_Io_Err);
+      end if;
+      --  N4: EOF before (or beyond) the validated metadata size is a
+      --  changed/short snapshot, never a successful partial state read.
+      if Total /= Interfaces.Unsigned_64 (St.Size) then
          return Err (Read_Io_Err);
       end if;
       declare

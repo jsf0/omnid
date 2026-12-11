@@ -373,6 +373,9 @@ file-cap boundaries, and kqueue request bounds on r1.
 `sh ada/tests/run_security_redact.sh` and `sh ada/tests/run_security_b64.sh`
 retain the tasked 1 MiB redaction, fail-closed error, and decoder-capacity
 regressions that closed M1, M2, and M4.
+`sh ada/tests/run_security_robustness.sh` retains the second-pass N1–N8
+regressions: wire-sized names, history sequence attacks, injected read/EOF/
+FIFO/kqueue failures, malformed store JSON, and the JSON node budget.
 `sh ada/tests/run_reliability.sh` runs
 the additional isolated reliability fixtures (history corruption, event
 rotation, transaction durability, audit failure handling, confirm overflow,
@@ -384,9 +387,9 @@ fault findings, exact final r1 evidence, deployment hashes, and residual
 operational limits. `MEMORY-SAFETY.md` records the follow-up memory/resource
 audit, the deployed ABI validation layer, and the verified remediation of all
 M1–M4 findings with their original and final probe evidence.
-`ROBUSTNESS-AUDIT.md` records the later second-pass audit: nine new N1–N9
-findings with isolated reproductions and scoped severity. That pass was
-audit-only; those findings are not represented as fixed.
+`ROBUSTNESS-AUDIT.md` records the second-pass audit and follow-up deployment:
+N1–N8 are remediated with permanent regressions, while N9 is explicitly
+retracted as an invalid Ada `String` fixture.
 
 - `tests/integration.sh` — root integration suite on a live pf system
   (399 assertions); independently verifies via `pfctl`, `ifconfig`,

@@ -16,6 +16,7 @@ package body Omnid.Watcher is
    use type IC.unsigned;
    use type IC.unsigned_short;
    use type Interfaces.Unsigned_32;
+   use type Abiio.Io_Status;
 
    ----------------------------------------------------------------
    --  open_ro (watcher.rs:24-39): O_NONBLOCK + regular-file check —
@@ -127,6 +128,19 @@ package body Omnid.Watcher is
                  Abiio.Kevent_Read (Kq, Evs, 4, Ts'Access);
                N   : constant Natural := R.Count;
             begin
+               if R.Kind /= Abiio.Io_Ok then
+                  if Artifact_Fd >= 0 then
+                     Csys.C_Close (Artifact_Fd);
+                  end if;
+                  if Canonical_Fd >= 0 then
+                     Csys.C_Close (Canonical_Fd);
+                  end if;
+                  --  N7: an error is not an empty timeout. Return for the
+                  --  daemon wrapper's supervised restart rather than spin.
+                  Emit (Warn, "WATCHER_KEVENT_FAILED",
+                        "kevent failed; stopping watcher for supervised restart");
+                  return;
+               end if;
                if Artifact_Fd >= 0 then
                   Csys.C_Close (Artifact_Fd);
                end if;

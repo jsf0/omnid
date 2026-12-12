@@ -193,6 +193,8 @@ procedure W4_Unbound_Test is
       C : Cfg.Config_T := Cfg.Empty_Config;
    begin
       C.Unbound := (Present  => True,
+                    Mode_Native => False,
+                    Native_Config => US.Null_Unbounded_String,
                     Enabled  => Enabled,
                     Dnssec   => False,
                     Tls_Upstream => False,
@@ -214,6 +216,8 @@ procedure W4_Unbound_Test is
       C : Cfg.Config_T := Cfg.Empty_Config;
    begin
       C.Unbound := (Present  => True,
+                    Mode_Native => False,
+                    Native_Config => US.Null_Unbounded_String,
                     Enabled  => True,
                     Dnssec   => True,
                     Tls_Upstream => True,
@@ -231,6 +235,8 @@ procedure W4_Unbound_Test is
       C : Cfg.Config_T := Cfg.Empty_Config;
    begin
       C.Unbound := (Present  => True,
+                    Mode_Native => False,
+                    Native_Config => US.Null_Unbounded_String,
                     Enabled  => True,
                     Dnssec   => False,
                     Tls_Upstream => False,

@@ -253,6 +253,23 @@ package body Omnid.Toml is
       return US.To_String (B);
    end Render_Value;
 
+   --  Native daemon documents may contain a triple-double-quote sequence in
+   --  comments or quoted native data.  The legacy multiline renderer leaves
+   --  those quotes raw, which would terminate the TOML string.  Keep the
+   --  readable multiline form for ordinary documents and use a fully escaped
+   --  basic string only for this previously unrepresentable case.
+   function Render_Native_Value (S : String) return String is
+      B : US.Unbounded_String;
+   begin
+      if not Has_Triple_Dq (S) then
+         return Render_Value (S);
+      end if;
+      US.Append (B, """");
+      Put_Escaped (B, S, Esc_Dq => True);
+      US.Append (B, """");
+      return US.To_String (B);
+   end Render_Native_Value;
+
    --  Render_Key: bare, else basic, else literal (probe-pinned:
    --  'both-kinds' keys go BASIC with escaped ")
    function Render_Key (S : String) return String is
@@ -604,6 +621,13 @@ package body Omnid.Toml is
    begin
       Put_Line (B, "[unbound]");
       Put_Line (B, "enabled = " & Img_Bool (U.Enabled));
+      if U.Mode_Native then
+         Put_Line (B, "mode = ""native""");
+         Put_Line
+           (B, "config = "
+             & Render_Native_Value (US.To_String (U.Native_Config)));
+         return;
+      end if;
       Put_Str_Array (B, "listen", U.Listen);
       Put_Str_Array (B, "access", U.Access_Nets);
       Put_Str_Array (B, "forwarders", U.Forwarders);
@@ -3032,9 +3056,11 @@ package body Omnid.Toml is
       T : constant Value_T :=
         Struct_View
           (V,
-           "enabled listen access forwarders dnssec tls_upstream "
-           & "records",
+           "enabled mode config listen access forwarders dnssec "
+           & "tls_upstream records",
            "UnboundCfg");
+      Saw_Config : Boolean := False;
+      Saw_Typed  : Boolean := False;
    begin
       U := (Present => True, Enabled => True, others => <>);
       for K in 1 .. Natural (Ent_Vecs.Length (T.Tbl)) loop
@@ -3042,8 +3068,31 @@ package body Omnid.Toml is
             E   : constant Entry_T := Ent_Vecs.Element (T.Tbl, K);
             Key : constant String := US.To_String (E.Key);
          begin
+            if Key = "listen" or else Key = "access"
+              or else Key = "forwarders" or else Key = "dnssec"
+              or else Key = "tls_upstream" or else Key = "records"
+            then
+               Saw_Typed := True;
+            end if;
             if Key = "enabled" then
                U.Enabled := Need_Bool (E.Ref.all);
+            elsif Key = "mode" then
+               declare
+                  M : constant String := US.To_String (Need_Str (E.Ref.all));
+               begin
+                  if M = "native" then
+                     U.Mode_Native := True;
+                  elsif M = "typed" then
+                     U.Mode_Native := False;
+                  else
+                     Fail_At
+                       (T.Pos, T.Len,
+                        "unbound mode must be 'typed' or 'native'");
+                  end if;
+               end;
+            elsif Key = "config" then
+               Saw_Config := True;
+               U.Native_Config := Need_Str (E.Ref.all);
             elsif Key = "listen" then
                Walk_Str_Vec (E.Ref.all, U.Listen);
             elsif Key = "access" then
@@ -3071,6 +3120,18 @@ package body Omnid.Toml is
             end if;
          end;
       end loop;
+      if U.Mode_Native then
+         if Saw_Typed then
+            Fail_At
+              (T.Pos, T.Len,
+               "unbound native and typed configuration are mutually exclusive");
+         end if;
+         if not Saw_Config then
+            Fail_At (T.Pos, T.Len, "unbound native mode requires config");
+         end if;
+      elsif Saw_Config then
+         Fail_At (T.Pos, T.Len, "unbound config requires native mode");
+      end if;
    end Map_Unbound_Section;
 
    procedure Map_Bgpd_Policy

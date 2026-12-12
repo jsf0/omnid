@@ -1,7 +1,8 @@
 # omnid native syntax generation audit
 
 - **Audit date:** 2026-12-11
-- **Audited base:** `d138451` on `fix/security-audit-v2`
+- **Audited base:** `d138451` on `fix/security-audit-v2`, plus the
+  `feat/unbound-native-config` follow-up increment
 - **Target:** dedicated r1 lab, OpenBSD 8.0, GNAT 16.1
 - **Native validators exercised:** pf, dhcpd, unbound-checkconf, OpenBGPD 9.3,
   and OpenIKED 7.4. Command-side checks additionally used `ifconfig`, `route`,
@@ -16,20 +17,22 @@ it can express. The resulting guarantee is deliberately precise:
    `ada/src/omnid-cfg.ads` and requires every non-`Present` component of the
    configuration records to appear in at least one case. Adding a future
    field without adding coverage makes the suite fail. The current inventory
-   is **97/97 fields**.
+   is **99/99 fields**.
 2. **Every file-backed adapter goes through the production path.** Cases run
    `omnid load` followed by `omnid check`, reaching the same registry and
    native validation calls used before a real commit. No test candidate is
    committed by the native matrix.
 3. **Documented raw construct classes have representative valid cases.** pf
    rules/tables/management; BGP sets, RTR/ASPA/ROA definitions, filter rules,
-   and neighbor extras; and IKE globals plus every accepted policy-extra
-   position are exercised. Raw text remains an open-ended native-language
-   surface, not a finite set of omnid-owned options.
-4. **Negative controls are mandatory.** Deliberately invalid pf, bgpd, and
-   iked raw statements must pass omnid's lexical load stage and then fail at
-   native validation. This prevents a vacuous matrix that never reaches the
-   native parsers.
+   and neighbor extras; IKE globals plus every accepted policy-extra
+   position; and an Unbound whole native document with IPv6, AAAA local data,
+   a stub zone, remote control, and comments are exercised. Raw text remains
+   an open-ended native-language surface, not a finite set of omnid-owned
+   options.
+4. **Negative controls are mandatory.** Deliberately invalid pf, bgpd, iked,
+   and native Unbound statements must pass omnid's lexical load stage and
+   then fail at native validation. This prevents a vacuous matrix that never
+   reaches the native parsers.
 5. **Command-side construction is verified live.** A separate transactional
    lab test proves interface, route, WireGuard, strict-mode, and wireless
    artifact behavior, then restores the original committed blob and checks
@@ -62,7 +65,9 @@ sh ada/tests/run_native_syntax.sh
   position, hostap, and the five accepted modes;
 - gateway, host, and interface static routes;
 - plain and DNS-over-TLS Unbound configurations, ACLs, DNSSEC, multiple local
-  zones, and native loopback duplication avoidance;
+  zones, native loopback duplication avoidance, and a whole native document
+  with IPv6, AAAA data, a stub zone, remote control, and native-parser and
+  mode/include negative controls;
 - DHCP globals, leases, plain/shared subnets, per-subnet options, ranges, host
   reservations, and independent lease-field boundaries;
 - IKE globals, ESP/AH policies, selectors, IDs, secret-file PSKs including the
@@ -76,7 +81,7 @@ sh ada/tests/run_native_syntax.sh
   keepalives, and descriptions;
 - representative arbitrary sysctl knobs with native read-back validation.
 
-Final result: **33/33 cases**, **97/97 typed fields**, clean restoration.
+Final result: **37/37 cases**, **99/99 typed fields**, clean restoration.
 
 The runner rebuilds the production entry points and requires the installed
 CLI/daemon hashes to match that build. This prevents accidentally certifying a
@@ -183,6 +188,11 @@ The audit used production-path failing cases before each validator change:
   the pf and IKE syntax defects directly.
 4. The final matrix and both packaged runners pass, with no committed-config
   hash change and a clean audit.
+5. The Unbound native increment began with a failing `enabled but no
+   forwarders` model result, then added separate failing round-trip,
+   typed-conflict, malformed-mode, unmanaged-include, and triple-double-quote
+   cases before their fixes. Its focused suite, unchanged legacy Unbound and
+   TOML oracles, and the 37-case production matrix are green.
 
 ## Validation limits
 
@@ -190,6 +200,11 @@ The audit used production-path failing cases before each validator change:
   accepted by pf, bgpd, or iked. Their raw lines are gated by native parsers;
   the matrix covers each documented injection position and representative
   valid construct classes.
+- **Unbound native resources:** this increment covers a self-contained whole
+  document. `include:` is rejected until companion files are transactional;
+  other external filenames are passed to Unbound but are not yet hashed,
+  staged, or rolled back by omnid. Native parser acceptance is not a companion
+  resource attestation.
 - **Wireless hardware:** r1 has no physical radio. The audit verifies the
   exact `hostname.if` bytes, allowed modes against the native manual, and the
   existing netstart/artifact integration path. It does not claim a live WPA
@@ -206,7 +221,8 @@ Beyond the two new matrices, the audited build completed all of the following:
 | Gate | Result |
 |---|---|
 | Real `./install.sh` on r1 | Passed; committed config and control-token hashes preserved; clean audit |
-| r1 conformance battery | **23/23 suites**, `ALL-SUITES-GREEN` |
+| r1 conformance battery | **24/24 suites**, `ALL-SUITES-GREEN` |
+| Unbound native live apply | Disabled native candidate committed; stub-zone/AAAA artifact and `unbound-checkconf` verified; exact committed/artifact bytes restored and `audit --fix` clean |
 | Live integration | **399 PASS, 0 FAIL**, original committed hash restored |
 | Host differential suites | **13/13 passed** |
 | SPARK proof | **4,581 obligations, zero unproved**, 11 units, level 3, `-j16 --timeout=120` |

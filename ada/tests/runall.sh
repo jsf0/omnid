@@ -1,8 +1,8 @@
 #!/bin/sh
-#  runall.sh — all-Ada golden/conformance battery on r1 (23 suites)
+#  runall.sh — all-Ada golden/conformance battery on r1 (24 suites)
 T=$(cd "$(dirname "$0")" && pwd)
 FAIL=0
-for s in sys privsep store watcher sysctl resolver route unbound \
+for s in sys privsep store watcher sysctl resolver route unbound unbound_native \
          dhcpd iked bgpd wg iface pf registry native_syntax event toml txn rpc daemon cli controlsrv; do
   R=$(sh "$T/run_$s.sh" 2>&1 | grep -E "^(PASS|FAIL)")
   echo "$s: $R"

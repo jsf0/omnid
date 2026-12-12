@@ -139,6 +139,16 @@ package body Omnid.Unbound is
         & "edits are detected by" & ASCII.LF);
       US.Append (Acc, "# `omnid audit` and reverted with `omnid "
         & "audit --fix`." & ASCII.LF);
+      if U.Mode_Native then
+         US.Append (Acc, U.Native_Config);
+         if US.Length (U.Native_Config) > 0
+           and then US.Element
+             (U.Native_Config, US.Length (U.Native_Config)) /= ASCII.LF
+         then
+            US.Append (Acc, ASCII.LF);
+         end if;
+         return (Ok => True, Err => Acc);
+      end if;
       US.Append (Acc, "server:" & ASCII.LF);
       US.Append (Acc, ASCII.HT & "interface: 127.0.0.1" & ASCII.LF);
       for I in 1 .. Natural (Sv.Length (U.Listen)) loop

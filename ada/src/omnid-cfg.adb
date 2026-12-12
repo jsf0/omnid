@@ -531,6 +531,43 @@ package body Omnid.Cfg is
       return 0;
    end Hash_Pos;
 
+   function Unbound_Native_Include (S : String) return Boolean is
+      Pos : Natural := S'First;
+   begin
+      while Pos <= S'Last loop
+         declare
+            J : Natural := Pos;
+         begin
+            while J <= S'Last
+              and then (S (J) = ' ' or else S (J) = ASCII.HT)
+            loop
+               J := J + 1;
+            end loop;
+            if J <= S'Last and then S'Last - J + 1 >= 7
+              and then S (J .. J + 6) = "include"
+            then
+               declare
+                  K : Natural := J + 7;
+               begin
+                  while K <= S'Last
+                    and then (S (K) = ' ' or else S (K) = ASCII.HT)
+                  loop
+                     K := K + 1;
+                  end loop;
+                  if K <= S'Last and then S (K) = ':' then
+                     return True;
+                  end if;
+               end;
+            end if;
+         end;
+         while Pos <= S'Last and then S (Pos) /= ASCII.LF loop
+            Pos := Pos + 1;
+         end loop;
+         Pos := Pos + 1;
+      end loop;
+      return False;
+   end Unbound_Native_Include;
+
    function Selector_Err (S : String) return String is
    begin
       if S'Length = 0 or else S'Length > 64
@@ -1707,6 +1744,31 @@ package body Omnid.Cfg is
               Str_Vector.First (U.Listen);
             use type Str_Vector.Cursor;
          begin
+            if U.Mode_Native
+              and then (U.Dnssec or else U.Tls_Upstream
+                or else not Str_Vector.Is_Empty (U.Listen)
+                or else not Str_Vector.Is_Empty (U.Access_Nets)
+                or else not Str_Vector.Is_Empty (U.Forwarders)
+                or else not Rec_Maps.Is_Empty (U.Records))
+            then
+               return Errv
+                 ("unbound: native and typed configuration are "
+                  & "mutually exclusive");
+            end if;
+            if not U.Mode_Native
+              and then US.Length (U.Native_Config) > 0
+            then
+               return Errv ("unbound.config requires native mode");
+            end if;
+            if U.Mode_Native
+              and then Unbound_Native_Include
+                (US.To_String (U.Native_Config))
+            then
+               return Errv
+                 ("unbound.config: include is not supported until "
+                  & "companion resources are managed");
+            end if;
+            if not U.Mode_Native then
             if U.Enabled
               and then Str_Vector.Is_Empty (U.Forwarders)
             then
@@ -1812,6 +1874,7 @@ package body Omnid.Cfg is
                end;
                Rec_Maps.Next (CurM);
             end loop;
+            end if;
          end;
       end if;
 

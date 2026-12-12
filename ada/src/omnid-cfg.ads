@@ -103,6 +103,8 @@ package Omnid.Cfg is
    type Unbound_Section_T is record
       Present      : Boolean := False;
       Enabled      : Boolean := False;
+      Mode_Native  : Boolean := False;
+      Native_Config : Ada.Strings.Unbounded.Unbounded_String;
       Dnssec       : Boolean := False;
       Tls_Upstream : Boolean := False;
       Listen       : Str_Vector.Vector;

@@ -5,6 +5,24 @@ history carries the full detail.
 
 ## Unreleased — daemon reliability and recovery hardening (2026-12-10)
 
+### Unbound whole-document native mode (2026-12-11)
+
+- Add mutually exclusive typed and `mode = "native"` Unbound configuration.
+  Native mode carries a complete multiline `config`, retains the common
+  `enabled` service/resolver semantics, bypasses the typed forwarder
+  requirement, and rejects every typed-only field even when explicitly empty.
+- Render native documents after the standard artifact banner with final-newline
+  normalization, canonical TOML round-trip preservation (including triple
+  double quotes), and the existing `unbound-checkconf`, apply, verify, drift,
+  and rollback path. Reject `include:` until companion resources are managed;
+  document that other external filenames are not yet omnid-owned.
+- Add focused RED/GREEN conformance plus production valid, invalid, conflict,
+  and include cases. Verification: 99/99 typed fields, 37/37 native/model
+  cases, unchanged 41-line Unbound and 3033-line TOML legacy differentials,
+  and 24/24 r1 suites. A disabled native candidate also completed a real
+  commit, artifact/content verification, exact committed/artifact restoration,
+  and a clean `audit --fix` convergence on r1.
+
 ### Native syntax generation audit (2026-12-11)
 
 - Reject protected management rules with an empty network list, DHCP lease

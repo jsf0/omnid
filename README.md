@@ -149,6 +149,44 @@ omnid history
 # via `omnid load <stash>`
 ```
 
+### Unbound whole-document native mode
+
+The `[unbound]` example above uses the default **typed** mode. For native
+clauses outside that schema, set `mode = "native"` and put the complete
+Unbound document in `config`:
+
+```toml
+[unbound]
+enabled = true
+mode = "native"
+config = '''
+server:
+    interface: 127.0.0.1
+    do-ip6: yes
+    local-zone: "edge.lan." static
+    local-data: "printer.edge.lan. 86400 IN AAAA 2001:db8::50"
+
+stub-zone:
+    name: "internal.example."
+    stub-addr: 192.0.2.53
+'''
+```
+
+`enabled` keeps its normal service and box-resolver behavior. Native mode
+does not require typed forwarders, and typed-only fields (`listen`, `access`,
+`forwarders`, `dnssec`, `tls_upstream`, and `records`) are rejected even when
+explicitly empty. The native body follows omnid's generated-file banner and
+is normalized to a final newline; canonical TOML round-trips preserve it,
+including comments containing triple quotes. The production `check` path runs
+`unbound-checkconf` on the resulting artifact, and apply/verify/drift use the
+same artifact and service machinery as typed mode.
+
+This is currently the **self-contained document** increment. Native `include:`
+directives are rejected until companion files can be staged, hashed, and
+rolled back with the candidate. Other external filenames embedded in native
+text are passed to Unbound but are not yet managed by omnid; provision and
+back up those files separately.
+
 ## The guarantee
 
 A commit either lands verified (marker table live, pf enabled, wg

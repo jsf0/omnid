@@ -84,6 +84,10 @@ GROUPS = {
         "Unbound_Section_T.Forwarders",
         "Unbound_Section_T.Records",
     ],
+    "unbound_native": [
+        "Unbound_Section_T.Mode_Native",
+        "Unbound_Section_T.Native_Config",
+    ],
     "dhcpd": [
         "Config_T.Dhcpd",
         "Dhcpd_Section_T.Enabled",
@@ -454,6 +458,58 @@ tls_upstream = true
     )
 
     add(
+        "unbound-native-document",
+        r"""
+[unbound]
+enabled = false
+mode = "native"
+config = '''
+# Native clauses outside the typed schema.
+server:
+    interface: 127.0.0.1
+    do-ip6: yes
+    access-control: 127.0.0.0/8 allow
+    hide-identity: yes
+    hide-version: yes
+    local-zone: "edge.lan." static
+    local-data: "printer.edge.lan. 86400 IN AAAA 2001:db8::50"
+stub-zone:
+    name: "internal.example."
+    stub-addr: 192.0.2.53
+    stub-first: yes
+remote-control:
+    control-enable: no
+'''
+""",
+        ("unbound_native",),
+    )
+
+    add(
+        "unbound-native-typed-conflict",
+        r"""
+[unbound]
+enabled = false
+mode = "native"
+listen = []
+config = "server:"
+""",
+        expect="load_reject",
+        reject_contains="mutually exclusive",
+    )
+
+    add(
+        "unbound-native-include-reject",
+        r"""
+[unbound]
+enabled = false
+mode = "native"
+config = "include: /etc/unbound.conf"
+""",
+        expect="load_reject",
+        reject_contains="include is not supported",
+    )
+
+    add(
         "dhcpd-full",
         r"""
 [dhcpd]
@@ -768,6 +824,20 @@ persistent_keepalive = 1
 "kern.hostname" = "r1"
 """,
         ("sysctl",),
+    )
+
+    add(
+        "negative-unbound-native-reject",
+        r"""
+[unbound]
+enabled = false
+mode = "native"
+config = '''
+server:
+    definitely-invalid-omnid-directive: yes
+'''
+""",
+        expect="native_reject",
     )
 
     add(

@@ -399,7 +399,17 @@ routes -> pf -> dhcpd** (v0.4).
   the model check REQUIRES a tls-name on every forwarder when
   tls_upstream is set (the man page allows omitting the name — "any
   name is accepted" — which means NO certificate validation; omnid
-  is deliberately stricter). Same absent/false/
+  is deliberately stricter). Whole-document native mode (`mode = "native"`
+  plus a multiline `config`) is the first native-language coverage increment:
+  the parser rejects every typed-only field, including explicitly empty
+  fields and `[unbound.records]`, while `enabled` retains its service/resolver
+  semantics. The renderer emits the native body after the standard banner,
+  adds only a missing final newline, and preserves arbitrary triple-quote
+  sequences through canonical TOML round-trips. Validation, apply, verify,
+  drift, and rollback reuse the same artifact/service path as typed mode.
+  Native `include:` is rejected until companion resources can be staged and
+  versioned; other external filenames are native-document dependencies, not
+  yet omnid-managed resources. Same absent/false/
   removed semantics as dhcpd.
 - **BGP daemon** (`[bgpd]`, v0.10.0): the pf/dhcpd/unbound artifact
   pattern with one crucial difference — a config change on a RUNNING

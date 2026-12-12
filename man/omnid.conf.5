@@ -196,8 +196,8 @@ Validated by
 service changes apply through the privileged parent (dhcpd has no
 reload); an unchanged artifact never bounces the service.
 .Ss [unbound]
-The DNS forwarder:
-.Ic enabled ,
+The DNS forwarder has two mutually exclusive configuration modes.
+The default typed mode accepts
 .Ic listen
 (interface names; the loopback listener is always present),
 .Ic access
@@ -217,6 +217,45 @@ and
 .Ic records
 (static A records keyed by FQDN; the zone becomes a fully
 authoritative local-zone).
+.Pp
+Set
+.Ic mode = "native"
+and supply
+.Ic config
+as a TOML multiline string to manage a whole native Unbound document:
+.Bd -literal
+[unbound]
+enabled = true
+mode = "native"
+config = '''
+server:
+    interface: 127.0.0.1
+    do-ip6: yes
+stub-zone:
+    name: "internal.example."
+    stub-addr: 192.0.2.53
+\&'''
+.Ed
+.Ic enabled
+retains its usual service and box-resolver semantics.
+The typed-only fields above, including an explicitly empty
+.Ic listen
+or
+.Ic records
+table, are rejected in native mode; native mode does not require typed
+forwarders.
+The native body is emitted after the generated-artifact banner, normalized to
+a final newline, and validated by
+.Xr unbound-checkconf 1
+before commit.
+.Pp
+Native
+.Ic include
+directives are currently rejected because companion files are not yet staged
+and versioned with the candidate.
+Other external filenames in a native document are passed to Unbound verbatim
+and are not yet transactionally managed; operators must provision them
+separately.
 .Ss [bgpd]
 The BGP daemon:
 .Ic enabled ,

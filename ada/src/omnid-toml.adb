@@ -626,6 +626,20 @@ package body Omnid.Toml is
          Put_Line
            (B, "config = "
              & Render_Native_Value (US.To_String (U.Native_Config)));
+         if not Is_Empty (U.Native_Resources) then
+            Sep (B);
+            Put_Line (B, "[unbound.resources]");
+            declare
+               Rc : Cursor := First (U.Native_Resources);
+            begin
+               while Has_Element (Rc) loop
+                  Put_Line
+                    (B, Render_Key (Key (Rc)) & " = "
+                      & Render_Native_Value (Element (Rc)));
+                  Next (Rc);
+               end loop;
+            end;
+         end if;
          return;
       end if;
       Put_Str_Array (B, "listen", U.Listen);
@@ -3057,10 +3071,11 @@ package body Omnid.Toml is
         Struct_View
           (V,
            "enabled mode config listen access forwarders dnssec "
-           & "tls_upstream records",
+           & "tls_upstream records resources",
            "UnboundCfg");
-      Saw_Config : Boolean := False;
-      Saw_Typed  : Boolean := False;
+      Saw_Config    : Boolean := False;
+      Saw_Typed     : Boolean := False;
+      Saw_Resources : Boolean := False;
    begin
       U := (Present => True, Enabled => True, others => <>);
       for K in 1 .. Natural (Ent_Vecs.Length (T.Tbl)) loop
@@ -3117,6 +3132,21 @@ package body Omnid.Toml is
                      Ent_Vecs.Next (Cm);
                   end loop;
                end;
+            elsif Key = "resources" then
+               Saw_Resources := True;
+               declare
+                  M : constant Value_T := Need_Map_View (E.Ref.all);
+                  Cm : Ent_Vecs.Cursor := Ent_Vecs.First (M.Tbl);
+               begin
+                  while Ent_Vecs.Has_Element (Cm) loop
+                     Cfg.Rec_Maps.Insert
+                       (U.Native_Resources,
+                        US.To_String (Ent_Vecs.Element (Cm).Key),
+                        US.To_String
+                          (Need_Str (Ent_Vecs.Element (Cm).Ref.all)));
+                     Ent_Vecs.Next (Cm);
+                  end loop;
+               end;
             end if;
          end;
       end loop;
@@ -3129,7 +3159,7 @@ package body Omnid.Toml is
          if not Saw_Config then
             Fail_At (T.Pos, T.Len, "unbound native mode requires config");
          end if;
-      elsif Saw_Config then
+      elsif Saw_Config or else Saw_Resources then
          Fail_At (T.Pos, T.Len, "unbound config requires native mode");
       end if;
    end Map_Unbound_Section;

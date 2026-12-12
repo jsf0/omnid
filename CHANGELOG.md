@@ -5,6 +5,23 @@ history carries the full detail.
 
 ## Unreleased — daemon reliability and recovery hardening (2026-12-10)
 
+### Unbound managed include resources (2026-12-11)
+
+- Add `[unbound.resources]` and native
+  `include: {{resource:name}}` references, optionally quoted. Resource text is
+  expanded inline by the same `Cfg` function used by model checking and native
+  generation, so validation, the primary artifact hash, drift repair, and
+  rollback all cover the complete included content without external companion
+  writes.
+- Reject unknown references, unmanaged paths, nested includes, invalid names,
+  and typed-mode resource tables. Bound repeated-reference expansion at
+  15 MiB and preserve resources through canonical TOML round-trips.
+- Verification: 100/100 source-derived fields, 40/40 production native/model
+  cases, 24/24 r1 suites, unchanged legacy Unbound/TOML differentials, and a
+  17 MiB amplification rejection. A disabled two-resource candidate completed
+  a real commit with expanded stub/forward zones, no `include:` in the final
+  artifact, exact restoration, and a clean `audit --fix`.
+
 ### Unbound whole-document native mode (2026-12-11)
 
 - Add mutually exclusive typed and `mode = "native"` Unbound configuration.

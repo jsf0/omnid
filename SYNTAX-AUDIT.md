@@ -17,7 +17,7 @@ it can express. The resulting guarantee is deliberately precise:
    `ada/src/omnid-cfg.ads` and requires every non-`Present` component of the
    configuration records to appear in at least one case. Adding a future
    field without adding coverage makes the suite fail. The current inventory
-   is **99/99 fields**.
+   is **100/100 fields**.
 2. **Every file-backed adapter goes through the production path.** Cases run
    `omnid load` followed by `omnid check`, reaching the same registry and
    native validation calls used before a real commit. No test candidate is
@@ -25,9 +25,10 @@ it can express. The resulting guarantee is deliberately precise:
 3. **Documented raw construct classes have representative valid cases.** pf
    rules/tables/management; BGP sets, RTR/ASPA/ROA definitions, filter rules,
    and neighbor extras; IKE globals plus every accepted policy-extra
-   position; and an Unbound whole native document with IPv6, AAAA local data,
-   a stub zone, remote control, and comments are exercised. Raw text remains
-   an open-ended native-language surface, not a finite set of omnid-owned
+   position; and Unbound whole native documents with IPv6, AAAA local data,
+   stub/forward zones, remote control, comments, and two managed include
+   resources in quoted and unquoted forms are exercised. Raw text remains an
+   open-ended native-language surface, not a finite set of omnid-owned
    options.
 4. **Negative controls are mandatory.** Deliberately invalid pf, bgpd, iked,
    and native Unbound statements must pass omnid's lexical load stage and
@@ -66,7 +67,8 @@ sh ada/tests/run_native_syntax.sh
 - gateway, host, and interface static routes;
 - plain and DNS-over-TLS Unbound configurations, ACLs, DNSSEC, multiple local
   zones, native loopback duplication avoidance, and a whole native document
-  with IPv6, AAAA data, a stub zone, remote control, and native-parser and
+  with IPv6, AAAA data, a stub zone, remote control, managed include resources,
+  quoted references, unknown/nested/unmanaged include rejection, and
   mode/include negative controls;
 - DHCP globals, leases, plain/shared subnets, per-subnet options, ranges, host
   reservations, and independent lease-field boundaries;
@@ -81,7 +83,7 @@ sh ada/tests/run_native_syntax.sh
   keepalives, and descriptions;
 - representative arbitrary sysctl knobs with native read-back validation.
 
-Final result: **37/37 cases**, **99/99 typed fields**, clean restoration.
+Final result: **40/40 cases**, **100/100 typed fields**, clean restoration.
 
 The runner rebuilds the production entry points and requires the installed
 CLI/daemon hashes to match that build. This prevents accidentally certifying a
@@ -193,6 +195,11 @@ The audit used production-path failing cases before each validator change:
    typed-conflict, malformed-mode, unmanaged-include, and triple-double-quote
    cases before their fixes. Its focused suite, unchanged legacy Unbound and
    TOML oracles, and the 37-case production matrix are green.
+6. Managed includes began with the expected unmanaged-include rejection.
+   Subsequent RED cases required declared-name validation, typed-mode resource
+   rejection, and an expanded-size cap; seventeen 1 MiB expansions are now
+   rejected at the 15 MiB boundary. Unknown and nested references have
+   explicit fail-closed controls, and the production matrix reaches 40 cases.
 
 ## Validation limits
 
@@ -200,9 +207,11 @@ The audit used production-path failing cases before each validator change:
   accepted by pf, bgpd, or iked. Their raw lines are gated by native parsers;
   the matrix covers each documented injection position and representative
   valid construct classes.
-- **Unbound native resources:** this increment covers a self-contained whole
-  document. `include:` is rejected until companion files are transactional;
-  other external filenames are passed to Unbound but are not yet hashed,
+- **Unbound native resources:** managed `{{resource:name}}` includes are
+  inlined into the primary artifact and capped at 15 MiB; nested includes and
+  external include paths are deliberately outside this increment. Other
+  external filenames in native text (certificates, keys, zone files, trust
+  anchors, and similar paths) are passed to Unbound but are not yet hashed,
   staged, or rolled back by omnid. Native parser acceptance is not a companion
   resource attestation.
 - **Wireless hardware:** r1 has no physical radio. The audit verifies the
@@ -223,6 +232,7 @@ Beyond the two new matrices, the audited build completed all of the following:
 | Real `./install.sh` on r1 | Passed; committed config and control-token hashes preserved; clean audit |
 | r1 conformance battery | **24/24 suites**, `ALL-SUITES-GREEN` |
 | Unbound native live apply | Disabled native candidate committed; stub-zone/AAAA artifact and `unbound-checkconf` verified; exact committed/artifact bytes restored and `audit --fix` clean |
+| Unbound managed include live apply | Two-resource disabled candidate committed; quoted/unquoted expansion produced stub/forward zones with no `include:` left; native validation and exact restore passed |
 | Live integration | **399 PASS, 0 FAIL**, original committed hash restored |
 | Host differential suites | **13/13 passed** |
 | SPARK proof | **4,581 obligations, zero unproved**, 11 units, level 3, `-j16 --timeout=120` |

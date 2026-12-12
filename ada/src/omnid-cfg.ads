@@ -105,6 +105,7 @@ package Omnid.Cfg is
       Enabled      : Boolean := False;
       Mode_Native  : Boolean := False;
       Native_Config : Ada.Strings.Unbounded.Unbounded_String;
+      Native_Resources : Rec_Maps.Map;
       Dnssec       : Boolean := False;
       Tls_Upstream : Boolean := False;
       Listen       : Str_Vector.Vector;
@@ -325,6 +326,18 @@ package Omnid.Cfg is
       Ok  : Boolean;
       Err : Ada.Strings.Unbounded.Unbounded_String;
    end record;
+
+   type Text_Result_T is record
+      Ok   : Boolean;
+      Text : Ada.Strings.Unbounded.Unbounded_String;
+      Err  : Ada.Strings.Unbounded.Unbounded_String;
+   end record;
+
+   --  Expand native Unbound `include: {{resource:name}}` directives from
+   --  Unbound_Section_T.Native_Resources.  Both Check and the adapter call
+   --  this function so validation and generation cannot disagree.
+   function Expand_Unbound_Native
+     (U : Unbound_Section_T) return Text_Result_T;
 
    function Check (C : Config_T) return Check_Result_T;
 

@@ -181,11 +181,45 @@ including comments containing triple quotes. The production `check` path runs
 `unbound-checkconf` on the resulting artifact, and apply/verify/drift use the
 same artifact and service machinery as typed mode.
 
-This is currently the **self-contained document** increment. Native `include:`
-directives are rejected until companion files can be staged, hashed, and
-rolled back with the candidate. Other external filenames embedded in native
-text are passed to Unbound but are not yet managed by omnid; provision and
-back up those files separately.
+Managed include resources use `{{resource:name}}` in place of an external
+include path:
+
+```toml
+[unbound]
+enabled = true
+mode = "native"
+config = '''
+server:
+    interface: 127.0.0.1
+include: {{resource:stub-zones}}
+include: "{{resource:forward-zones}}"
+'''
+
+[unbound.resources]
+stub-zones = '''
+stub-zone:
+    name: "internal.example."
+    stub-addr: 192.0.2.53
+'''
+forward-zones = '''
+forward-zone:
+    name: "example."
+    forward-addr: 192.0.2.54
+'''
+```
+
+The resource content is expanded **inline** at each include position before
+validation and apply. The resulting primary `unbound.conf` contains no
+`include:` directive, so the existing artifact hash, drift repair, and rollback
+cover the complete expanded configuration without a new external-file write
+surface. Resource names are 1–64 alphanumeric, dot, underscore, or hyphen
+characters and must start alphanumeric. Unknown references, unmanaged include
+paths, invalid names, and nested includes are rejected. Expansion is capped at
+15 MiB to bound repeated-reference amplification.
+
+Other external filenames embedded in native text (certificates, keys, zone
+files, trust anchors, and similar paths) are still passed to Unbound but are
+not yet managed by omnid; provision and back up those files separately.
 
 ## The guarantee
 

@@ -407,9 +407,14 @@ routes -> pf -> dhcpd** (v0.4).
   adds only a missing final newline, and preserves arbitrary triple-quote
   sequences through canonical TOML round-trips. Validation, apply, verify,
   drift, and rollback reuse the same artifact/service path as typed mode.
-  Native `include:` is rejected until companion resources can be staged and
-  versioned; other external filenames are native-document dependencies, not
-  yet omnid-managed resources. Same absent/false/
+  Native `include: {{resource:name}}` (also accepted with the reference in
+  double quotes) expands text from `[unbound.resources]` inline at that exact
+  position. Unknown references, unmanaged paths, invalid names, and nested
+  includes fail during model checking; expansion is capped at 15 MiB. Because
+  validation and generation share this expansion, the primary artifact hash,
+  drift repair, and rollback cover the complete included content without any
+  new companion-file write surface. Other external filenames are native-
+  document dependencies, not yet omnid-managed resources. Same absent/false/
   removed semantics as dhcpd.
 - **BGP daemon** (`[bgpd]`, v0.10.0): the pf/dhcpd/unbound artifact
   pattern with one crucial difference — a config change on a RUNNING

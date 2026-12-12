@@ -531,42 +531,213 @@ package body Omnid.Cfg is
       return 0;
    end Hash_Pos;
 
+   function Unbound_Include_Colon (Line : String) return Natural is
+      J : Natural := Line'First;
+   begin
+      while J <= Line'Last
+        and then (Line (J) = ' ' or else Line (J) = ASCII.HT)
+      loop
+         J := J + 1;
+      end loop;
+      if J > Line'Last or else Line'Last - J + 1 < 7
+        or else Line (J .. J + 6) /= "include"
+      then
+         return 0;
+      end if;
+      J := J + 7;
+      while J <= Line'Last
+        and then (Line (J) = ' ' or else Line (J) = ASCII.HT)
+      loop
+         J := J + 1;
+      end loop;
+      if J <= Line'Last and then Line (J) = ':' then
+         return J;
+      end if;
+      return 0;
+   end Unbound_Include_Colon;
+
    function Unbound_Native_Include (S : String) return Boolean is
       Pos : Natural := S'First;
    begin
       while Pos <= S'Last loop
          declare
-            J : Natural := Pos;
+            E : Natural := Pos;
          begin
-            while J <= S'Last
-              and then (S (J) = ' ' or else S (J) = ASCII.HT)
-            loop
-               J := J + 1;
+            while E <= S'Last and then S (E) /= ASCII.LF loop
+               E := E + 1;
             end loop;
-            if J <= S'Last and then S'Last - J + 1 >= 7
-              and then S (J .. J + 6) = "include"
-            then
-               declare
-                  K : Natural := J + 7;
-               begin
-                  while K <= S'Last
-                    and then (S (K) = ' ' or else S (K) = ASCII.HT)
-                  loop
-                     K := K + 1;
-                  end loop;
-                  if K <= S'Last and then S (K) = ':' then
-                     return True;
-                  end if;
-               end;
+            if Unbound_Include_Colon (S (Pos .. E - 1)) > 0 then
+               return True;
             end if;
+            Pos := E + 1;
          end;
-         while Pos <= S'Last and then S (Pos) /= ASCII.LF loop
-            Pos := Pos + 1;
-         end loop;
-         Pos := Pos + 1;
       end loop;
       return False;
    end Unbound_Native_Include;
+
+   function Unbound_Resource_Name_Ok (S : String) return Boolean is
+   begin
+      if S'Length = 0 or else S'Length > 64
+        or else not Is_Alnum (S (S'First))
+      then
+         return False;
+      end if;
+      for C of S loop
+         if not Is_Alnum (C) and then C /= '.' and then C /= '_'
+           and then C /= '-'
+         then
+            return False;
+         end if;
+      end loop;
+      return True;
+   end Unbound_Resource_Name_Ok;
+
+   function Unbound_Managed_Name
+     (Line : String; Colon : Positive) return String
+   is
+      A : Natural := Colon + 1;
+      Z : Natural := Line'Last;
+   begin
+      while A <= Z and then (Line (A) = ' ' or else Line (A) = ASCII.HT)
+      loop
+         A := A + 1;
+      end loop;
+      if A > Z then
+         return "";
+      end if;
+      while Z > A
+        and then (Line (Z) = ' ' or else Line (Z) = ASCII.HT
+          or else Line (Z) = ASCII.CR)
+      loop
+         Z := Z - 1;
+      end loop;
+      if Z > A and then Line (A) = '"' and then Line (Z) = '"' then
+         A := A + 1;
+         Z := Z - 1;
+      end if;
+      if Z < A or else Z - A + 1 < 14
+        or else Line (A .. A + 10) /= "{{resource:"
+        or else Line (Z - 1 .. Z) /= "}}"
+      then
+         return "";
+      end if;
+      declare
+         Name : constant String := Line (A + 11 .. Z - 2);
+      begin
+         if not Unbound_Resource_Name_Ok (Name) then
+            return "";
+         end if;
+         return Name;
+      end;
+   end Unbound_Managed_Name;
+
+   function Expand_Unbound_Native
+     (U : Unbound_Section_T) return Text_Result_T
+   is
+      Src : constant String := US.To_String (U.Native_Config);
+      Pos : Natural := Src'First;
+      Acc : US.Unbounded_String;
+      Rc  : Rec_Maps.Cursor := Rec_Maps.First (U.Native_Resources);
+      use type Rec_Maps.Cursor;
+      --  Keep the banner and all verification reads below the separate
+      --  16 MiB artifact read cap, even at this expansion boundary.
+      Max_Expanded : constant Natural := 15 * 1024 * 1024;
+      Expansion_Overflow : exception;
+      procedure Append_Checked (S : String) is
+      begin
+         if S'Length > Max_Expanded - US.Length (Acc) then
+            raise Expansion_Overflow;
+         end if;
+         US.Append (Acc, S);
+      end Append_Checked;
+   begin
+      while Rc /= Rec_Maps.No_Element loop
+         declare
+            Name : constant String := Rec_Maps.Key (Rc);
+         begin
+            if not Unbound_Resource_Name_Ok (Name) then
+               return
+                 (Ok => False, Text => US.Null_Unbounded_String,
+                  Err => US.To_Unbounded_String
+                    ("unbound.resources: bad resource name " & Dq (Name)));
+            end if;
+            if Unbound_Native_Include (Rec_Maps.Element (Rc)) then
+               return
+                 (Ok => False, Text => US.Null_Unbounded_String,
+                  Err => US.To_Unbounded_String
+                    ("unbound.resources " & Dq (Name)
+                     & ": nested include is not supported"));
+            end if;
+         end;
+         Rec_Maps.Next (Rc);
+      end loop;
+      while Pos <= Src'Last loop
+         declare
+            E : Natural := Pos;
+         begin
+            while E <= Src'Last and then Src (E) /= ASCII.LF loop
+               E := E + 1;
+            end loop;
+            declare
+               Line  : constant String := Src (Pos .. E - 1);
+               Colon : constant Natural := Unbound_Include_Colon (Line);
+            begin
+               if Colon > 0 then
+                  declare
+                     Name : constant String :=
+                       Unbound_Managed_Name (Line, Colon);
+                  begin
+                     if Name'Length = 0 then
+                        return
+                          (Ok => False, Text => US.Null_Unbounded_String,
+                           Err => US.To_Unbounded_String
+                             ("unbound.config: include is not supported "
+                              & "unless it uses {{resource:name}}"));
+                     end if;
+                     if not Rec_Maps.Contains (U.Native_Resources, Name) then
+                        return
+                          (Ok => False, Text => US.Null_Unbounded_String,
+                           Err => US.To_Unbounded_String
+                             ("unbound.config: unknown managed resource "
+                              & Dq (Name)));
+                     end if;
+                     declare
+                        Content : constant String :=
+                          Rec_Maps.Element (U.Native_Resources, Name);
+                     begin
+                        if Unbound_Native_Include (Content) then
+                           return
+                             (Ok => False, Text => US.Null_Unbounded_String,
+                              Err => US.To_Unbounded_String
+                                ("unbound.resources " & Dq (Name)
+                                 & ": nested include is not supported"));
+                        end if;
+                        Append_Checked (Content);
+                        if Content'Length > 0
+                          and then Content (Content'Last) /= ASCII.LF
+                        then
+                           Append_Checked ((1 => ASCII.LF));
+                        end if;
+                     end;
+                  end;
+               else
+                  Append_Checked (Line);
+                  if E <= Src'Last then
+                     Append_Checked ((1 => ASCII.LF));
+                  end if;
+               end if;
+            end;
+            Pos := E + 1;
+         end;
+      end loop;
+      return (Ok => True, Text => Acc, Err => US.Null_Unbounded_String);
+   exception
+      when Expansion_Overflow =>
+         return
+           (Ok => False, Text => US.Null_Unbounded_String,
+            Err => US.To_Unbounded_String
+              ("expanded native Unbound config exceeds 15728640 bytes"));
+   end Expand_Unbound_Native;
 
    function Selector_Err (S : String) return String is
    begin
@@ -1756,17 +1927,19 @@ package body Omnid.Cfg is
                   & "mutually exclusive");
             end if;
             if not U.Mode_Native
-              and then US.Length (U.Native_Config) > 0
+              and then (US.Length (U.Native_Config) > 0
+                or else not Rec_Maps.Is_Empty (U.Native_Resources))
             then
                return Errv ("unbound.config requires native mode");
             end if;
-            if U.Mode_Native
-              and then Unbound_Native_Include
-                (US.To_String (U.Native_Config))
-            then
-               return Errv
-                 ("unbound.config: include is not supported until "
-                  & "companion resources are managed");
+            if U.Mode_Native then
+               declare
+                  X : constant Text_Result_T := Expand_Unbound_Native (U);
+               begin
+                  if not X.Ok then
+                     return Errv (US.To_String (X.Err));
+                  end if;
+               end;
             end if;
             if not U.Mode_Native then
             if U.Enabled

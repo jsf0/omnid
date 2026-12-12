@@ -231,6 +231,11 @@ config = '''
 server:
     interface: 127.0.0.1
     do-ip6: yes
+include: {{resource:stub-zones}}
+\&'''
+
+[unbound.resources]
+stub-zones = '''
 stub-zone:
     name: "internal.example."
     stub-addr: 192.0.2.53
@@ -249,10 +254,16 @@ a final newline, and validated by
 .Xr unbound-checkconf 1
 before commit.
 .Pp
-Native
+A native
 .Ic include
-directives are currently rejected because companion files are not yet staged
-and versioned with the candidate.
+directive must reference
+.Qq {{resource:name}} ,
+optionally enclosed in double quotes, with its text declared in
+.Ic [unbound.resources] .
+The resource is expanded inline before validation and apply, so artifact
+hashing, drift repair, and rollback include the complete content.
+Unknown references, unmanaged include paths, invalid names, and nested
+includes are rejected; expanded native text is limited to 15 MiB.
 Other external filenames in a native document are passed to Unbound verbatim
 and are not yet transactionally managed; operators must provision them
 separately.

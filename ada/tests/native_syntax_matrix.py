@@ -88,6 +88,9 @@ GROUPS = {
         "Unbound_Section_T.Mode_Native",
         "Unbound_Section_T.Native_Config",
     ],
+    "unbound_resources": [
+        "Unbound_Section_T.Native_Resources",
+    ],
     "dhcpd": [
         "Config_T.Dhcpd",
         "Dhcpd_Section_T.Enabled",
@@ -507,6 +510,66 @@ config = "include: /etc/unbound.conf"
 """,
         expect="load_reject",
         reject_contains="include is not supported",
+    )
+
+    add(
+        "unbound-native-managed-includes",
+        r"""
+[unbound]
+enabled = false
+mode = "native"
+config = '''
+server:
+    interface: 127.0.0.1
+    do-ip6: yes
+    access-control: 127.0.0.0/8 allow
+include: {{resource:stub-zones}}
+include: "{{resource:forward-zones}}"
+'''
+
+[unbound.resources]
+stub-zones = '''
+stub-zone:
+    name: "internal.example."
+    stub-addr: 192.0.2.53
+    stub-first: yes
+'''
+forward-zones = '''
+forward-zone:
+    name: "example."
+    forward-addr: 192.0.2.54
+    forward-first: yes
+'''
+""",
+        ("unbound_resources",),
+    )
+
+    add(
+        "unbound-native-unknown-resource",
+        r"""
+[unbound]
+enabled = false
+mode = "native"
+config = "include: {{resource:missing}}"
+""",
+        expect="load_reject",
+        reject_contains="unknown managed resource",
+    )
+
+    add(
+        "unbound-native-nested-resource",
+        r"""
+[unbound]
+enabled = false
+mode = "native"
+config = "include: {{resource:outer}}"
+
+[unbound.resources]
+outer = "include: {{resource:inner}}"
+inner = "server:"
+""",
+        expect="load_reject",
+        reject_contains="nested include is not supported",
     )
 
     add(

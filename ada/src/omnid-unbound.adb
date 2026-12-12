@@ -140,13 +140,20 @@ package body Omnid.Unbound is
       US.Append (Acc, "# `omnid audit` and reverted with `omnid "
         & "audit --fix`." & ASCII.LF);
       if U.Mode_Native then
-         US.Append (Acc, U.Native_Config);
-         if US.Length (U.Native_Config) > 0
-           and then US.Element
-             (U.Native_Config, US.Length (U.Native_Config)) /= ASCII.LF
-         then
-            US.Append (Acc, ASCII.LF);
-         end if;
+         declare
+            X : constant Cfg.Text_Result_T :=
+              Cfg.Expand_Unbound_Native (U);
+         begin
+            if not X.Ok then
+               return (Ok => False, Err => X.Err);
+            end if;
+            US.Append (Acc, X.Text);
+            if US.Length (X.Text) > 0
+              and then US.Element (X.Text, US.Length (X.Text)) /= ASCII.LF
+            then
+               US.Append (Acc, ASCII.LF);
+            end if;
+         end;
          return (Ok => True, Err => Acc);
       end if;
       US.Append (Acc, "server:" & ASCII.LF);

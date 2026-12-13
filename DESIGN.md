@@ -539,23 +539,37 @@ routes -> pf -> dhcpd** (v0.4).
   Canonical TOML preserves the native document through render/parse cycles,
   including embedded triple-double-quote sequences. Generation emits the
   standard banner followed by the native bytes and appends only a missing
-  final LF; no typed defaults or filters are inserted. Validation stages the
-  exact generated artifact and delegates syntax authority to `bgpd -n -f`.
-  This is deliberately the first self-contained subset, not a claim that the
-  whole bgpd language is managed.
-- Native lexical ownership guards reject `include`, `md5sig`, `ipsec`,
-  `socket`, and `dump` tokens outside comments and single/double-quoted
-  strings. Includes are unmanaged dependencies; authentication needs managed
-  secret and session semantics; dump/socket need output/control path policy.
-  Unquoted `$` macro references are likewise rejected with deferred-expansion
-  handling so expansion cannot synthesize a restricted keyword. Unquoted
-  backslash and backslash-newline handling follow bgpd's lexer, including
-  continued comments. Expansion-sentinel bytes `0x01` and `0x02` are rejected
-  everywhere, including comments and quoted strings, because bgpd discards them
-  before tokenization. Comments and quoted descriptive occurrences remain
-  legal. Inline ROA/ASPA and non-authenticated RTR are expressible; managed
-  includes, native secrets, custom paths, and macro expansion are future
-  increments.
+  final LF; outside managed include statements it copies raw source spans, so
+  escapes and comments are not lexer-normalized. No typed defaults or filters
+  are inserted. Validation stages the expanded generated artifact and
+  delegates syntax authority to `bgpd -n -f`. This is deliberately the first
+  self-contained subset, not a claim that the whole bgpd language is managed.
+- Native lexical ownership guards reject `md5sig`, `ipsec`, `socket`, and
+  `dump` tokens outside comments and single/double-quoted strings.
+  Authentication needs managed secret and session semantics; dump/socket need
+  output/control path policy. Unquoted `$` macro references are likewise
+  rejected with deferred-expansion handling so expansion cannot synthesize a
+  restricted keyword. Unquoted backslash and backslash-newline handling follow
+  bgpd's lexer, including continued comments. Expansion-sentinel bytes `0x01`
+  and `0x02` are rejected everywhere, including comments and quoted strings,
+  because bgpd discards them before tokenization. Comments and quoted
+  descriptive occurrences remain legal. Inline ROA/ASPA and non-authenticated
+  RTR are expressible; native secrets, custom paths, and macro expansion are
+  future increments.
+- **Managed BGP include resources** (`[bgpd.resources]`): a literal
+  statement-start `include "{{resource:name}}"` (single quotes also accepted)
+  is replaced inline by the named resource. Only that closed form is managed;
+  escaped/spliced or non-initial include tokens, unquoted references, external
+  paths, unknown names, nested includes, and invalid declared names fail
+  closed. Resource maps are native-mode-only, including explicitly empty
+  tables in typed mode. Repeated references are expanded, with a final LF
+  added to nonempty resource text when needed to separate the following
+  statement, and expansion is capped at 15 MiB to leave room below the
+  artifact read cap. `Cfg.Check` and `Bgpd.Generate` call the same expander,
+  and the expanded document passes the native lexical fence again. Primary
+  artifact hashes, resource-only stop/start convergence, staged validation,
+  drift repair, and rollback therefore cover the full included bytes without
+  introducing a new companion-file write surface.
 - Native lifecycle intentionally differs from typed SIGHUP convergence: any
   native artifact change and either typed/native transition use stop/start.
   This covers RTR/session changes without an established checked reload

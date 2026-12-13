@@ -5,6 +5,28 @@ history carries the full detail.
 
 ## Unreleased — daemon reliability and recovery hardening (2026-12-10)
 
+### BGP managed include resources (2026-12-12)
+
+- Add `[bgpd.resources]` and literal statement-start native
+  `include "{{resource:name}}"` directives (single quotes also accepted).
+  Model checking and generation share one inline expander, so staged `bgpd -n`
+  validation, the primary artifact hash, resource-only stop/start convergence,
+  drift repair, and rollback cover the complete included text without external
+  companion-file writes. Canonical TOML round-trips preserve resource content.
+- Preserve unrelated native source bytes exactly, including escapes and
+  backslash-LF comment splicing. Accept repeated references and supply a
+  missing resource-final LF between statements; cap expanded native text at
+  15 MiB. Reject unmanaged paths, malformed/non-initial or escaped include
+  directives, unknown references, nested includes, invalid names, and
+  typed-mode resource tables, including explicitly empty ones.
+- Verification: 104/104 source-derived fields, 65/65 production cases, 26/26
+  r1 suites (`ALL-SUITES-GREEN`), 13/13 host suites, and 4,581 SPARK
+  obligations with zero unproved. The real installer preserved clean
+  convergence. Two enabled loopback/high-port resource variants passed
+  `bgpd -n`, the resource-only change replaced the bgpd PID set, deliberate
+  tampering produced running plus bgpd drift, `audit --fix` restored exact
+  bytes, and the original committed/artifact/token/process state was restored.
+
 ### BGP whole-document native mode (2026-12-12)
 
 - Add `[bgpd] mode = "native"` with a nonempty `config` carrying the complete
@@ -14,15 +36,15 @@ history carries the full detail.
   round-trips (including triple-double-quote content), emit the normal banner
   plus only a missing final LF, and gate staged bytes with `bgpd -n -f`.
 - Label this as the first self-contained BGP native subset, not full
-  `bgpd.conf(5)` coverage. Reject native `include`, `md5sig`, `ipsec`,
-  `socket`, and `dump` tokens plus unquoted `$` macro references outside
-  comments/quoted strings; expansion-sentinel bytes `0x01` and `0x02` are
-  rejected everywhere because bgpd discards them before tokenization.
-  Managed includes, secrets/session handling, custom
-  output/control paths, and macro expansion remain deferred. Native artifact
-  changes and typed/native transitions use stop/start; unchanged native
-  content does not restart, and typed-to-typed SIGHUP/MD5 behavior is
-  unchanged.
+  `bgpd.conf(5)` coverage. Reject native `md5sig`, `ipsec`, `socket`, and
+  `dump` tokens plus unmanaged `include` directives and unquoted `$` macro
+  references outside comments/quoted strings; expansion-sentinel bytes `0x01`
+  and `0x02` are rejected everywhere because bgpd discards them before
+  tokenization. Managed inline resources are described above; unmanaged
+  external includes, secrets/session handling, custom output/control paths,
+  and macro expansion remain deferred. Native artifact changes and
+  typed/native transitions use stop/start; unchanged native content does not
+  restart, and typed-to-typed SIGHUP/MD5 behavior is unchanged.
 - Verification evidence: 103/103 source-derived fields, 59/59 production
   cases, 26/26 r1 suites (`ALL-SUITES-GREEN`), the focused native suite, and
   unchanged 77-line bgpd, 3033-line TOML, 31-line registry, and 928-line

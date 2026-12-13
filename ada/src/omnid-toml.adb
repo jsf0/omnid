@@ -684,6 +684,21 @@ package body Omnid.Toml is
          Put_Line
            (B, "config = "
              & Render_Native_Value (US.To_String (G.Native_Config)));
+         if not Cfg.Rec_Maps.Is_Empty (G.Native_Resources) then
+            Sep (B);
+            Put_Line (B, "[bgpd.resources]");
+            declare
+               Rc : Cfg.Rec_Maps.Cursor :=
+                 Cfg.Rec_Maps.First (G.Native_Resources);
+            begin
+               while Cfg.Rec_Maps.Has_Element (Rc) loop
+                  Put_Line
+                    (B, Render_Key (Cfg.Rec_Maps.Key (Rc)) & " = "
+                      & Render_Native_Value (Cfg.Rec_Maps.Element (Rc)));
+                  Cfg.Rec_Maps.Next (Rc);
+               end loop;
+            end;
+         end if;
          return;
       end if;
       Put_Str_Field
@@ -3290,12 +3305,13 @@ package body Omnid.Toml is
         Struct_View
           (V,
            "enabled router_id local_as fib_update neighbors "
-           & "networks policy mode config",
+           & "networks policy mode config resources",
            "BgpdCfg");
       Saw_Rid   : Boolean := False;
       Saw_As    : Boolean := False;
       Saw_Config : Boolean := False;
       Saw_Typed : Boolean := False;
+      Saw_Resources : Boolean := False;
    begin
       --  serde defaults: enabled = true, fib_update = true
       B := (Present => True, Enabled => True, Fib_Update => True,
@@ -3315,6 +3331,8 @@ package body Omnid.Toml is
                Saw_Typed := True;
             elsif Key = "config" then
                Saw_Config := True;
+            elsif Key = "resources" then
+               Saw_Resources := True;
             elsif Key = "mode" then
                declare
                   M : constant String := US.To_String (Need_Str (E.Ref.all));
@@ -3341,7 +3359,7 @@ package body Omnid.Toml is
          if not Saw_Config then
             Fail_At (T.Pos, T.Len, "bgpd native mode requires config");
          end if;
-      elsif Saw_Config then
+      elsif Saw_Config or else Saw_Resources then
          Fail_At (T.Pos, T.Len, "bgpd config requires native mode");
       end if;
       for K in 1 .. Natural (Ent_Vecs.Length (T.Tbl)) loop
@@ -3353,6 +3371,20 @@ package body Omnid.Toml is
                B.Enabled := Need_Bool (E.Ref.all);
             elsif Key = "config" then
                B.Native_Config := Need_Str (E.Ref.all);
+            elsif Key = "resources" then
+               declare
+                  M : constant Value_T := Need_Map_View (E.Ref.all);
+                  Cm : Ent_Vecs.Cursor := Ent_Vecs.First (M.Tbl);
+               begin
+                  while Ent_Vecs.Has_Element (Cm) loop
+                     Cfg.Rec_Maps.Insert
+                       (B.Native_Resources,
+                        US.To_String (Ent_Vecs.Element (Cm).Key),
+                        US.To_String
+                          (Need_Str (Ent_Vecs.Element (Cm).Ref.all)));
+                     Ent_Vecs.Next (Cm);
+                  end loop;
+               end;
             elsif Key = "router_id" then
                Saw_Rid := True;
                B.Router_Id := Need_Str (E.Ref.all);

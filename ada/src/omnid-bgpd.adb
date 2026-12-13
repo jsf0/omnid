@@ -378,13 +378,20 @@ package body Omnid.Bgpd is
                return (Ok => False, Err => N.Err);
             end if;
          end;
-         US.Append (Acc, B.Native_Config);
-         if US.Length (B.Native_Config) > 0
-           and then US.Element
-             (B.Native_Config, US.Length (B.Native_Config)) /= ASCII.LF
-         then
-            US.Append (Acc, ASCII.LF);
-         end if;
+         declare
+            X : constant Cfg.Text_Result_T := Cfg.Expand_Bgpd_Native (B);
+         begin
+            if not X.Ok then
+               return (Ok => False, Err => X.Err);
+            end if;
+            US.Append (Acc, X.Text);
+            if US.Length (X.Text) > 0
+              and then US.Element
+                (X.Text, US.Length (X.Text)) /= ASCII.LF
+            then
+               US.Append (Acc, ASCII.LF);
+            end if;
+         end;
          return (Ok => True, Err => Acc);
       end if;
       --  v0.11: operator defines first (bgpd.conf(5) section

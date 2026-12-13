@@ -153,6 +153,9 @@ GROUPS = {
         "Bgpd_Section_T.Mode_Native",
         "Bgpd_Section_T.Native_Config",
     ],
+    "bgpd_resources": [
+        "Bgpd_Section_T.Native_Resources",
+    ],
     "wireguard": [
         "Config_T.Wireguard",
         "Wg_Section_T.Private_Key",
@@ -922,6 +925,89 @@ allow to any prefix 192.0.2.0/24
     )
 
     add(
+        "bgpd-native-managed-resource",
+        r"""
+[bgpd]
+enabled = false
+mode = "native"
+config = '''
+AS 65010
+router-id 192.0.2.1
+fib-update no
+include "{{resource:neighbors}}"
+network 192.0.2.0/24
+allow from 203.0.113.10
+allow to any prefix 192.0.2.0/24
+'''
+
+[bgpd.resources]
+neighbors = '''
+neighbor 203.0.113.10 {
+    descr "managed native resource"
+    remote-as 65020
+}
+'''
+        """,
+        ("bgpd_resources",),
+    )
+
+    add(
+        "bgpd-native-unknown-resource-load-reject",
+        r"""
+[bgpd]
+enabled = false
+mode = "native"
+config = 'include "{{resource:missing}}"'
+        """,
+        expect="load_reject",
+        reject_contains="unknown managed resource",
+    )
+
+    add(
+        "bgpd-native-nested-resource-load-reject",
+        r"""
+[bgpd]
+enabled = false
+mode = "native"
+config = 'include "{{resource:outer}}"'
+
+[bgpd.resources]
+outer = 'include "{{resource:inner}}"'
+inner = "AS 65020"
+        """,
+        expect="load_reject",
+        reject_contains="nested include is not supported",
+    )
+
+    add(
+        "bgpd-native-bad-resource-name-load-reject",
+        r"""
+[bgpd]
+enabled = false
+mode = "native"
+config = "AS 65010"
+
+[bgpd.resources]
+"bad name" = "AS 65020"
+        """,
+        expect="load_reject",
+        reject_contains="bad resource name",
+    )
+
+    add(
+        "bgpd-typed-resources-load-reject",
+        r"""
+[bgpd]
+enabled = false
+
+[bgpd.resources]
+peer = "AS 65020"
+        """,
+        expect="load_reject",
+        reject_contains="requires native mode",
+    )
+
+    add(
         "bgpd-native-typed-conflict",
         r"""
 [bgpd]
@@ -1148,6 +1234,23 @@ config = '''
 AS 65010
 this is definitely not valid native bgpd syntax
 '''
+""",
+        expect="native_reject",
+    )
+
+    add(
+        "negative-bgpd-native-resource-reject",
+        r"""
+[bgpd]
+enabled = false
+mode = "native"
+config = '''
+AS 65010
+include "{{resource:bad}}"
+'''
+
+[bgpd.resources]
+bad = "this is definitely not valid native bgpd syntax"
 """,
         expect="native_reject",
     )

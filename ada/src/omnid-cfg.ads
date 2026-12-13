@@ -240,6 +240,7 @@ package Omnid.Cfg is
       Enabled       : Boolean := False;
       Mode_Native   : Boolean := False;
       Native_Config : Ada.Strings.Unbounded.Unbounded_String;
+      Native_Resources : Rec_Maps.Map;
       Router_Id     : Ada.Strings.Unbounded.Unbounded_String;
       Local_As      : Interfaces.Unsigned_32 := 0;
       Fib_Update    : Boolean := False;
@@ -352,6 +353,13 @@ package Omnid.Cfg is
    --  default above uses /var/unbound/etc; Validate supplies its staging root.
    function Expand_Unbound_Native_At
      (U : Unbound_Section_T; File_Root : String) return Text_Result_T;
+
+   --  Expand native bgpd `include "{{resource:name}}"` directives from
+   --  Bgpd_Section_T.Native_Resources.  Both Check and the adapter call
+   --  this function so validation and generation cannot disagree.  The
+   --  expanded text is re-checked with Check_Bgpd_Native_Document, so
+   --  resource content passes the same lexical fence.
+   function Expand_Bgpd_Native (B : Bgpd_Section_T) return Text_Result_T;
 
    function Check (C : Config_T) return Check_Result_T;
 

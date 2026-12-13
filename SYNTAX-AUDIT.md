@@ -3,8 +3,8 @@
 - **Audit date:** 2026-12-11; Unbound managed-file and BGP native
   follow-up evidence dated 2026-12-12
 - **Audited base:** `d138451` on `fix/security-audit-v2`, plus the native
-  Unbound whole-document, managed-resource, and BGP native follow-up
-  increments
+  Unbound whole-document, managed-resource, BGP native, and BGP
+  managed-resource follow-up increments
 - **Target:** dedicated r1 lab, OpenBSD 8.0, GNAT 16.1
 - **Native validators exercised:** pf, dhcpd, unbound-checkconf, OpenBGPD 9.3,
   and OpenIKED 7.4. Command-side checks additionally used `ifconfig`, `route`,
@@ -19,7 +19,7 @@ it can express. The resulting guarantee is deliberately precise:
    `ada/src/omnid-cfg.ads` and requires every non-`Present` component of the
    configuration records to appear in at least one case. Adding a future
    field without adding coverage makes the suite fail. The current inventory
-   is **103/103 fields**.
+   is **104/104 fields**.
 2. **Every file-backed adapter goes through the production path.** Cases run
    `omnid load` followed by `omnid check`, reaching the same registry and
    native validation calls used before a real commit. No test candidate is
@@ -27,8 +27,9 @@ it can express. The resulting guarantee is deliberately precise:
 3. **Documented raw construct classes have representative valid cases.** pf
    rules/tables/management; BGP sets, RTR/ASPA/ROA definitions, filter rules,
    neighbor extras, and a native document with restricted words confined to
-   comments/quoted descriptions; IKE globals plus every accepted policy-extra
-   position; and Unbound whole native documents with IPv6, AAAA local data,
+   comments/quoted descriptions plus an inline managed neighbor resource; IKE
+   globals plus every accepted policy-extra position; and Unbound whole native
+   documents with IPv6, AAAA local data,
    stub/forward zones, remote control, comments, two managed include
    resources in quoted and unquoted forms, and a managed external zone file
    are exercised. Raw text remains an open-ended native-language surface, not
@@ -86,23 +87,27 @@ sh ada/tests/run_native_syntax.sh
   prefix/AS/origin/ROA/ASPA sets, RTR, and filters;
 - BGP whole-document native generation with restricted words in comments and
   quoted descriptions, typed/native conflicts, missing native `config`,
-  `config` without native mode, rejection of `include`, `md5sig`, `ipsec`,
-  `socket`, and `dump`, and native-parser rejection of invalid native text;
+  `config` without native mode, managed include resources, unknown/nested/
+  invalid-name and typed-mode resource rejection, rejection of unmanaged
+  `include`, `md5sig`, `ipsec`, `socket`, and `dump`, and native-parser
+  rejection of invalid native text in both the primary document and a resource;
 - WireGuard embedded and secret-file private keys and PSKs, strict mode,
   listen ports, multiple peers, allowed IPs, literal/hostname endpoints,
   keepalives, and descriptions;
 - representative arbitrary sysctl knobs with native read-back validation.
 
-Final result: **59/59 cases**, **103/103 source-derived fields**, clean
-restoration. The two new fields are the BGP native mode and document; the
-focused BGP native suite additionally covers canonical triple-double-quote
+Final result: **65/65 cases**, **104/104 source-derived fields**, clean
+restoration. The managed-resource increment adds the 104th field; the focused
+BGP native suite additionally covers canonical triple-double-quote
 round-trips, exact rendering/final-LF behavior, explicit empty/default typed
 conflicts, unknown modes, restricted tokens in model and generation paths,
 staged validation, native/typed restart transitions, unchanged-content
-convergence, and artifact drift repair. Independent review drove additional
-escape, macro, expansion-sentinel, trailing-quote, and positional-compatibility
-regressions; the final read-only release review passed with no security or
-logic findings.
+convergence, repeated/single-quoted includes, resource-only restarts, nested
+and malformed resource rejection, raw-source preservation, expansion limits,
+and artifact drift repair. Independent review of the original native-document
+slice drove additional escape, macro, expansion-sentinel, trailing-quote, and
+positional-compatibility regressions; its final read-only release review
+passed with no security or logic findings.
 
 The runner rebuilds the production entry points and requires the installed
 CLI/daemon hashes to match that build. This prevents accidentally certifying a
@@ -238,6 +243,14 @@ The audit used production-path failing cases before each validator change:
    part of the documented first-slice contract, with quoted/comment
    occurrences allowed. Final independent read-only release review passed
    with no security or logic findings.
+9. BGP managed resources began RED on r1: a valid include was left unexpanded
+   and all unmanaged-include generation controls failed until `Bgpd.Generate`
+   used the shared expander. A second RED proved that lexer-based reconstruction
+   changed unrelated escaped/comment bytes; raw-span splicing restored exact
+   preservation. The focused suite now covers repeated and single-quoted
+   references, missing resource-final LFs, canonical resource round-trips,
+   malformed/unknown/nested/restricted/macro content, typed-mode tables,
+   resource-only restarts, and expansion-cap rejection in model and generation.
 
 ## Validation limits
 
@@ -246,13 +259,17 @@ The audit used production-path failing cases before each validator change:
   the matrix covers each documented injection position and representative
   valid construct classes.
 - **BGP native subset:** `mode = "native"` carries a complete document but is
-  not whole-`bgpd.conf(5)` support. `include`, `md5sig`, `ipsec`, `socket`,
-  and `dump` tokens outside comments/quoted strings are rejected until
-  includes, secret/session handling, and output/control paths are managed.
-  Unquoted `$` macro references are rejected because expansion is deferred;
-  expansion-sentinel bytes `0x01` and `0x02` are rejected everywhere because
-  bgpd discards them before tokenization. Other quoted/comment occurrences
-  are allowed. Inline ROA/ASPA and
+  not whole-`bgpd.conf(5)` support. Literal statement-start
+  `include "{{resource:name}}"` directives (single quotes also accepted) are
+  inlined from `[bgpd.resources]`; unknown, nested, malformed/non-initial,
+  escaped, and unmanaged includes are rejected. Expanded text is capped at
+  15 MiB and participates in the primary artifact hash and rollback. Native
+  `md5sig`, `ipsec`, `socket`, and `dump` tokens outside comments/quoted
+  strings remain rejected until secret/session handling and output/control
+  paths are managed. Unquoted `$` macro references are rejected because
+  expansion is deferred; expansion-sentinel bytes `0x01` and `0x02` are
+  rejected everywhere because bgpd discards them before tokenization. Other
+  quoted/comment occurrences are allowed. Inline ROA/ASPA and
   non-authenticated RTR remain expressible. `bgpd -n -f` is the staged syntax
   authority, not a hermetic check or a proof of policy/runtime behavior.
   RTR caches/sessions, rpki-client output, isakmpd state, MRT output, and
@@ -288,6 +305,7 @@ Beyond the two new matrices, the audited build completed all of the following:
 | Unbound managed include live apply | Two-resource disabled candidate committed; quoted/unquoted expansion produced stub/forward zones with no `include:` left; native validation and exact restore passed |
 | Unbound managed external-file live apply | Zone file published root:wheel `0644`; file-aware state hash differed from the file-blind hash; deliberate tampering caused running and Unbound drift; `audit --fix` repaired it; exact restore removed both managed copies |
 | BGP native focused suite | Parser/model guards, canonical TOML preservation, exact renderer/staged-validation bytes, restricted-token controls, typed/native restart transitions, unchanged native convergence, and drift repair passed |
+| BGP managed-resource live apply | Two enabled loopback/high-port variants expanded inline and passed `bgpd -n`; the resource-only commit replaced the bgpd PID set; deliberate tampering produced running+bgpd drift; `audit --fix` restored exact bytes; committed/artifact/token/PID baselines were restored |
 | BGP native live apply | Enabled native commit used `AS 65001`, `router-id 127.0.0.1`, `fib-update no`, and `listen 127.0.0.1 port 11790`; a comment-only second commit replaced the bgpd PID set; deliberate artifact tampering produced running+bgpd drift; `audit --fix` restored exact bytes and `live == committed`; exact baseline/process/artifact restoration finished clean |
 | Legacy differential parity | **77-line bgpd**, **3033-line TOML**, **31-line registry**, and **928-line transaction** outputs unchanged |
 | Live integration | **399 PASS, 0 FAIL**, original committed hash restored |

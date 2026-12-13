@@ -269,6 +269,15 @@ AS 65001
 router-id 127.0.0.1
 fib-update no
 listen on 127.0.0.1 port 11790
+include "{{resource:neighbors}}"
+'''
+
+[bgpd.resources]
+neighbors = '''
+neighbor 203.0.113.10 {
+    descr "managed peer"
+    remote-as 65020
+}
 '''
 ```
 
@@ -280,29 +289,39 @@ mode and unknown modes fail at load. The native document is complete: omnid
 does not add the typed globals, neighbors, networks, or generated default
 filters.
 
-The artifact is the normal generated-file banner followed by the native bytes;
-the only normalization is one final LF when it is missing. Canonical TOML
-round-trips preserve the native text, including embedded triple-double-quote
-content. The production `check` path stages those exact bytes and uses
-`bgpd -n -f <artifact>` as the syntax authority. Native parser acceptance is
-not a policy-intent or runtime-dependency proof.
+The artifact is the normal generated-file banner followed by the native bytes.
+Outside managed include statements, source bytes are preserved exactly; the only
+other normalization is one final LF when it is missing. Canonical TOML
+round-trips preserve the native document and resource map, including embedded
+triple-double-quote content. The production `check` path stages the expanded
+artifact and uses `bgpd -n -f <artifact>` as the syntax authority. Native parser
+acceptance is not a policy-intent or runtime-dependency proof.
+
+A literal statement-start `include "{{resource:name}}"` (single quotes are also
+accepted) inline-expands text from `[bgpd.resources]`. Unknown references,
+unmanaged include paths, malformed or non-initial include directives, invalid
+names, and nested includes fail at load. Repeated references are allowed, a
+missing resource-final LF is supplied between statements, and total expanded
+native text is capped at 15 MiB. Because model checking and generation share the
+expander, validation, the primary artifact hash, resource-only stop/start
+convergence, drift repair, and rollback all cover the complete included content
+without adding companion-file writes.
 
 This is the **first self-contained BGP native subset**, not support for the
 whole `bgpd.conf(5)` language:
 
-- Native `include`, `md5sig`, `ipsec`, `socket`, and `dump` tokens outside
-  comments and quoted strings are rejected. Includes would be unmanaged
-  dependencies; native authentication needs managed secret/session handling;
-  dump and socket directives need output/control path policy. Unquoted `$`
-  macro references are rejected as well because expansion is deferred, so a
-  macro cannot synthesize a restricted keyword. Occurrences in comments and
-  single- or double-quoted descriptive text remain allowed. Unquoted
-  backslash handling and backslash-newline splicing follow bgpd's lexer,
-  including backslash-continued comments. Native bytes `0x01` and `0x02` are
-  rejected everywhere, including comments and quoted strings, because bgpd
+- Native `md5sig`, `ipsec`, `socket`, and `dump` tokens outside comments and
+  quoted strings are rejected. Native authentication needs managed
+  secret/session handling; dump and socket directives need output/control path
+  policy. Unquoted `$` macro references are rejected as well because expansion
+  is deferred, so a macro cannot synthesize a restricted keyword. Occurrences
+  in comments and single- or double-quoted descriptive text remain allowed.
+  Unquoted backslash handling and backslash-newline splicing follow bgpd's
+  lexer, including backslash-continued comments. Native bytes `0x01` and `0x02`
+  are rejected everywhere, including comments and quoted strings, because bgpd
   discards these expansion sentinels before tokenization.
 - Inline ROA/ASPA and non-authenticated RTR statements are expressible.
-  Managed includes, native secrets, custom output/control paths, and macro
+  Unmanaged includes, native secrets, custom output/control paths, and macro
   expansion are deferred.
 - A changed native artifact, including a comment-only change, and either
   typed/native transition use stop/start. Transitioning away from typed mode

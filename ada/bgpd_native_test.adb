@@ -360,6 +360,30 @@ procedure Bgpd_Native_Test is
      & Native_Doc
      & "'''" & LF;
 
+   Native_Include_Doc : constant String :=
+     "AS 65010" & LF
+     & "include ""{{resource:peer}}""" & LF
+     & "fib-update no" & LF;
+
+   Native_Include_Resource : constant String :=
+     "# """""" and include are comment text in a resource" & LF
+     & "neighbor 203.0.113.10 {" & LF
+     & "    descr ""managed peer""" & LF
+     & "    remote-as 65020" & LF
+     & "}" & LF;
+
+   Include_Input : constant String :=
+     "[bgpd]" & LF
+     & "enabled = false" & LF
+     & "mode = ""native""" & LF
+     & "config = '''" & LF
+     & Native_Include_Doc
+     & "'''" & LF
+     & "[bgpd.resources]" & LF
+     & "peer = '''" & LF
+     & Native_Include_Resource
+     & "'''" & LF;
+
 begin
    declare
       P : constant Omnid.Toml.Parse_Result_T := Omnid.Toml.Parse (Input);
@@ -421,11 +445,102 @@ begin
    end;
 
    declare
+      P : constant Omnid.Toml.Parse_Result_T :=
+        Omnid.Toml.Parse (Include_Input);
+   begin
+      if not P.Ok then
+         Fail ("managed include parse: " & US.To_String (P.Err));
+      else
+         declare
+            V : constant Cfg.Check_Result_T := Cfg.Check (P.Conf);
+            G : constant Bg.Str_Result := Bg.Generate (P.Conf);
+            Want : constant String :=
+              Banner & "AS 65010" & LF & Native_Include_Resource
+              & "fib-update no" & LF;
+         begin
+            if not V.Ok then
+               Fail ("managed include model check: " & US.To_String (V.Err));
+            end if;
+            if not G.Ok then
+               Fail ("managed include generation: " & US.To_String (G.Err));
+            elsif US.To_String (G.Err) /= Want then
+               Fail ("managed include was not expanded to exact inline bytes");
+            end if;
+            declare
+               R : constant String := Omnid.Toml.Render (P.Conf);
+               Q : constant Omnid.Toml.Parse_Result_T := Omnid.Toml.Parse (R);
+            begin
+               if not Q.Ok then
+                  Fail ("managed include canonical reparse: "
+                        & US.To_String (Q.Err));
+               elsif not Cfg.Rec_Maps.Contains
+                 (Q.Conf.Bgpd.Native_Resources, "peer")
+               then
+                  Fail ("managed include resource did not survive TOML round-trip");
+               else
+                  declare
+                     Got : constant Bg.Str_Result := Bg.Generate (Q.Conf);
+                  begin
+                     if not Got.Ok or else Got.Err /= G.Err then
+                        Fail ("managed include changed during canonical round-trip");
+                     end if;
+                  end;
+               end if;
+            end;
+         end;
+      end if;
+   end;
+
+   declare
       C : constant Cfg.Config_T := Native_Config (False, "AS 65010");
       G : constant Bg.Str_Result := Bg.Generate (C);
    begin
       if not G.Ok or else US.To_String (G.Err) /= Banner & "AS 65010" & LF then
          Fail ("native generation did not add exactly one missing final LF");
+      end if;
+   end;
+
+   declare
+      Doc : constant String :=
+        "include ""{{resource:network}}""" & LF
+        & "include '{{resource:network}}'";
+      Resource : constant String := "network 192.0.2.0/24";
+      C : Cfg.Config_T := Native_Config (False, Doc);
+   begin
+      Cfg.Rec_Maps.Insert (C.Bgpd.Native_Resources, "network", Resource);
+      declare
+         V : constant Cfg.Check_Result_T := Cfg.Check (C);
+         G : constant Bg.Str_Result := Bg.Generate (C);
+      begin
+         if not V.Ok then
+            Fail ("repeated managed include model check: "
+                  & US.To_String (V.Err));
+         end if;
+         if not G.Ok then
+            Fail ("repeated managed include generation: "
+                  & US.To_String (G.Err));
+         elsif US.To_String (G.Err) /=
+           Banner & Resource & LF & Resource & LF
+         then
+            Fail ("repeated include or missing-resource-LF expansion differs");
+         end if;
+      end;
+   end;
+
+   declare
+      Doc : constant String :=
+        "AS 65010" & LF
+        & "# a spliced comment \" & LF
+        & "continues here" & LF
+        & "descr foo\bar" & LF
+        & "descr 'single\quote'" & LF;
+      C : constant Cfg.Config_T := Native_Config (False, Doc);
+      G : constant Bg.Str_Result := Bg.Generate (C);
+   begin
+      if not G.Ok then
+         Fail ("escaped native document generation: " & US.To_String (G.Err));
+      elsif US.To_String (G.Err) /= Banner & Doc then
+         Fail ("native bytes changed without a managed include");
       end if;
    end;
 
@@ -578,6 +693,76 @@ begin
       & "router_id = ""192.0.2.1""" & LF & "local_as = 65010" & LF,
       "mode must be");
 
+   Expect_Reject
+     ("unmanaged bgpd include path",
+      "[bgpd]" & LF & "mode = ""native""" & LF
+      & "config = '''" & LF
+      & "include ""/etc/bgpd.extra""" & LF
+      & "'''" & LF,
+      "include is not supported");
+   Expect_Reject
+     ("unquoted bgpd resource reference",
+      "[bgpd]" & LF & "mode = ""native""" & LF
+      & "config = ""include {{resource:peer}}""" & LF
+      & "[bgpd.resources]" & LF & "peer = ""AS 65020""" & LF,
+      "include is not supported");
+   Expect_Reject
+     ("unknown managed bgpd resource",
+      "[bgpd]" & LF & "mode = ""native""" & LF
+      & "config = 'include ""{{resource:missing}}""'" & LF,
+      "unknown managed resource");
+   Expect_Reject
+     ("nested managed bgpd include",
+      "[bgpd]" & LF & "mode = ""native""" & LF
+      & "config = 'include ""{{resource:outer}}""'" & LF
+      & "[bgpd.resources]" & LF
+      & "outer = 'include ""{{resource:inner}}""'" & LF
+      & "inner = ""AS 65020""" & LF,
+      "nested include is not supported");
+   Expect_Reject
+     ("escaped nested managed bgpd include",
+      "[bgpd]" & LF & "mode = ""native""" & LF
+      & "config = 'include ""{{resource:outer}}""'" & LF
+      & "[bgpd.resources]" & LF
+      & "outer = '''in\clude ""/etc/bgpd.extra""'''" & LF,
+      "nested include is not supported");
+   Expect_Reject
+     ("invalid declared bgpd resource name",
+      "[bgpd]" & LF & "mode = ""native""" & LF
+      & "config = ""AS 65010""" & LF
+      & "[bgpd.resources]" & LF
+      & """bad name"" = ""AS 65020""" & LF,
+      "bad resource name");
+   Expect_Reject
+     ("typed bgpd resource block",
+      "[bgpd]" & LF & "enabled = false" & LF
+      & "[bgpd.resources]" & LF & "foo = ""AS 65020""" & LF,
+      "requires native mode");
+   Expect_Reject
+     ("typed empty bgpd resource block",
+      "[bgpd]" & LF & "enabled = false" & LF
+      & "[bgpd.resources]" & LF,
+      "requires native mode");
+   Expect_Reject
+     ("non-initial bgpd include directive",
+      "[bgpd]" & LF & "mode = ""native""" & LF
+      & "config = 'AS 65010 include ""{{resource:peer}}""'" & LF
+      & "[bgpd.resources]" & LF & "peer = ""AS 65020""" & LF,
+      "include is not supported");
+   Expect_Reject
+     ("restricted token inside bgpd resource",
+      "[bgpd]" & LF & "mode = ""native""" & LF
+      & "config = 'include ""{{resource:peer}}""'" & LF
+      & "[bgpd.resources]" & LF
+      & "peer = 'socket ""/var/run/bgpd.sock""'" & LF,
+      "not supported");
+   Expect_Reject
+     ("macro inside bgpd resource",
+      "[bgpd]" & LF & "mode = ""native""" & LF
+      & "config = 'include ""{{resource:peer}}""'" & LF
+      & "[bgpd.resources]" & LF & "peer = ""$x""" & LF,
+      "macro references are deferred");
+
    declare
       C : Cfg.Config_T := Native_Config (False, "AS 65010");
    begin
@@ -603,6 +788,20 @@ begin
       end;
    end;
    declare
+      C : Cfg.Config_T := Typed_Config;
+   begin
+      Cfg.Rec_Maps.Insert (C.Bgpd.Native_Resources, "peer", "AS 65020");
+      declare
+         V : constant Cfg.Check_Result_T := Cfg.Check (C);
+      begin
+         if V.Ok or else not Contains
+           (US.To_String (V.Err), "requires native mode")
+         then
+            Fail ("direct model typed mode accepted native resources");
+         end if;
+      end;
+   end;
+   declare
       C : constant Cfg.Config_T := Native_Config (False, "");
       V : constant Cfg.Check_Result_T := Cfg.Check (C);
       G : constant Bg.Str_Result := Bg.Generate (C);
@@ -613,6 +812,53 @@ begin
       if G.Ok or else not Contains (US.To_String (G.Err), "requires config") then
          Fail ("direct native generation accepted missing config");
       end if;
+   end;
+
+   declare
+      C     : Cfg.Config_T := Cfg.Empty_Config;
+      Chunk : US.Unbounded_String;
+      Big   : US.Unbounded_String;
+      Doc   : US.Unbounded_String;
+   begin
+      for I in 1 .. 1024 loop
+         US.Append (Chunk, "x");
+      end loop;
+      for I in 1 .. 1024 loop
+         US.Append (Big, Chunk);
+      end loop;
+      for I in 1 .. 16 loop
+         US.Append (Doc, "include ""{{resource:big}}""" & LF);
+      end loop;
+      C.Management.Protect := False;
+      C.Bgpd.Present := True;
+      C.Bgpd.Enabled := False;
+      C.Bgpd.Mode_Native := True;
+      C.Bgpd.Native_Config := Doc;
+      Cfg.Rec_Maps.Insert
+        (C.Bgpd.Native_Resources, "big", US.To_String (Big));
+      declare
+         V : constant Cfg.Check_Result_T := Cfg.Check (C);
+         G : constant Bg.Str_Result := Bg.Generate (C);
+      begin
+         if V.Ok then
+            Fail ("expanded native bgpd artifact has no model size cap");
+         elsif not Contains
+           (US.To_String (V.Err),
+            "expanded native bgpd config exceeds 15728640 bytes")
+         then
+            Fail ("expanded bgpd cap: wrong model rejection: "
+                  & US.To_String (V.Err));
+         end if;
+         if G.Ok then
+            Fail ("expanded native bgpd artifact has no generation size cap");
+         elsif not Contains
+           (US.To_String (G.Err),
+            "expanded native bgpd config exceeds 15728640 bytes")
+         then
+            Fail ("expanded bgpd cap: wrong generation rejection: "
+                  & US.To_String (G.Err));
+         end if;
+      end;
    end;
 
    Ada.Directories.Create_Path (Root);
@@ -659,6 +905,33 @@ begin
       if D /= +"[]" then
          Fail ("native drift remained after repair: " & US.To_String (D));
       end if;
+   end;
+
+   declare
+      Doc : constant String := "include ""{{resource:network}}""" & LF;
+      Old_C : Cfg.Config_T := Native_Config (True, Doc);
+      New_C : Cfg.Config_T := Native_Config (True, Doc);
+   begin
+      Cfg.Rec_Maps.Insert
+        (Old_C.Bgpd.Native_Resources, "network", "network 192.0.2.0/24");
+      Cfg.Rec_Maps.Insert
+        (New_C.Bgpd.Native_Resources, "network", "network 198.51.100.0/24");
+      declare
+         G_Old : constant Bg.Str_Result := Bg.Generate (Old_C);
+         G_New : constant Bg.Str_Result := Bg.Generate (New_C);
+      begin
+         Is_Running := True;
+         Seed (Art, US.To_String (G_Old.Err));
+         Clear_Ops;
+         Apply_Config (New_C, Old_C);
+         Expect_Ops ("resource-only native artifact change", "stop;start;");
+         if Omnid.Sys.Read_File_Or_Default (Art) /= G_New.Err then
+            Fail ("resource-only native apply installed stale bytes");
+         end if;
+         Clear_Ops;
+         Apply_Config (New_C, New_C);
+         Expect_Ops ("unchanged native resource map", "");
+      end;
    end;
 
    declare

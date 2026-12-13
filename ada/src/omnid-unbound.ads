@@ -66,6 +66,11 @@ package Omnid.Unbound is
    ----------------------------------------------------------------
    function Generate (C : Cfg.Config_T) return Str_Result;
 
+   --  Generate with a selected external-file root. Validate uses its private
+   --  staging directory; all other callers use /var/unbound/etc via Generate.
+   function Generate_At
+     (C : Cfg.Config_T; File_Root : String) return Str_Result;
+
    ----------------------------------------------------------------
    --  validate (unbound.rs:139): interface anticipation + the
    --  omit filter + checkconf.
@@ -80,6 +85,19 @@ package Omnid.Unbound is
    ----------------------------------------------------------------
    --  apply (unbound.rs:234): the convergence matrix.
    ----------------------------------------------------------------
+   --  File-aware production entry point. Published_Root is
+   --  /var/unbound/etc in production and an isolated directory in tests.
+   function Apply_With_Files
+     (C, Old         : Cfg.Config_T;
+      Boot_Artifact  : String;
+      Published_Root : String;
+      Running        : access function return Bool_R;
+      Stop           : access function return Run_R;
+      Start          : access function return Run_R;
+      Publish        : access function (Name : String) return Run_R;
+      Delete         : access function (Name : String) return Run_R)
+     return Str_Result;
+
    function Apply
      (C             : Cfg.Config_T;
       Old           : Cfg.Config_T;
@@ -92,6 +110,13 @@ package Omnid.Unbound is
    ----------------------------------------------------------------
    --  verify (unbound.rs:269)
    ----------------------------------------------------------------
+   function Verify_Files
+     (C              : Cfg.Config_T;
+      Boot_Artifact  : String;
+      Published_Root : String;
+      Running        : access function return Bool_R)
+     return Str_Result;
+
    function Verify
      (C             : Cfg.Config_T;
       Boot_Artifact : String;
@@ -107,9 +132,26 @@ package Omnid.Unbound is
       Running       : access function return Bool_R)
      return String;
 
+   function State_Line_Resources
+     (C              : Cfg.Config_T;
+      Boot_Artifact  : String;
+      Published_Root : String;
+      Running        : access function return Bool_R) return String;
+
+   function State_File_Lines
+     (C : Cfg.Config_T; Published_Root : String) return String;
+
    ----------------------------------------------------------------
    --  drift (unbound.rs:303) — the serialized JSON array.
    ----------------------------------------------------------------
+   function Drift_Files
+     (C              : Cfg.Config_T;
+      Old            : Cfg.Config_T;
+      Boot_Artifact  : String;
+      Published_Root : String;
+      Running        : access function return Bool_R)
+     return String;
+
    function Drift
      (C             : Cfg.Config_T;
       Old           : Cfg.Config_T;

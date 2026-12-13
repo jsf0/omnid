@@ -1256,6 +1256,8 @@ procedure W4_Registry_Test is
       Unbound_Iface  => H_Unbound_Iface'Unrestricted_Access,
       Unbound_Stop   => H_Unbound_Stop'Unrestricted_Access,
       Unbound_Start  => H_Unbound_Start'Unrestricted_Access,
+      Unbound_File_Publish => H_Unbound_Test'Unrestricted_Access,
+      Unbound_File_Delete => H_Unbound_Test'Unrestricted_Access,
       Bgpd_Test      => H_Bgpd_Test'Unrestricted_Access,
       Bgpd_Running   => H_Bgpd_Running'Unrestricted_Access,
       Bgpd_Stop      => H_Bgpd_Stop'Unrestricted_Access,

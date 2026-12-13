@@ -554,7 +554,8 @@ package body Omnid.Txn is
            Reg.Universe (Cf, Old);
          Pre  : constant Reg.Str_Result :=
            Reg.Combined_Hash_Universe
-             (Ifaces  => Uv.Ifaces,
+             (C       => Cf,
+              Ifaces  => Uv.Ifaces,
               Wgs     => Uv.Wgs,
               Prefixes => Uv.Prefixes,
               Paths   => Sp,
@@ -640,7 +641,8 @@ package body Omnid.Txn is
             declare
                Post : constant Reg.Str_Result :=
                  Reg.Combined_Hash_Universe
-                   (Ifaces   => Uv.Ifaces,
+                   (C        => Cf,
+                    Ifaces   => Uv.Ifaces,
                     Wgs      => Uv.Wgs,
                     Prefixes => Uv.Prefixes,
                     Paths    => Sp,
@@ -1691,23 +1693,32 @@ package body Omnid.Txn is
       Flags     : Drift_Flags;
       O         : Jx.Json_Value := Jx.Jobjv;
    begin
-      --  state_matches_live: recompute over the RECORDED universe
-      if Stt.Ok and then Stt.Present then
+      --  state_matches_live: recompute over the RECORDED universe and
+      --  committed config so managed external files enter the preimage.
+      if Stt.Ok and then Stt.Present and then Committed.Ok then
          declare
-            Hx : constant Reg.Str_Result :=
-              Reg.Combined_Hash_Universe
-                (Ifaces   => To_Cfg_Vec
-                               (Stt.St.Universe_Ifaces),
-                 Wgs      => To_Cfg_Vec
-                               (Stt.St.Universe_Wg),
-                 Prefixes => To_Cfg_Vec
-                               (Stt.St.Universe_Prefixes),
-                 Paths    => Sp,
-                 Ops      => Ops);
+            Pc : constant Parse_Cfg_R :=
+              Parse_Cfg (Txt (Committed.Text));
          begin
-            if Hx.Ok and then Txt (Hx.Err) = Txt (Stt.St.State_Hash)
-            then
-               Matches := True;
+            if Pc.Ok then
+               declare
+                  Hx : constant Reg.Str_Result :=
+                    Reg.Combined_Hash_Universe
+                      (C        => Pc.Conf,
+                       Ifaces   => To_Cfg_Vec
+                                     (Stt.St.Universe_Ifaces),
+                       Wgs      => To_Cfg_Vec
+                                     (Stt.St.Universe_Wg),
+                       Prefixes => To_Cfg_Vec
+                                     (Stt.St.Universe_Prefixes),
+                       Paths    => Sp,
+                       Ops      => Ops);
+               begin
+                  if Hx.Ok and then Txt (Hx.Err) = Txt (Stt.St.State_Hash)
+                  then
+                     Matches := True;
+                  end if;
+               end;
             end if;
          end;
       end if;
@@ -1917,7 +1928,8 @@ package body Omnid.Txn is
          declare
             Post : constant Reg.Str_Result :=
               Reg.Combined_Hash_Universe
-                (Ifaces   => Uv.Ifaces,
+                (C        => Pc.Conf,
+                 Ifaces   => Uv.Ifaces,
                  Wgs      => Uv.Wgs,
                  Prefixes => Uv.Prefixes,
                  Paths    => Sp,
@@ -2020,7 +2032,8 @@ package body Omnid.Txn is
             declare
                Hx : constant Reg.Str_Result :=
                  Reg.Combined_Hash_Universe
-                   (Ifaces   => To_Cfg_Vec
+                   (C        => Pc.Conf,
+                    Ifaces   => To_Cfg_Vec
                                   (Stt.St.Universe_Ifaces),
                     Wgs      => To_Cfg_Vec
                                   (Stt.St.Universe_Wg),

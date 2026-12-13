@@ -413,9 +413,18 @@ routes -> pf -> dhcpd** (v0.4).
   includes fail during model checking; expansion is capped at 15 MiB. Because
   validation and generation share this expansion, the primary artifact hash,
   drift repair, and rollback cover the complete included content without any
-  new companion-file write surface. Other external filenames are native-
-  document dependencies, not yet omnid-managed resources. Same absent/false/
-  removed semantics as dhcpd.
+  new companion-file write surface. `[unbound.files]` adds non-secret external
+  files through `{{file:name}}`: validation stages candidate content privately;
+  apply writes an omnid-artifact source at 0600 and the privileged parent
+  publishes only the derived `/var/unbound/etc/unbound-file-<name>` destination
+  as root:wheel 0644. Names are validated independently at model and parent
+  boundaries; neither paths nor file contents cross the RPC interface. Apply,
+  verify, drift, repair, rollback, and deterministic `unbound-file:<name>` state
+  preimage lines cover published bytes, and stale source/published files are
+  deleted. A file-only change triggers service convergence. Secret material is
+  deliberately outside this 0644 surface; arbitrary other external filenames
+  remain native-document dependencies, not omnid-managed resources. Same
+  absent/false/removed semantics as dhcpd.
 - **BGP daemon** (`[bgpd]`, v0.10.0): the pf/dhcpd/unbound artifact
   pattern with one crucial difference — a config change on a RUNNING
   daemon is a SIGHUP **reload**, not a restart: bgpd re-reads

@@ -264,9 +264,42 @@ The resource is expanded inline before validation and apply, so artifact
 hashing, drift repair, and rollback include the complete content.
 Unknown references, unmanaged include paths, invalid names, and nested
 includes are rejected; expanded native text is limited to 15 MiB.
-Other external filenames in a native document are passed to Unbound verbatim
-and are not yet transactionally managed; operators must provision them
-separately.
+.Pp
+Non-secret external files use references such as
+.Qq {{file:edge-zone}}
+with their content declared in
+.Ic [unbound.files] :
+.Bd -literal
+[unbound]
+enabled = false
+mode = "native"
+config = '''
+auth-zone:
+    name: "edge.lan."
+    zonefile: "{{file:edge-zone}}"
+\&'''
+
+[unbound.files]
+edge-zone = '''
+$TTL 60
+printer IN A 10.10.0.50
+\&'''
+.Ed
+The validation path stages candidate files privately before running
+.Xr unbound-checkconf 1 .
+Commit publishes this example as
+.Pa /var/unbound/etc/unbound-file-edge-zone ,
+owned by root:wheel with mode 0644.
+Names use the same closed grammar as resource names; malformed or unknown
+references and traversal names are rejected.
+The parent derives both source and destination paths and receives no arbitrary
+path or file content over RPC.
+Published bytes participate in apply, verify, drift, state hashes, repair, and
+rollback; removing a declaration deletes both managed copies.
+This surface is not for private keys or other secrets because published files
+are deliberately 0644.
+Other literal external filenames in native text remain operator-managed and
+outside omnid's transactional hash and rollback coverage.
 .Ss [bgpd]
 The BGP daemon:
 .Ic enabled ,

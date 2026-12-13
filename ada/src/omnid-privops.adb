@@ -334,6 +334,12 @@ package body Omnid.Privops is
      (To_Unbound (Exec ((Kind => P.Rq_UnboundStop, others => <>))));
    function Unbound_Start return Unbound.Run_R is
      (To_Unbound (Exec ((Kind => P.Rq_UnboundStart, others => <>))));
+   function Unbound_File_Publish (Name : String) return Unbound.Run_R is
+     (To_Unbound
+       (Exec ((Kind => P.Rq_UnboundFilePublish, Name => +Name, others => <>))));
+   function Unbound_File_Delete (Name : String) return Unbound.Run_R is
+     (To_Unbound
+       (Exec ((Kind => P.Rq_UnboundFileDelete, Name => +Name, others => <>))));
    function Unbound_Iface (Ifn : String) return Unbound.Iface_R is
       S : constant Iface.State_Result := Iface.State (Ifn, Iface_If_Show'Access);
       V : Cfg.Str_Vector.Vector;
@@ -460,6 +466,8 @@ package body Omnid.Privops is
          Unbound_Iface => Unbound_Iface'Access,
          Unbound_Stop => Unbound_Stop'Access,
          Unbound_Start => Unbound_Start'Access,
+         Unbound_File_Publish => Unbound_File_Publish'Access,
+         Unbound_File_Delete => Unbound_File_Delete'Access,
          Bgpd_Test => Bgpd_Test'Access,
          Bgpd_Running => Bgpd_Running'Access,
          Bgpd_Stop => Bgpd_Stop'Access,

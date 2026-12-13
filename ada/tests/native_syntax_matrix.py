@@ -91,6 +91,9 @@ GROUPS = {
     "unbound_resources": [
         "Unbound_Section_T.Native_Resources",
     ],
+    "unbound_files": [
+        "Unbound_Section_T.Native_Files",
+    ],
     "dhcpd": [
         "Config_T.Dhcpd",
         "Dhcpd_Section_T.Enabled",
@@ -570,6 +573,86 @@ inner = "server:"
 """,
         expect="load_reject",
         reject_contains="nested include is not supported",
+    )
+
+    add(
+        "unbound-native-external-files",
+        r"""
+[unbound]
+enabled = false
+mode = "native"
+config = '''
+server:
+    interface: 127.0.0.1
+auth-zone:
+    name: "edge.lan."
+    zonefile: "{{file:edge-zone}}"
+'''
+
+[unbound.files]
+edge-zone = '''
+$TTL 60
+@ IN SOA ns.edge.lan. hostmaster.edge.lan. 1 3600 600 86400 60
+printer IN A 10.10.0.50
+'''
+""",
+        ("unbound_files",),
+    )
+
+    add(
+        "unbound-native-unknown-file",
+        r"""
+[unbound]
+enabled = false
+mode = "native"
+config = '''
+auth-zone:
+    name: "edge.lan."
+    zonefile: "{{file:missing}}"
+'''
+""",
+        expect="load_reject",
+        reject_contains="unknown external file",
+    )
+
+    add(
+        "unbound-native-malformed-file-reference",
+        r"""
+[unbound]
+enabled = false
+mode = "native"
+config = "server:\n    username: \"{{file:unterminated\""
+""",
+        expect="load_reject",
+        reject_contains="malformed {{file:name}}",
+    )
+
+    add(
+        "unbound-native-file-name-traversal-reject",
+        r"""
+[unbound]
+enabled = false
+mode = "native"
+config = "server:"
+
+[unbound.files]
+"../escape" = "not a zone"
+""",
+        expect="load_reject",
+        reject_contains="bad file name",
+    )
+
+    add(
+        "unbound-native-files-require-native-mode",
+        r"""
+[unbound]
+enabled = false
+
+[unbound.files]
+edge-zone = "$TTL 60"
+""",
+        expect="load_reject",
+        reject_contains="requires native mode",
     )
 
     add(

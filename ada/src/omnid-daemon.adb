@@ -372,7 +372,8 @@ package body Omnid.Daemon is
             end if;
             declare
                Pre : constant Reg.Str_Result := Reg.Hash_Universe_Preimage
-                 (U.Ifaces, U.Wgs, U.Prefixes, Txn.Store_Paths (S), Ops);
+                 (New_Cfg, U.Ifaces, U.Wgs, U.Prefixes,
+                  Txn.Store_Paths (S), Ops);
             begin
                if not Pre.Ok then
                   return Errv ("debug_hash", Txt (Pre.Err));

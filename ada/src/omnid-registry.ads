@@ -141,6 +141,10 @@ package Omnid.Registry is
                                         return Unbound.Iface_R;
       Unbound_Stop    : access function return Unbound.Run_R;
       Unbound_Start   : access function return Unbound.Run_R;
+      Unbound_File_Publish : access function (Name : String)
+                                            return Unbound.Run_R;
+      Unbound_File_Delete : access function (Name : String)
+                                           return Unbound.Run_R;
       --  bgpd
       Bgpd_Test    : access function (Path : String) return Bgpd.Run_R;
       Bgpd_Running : access function return Bgpd.Bool_R;
@@ -223,8 +227,24 @@ package Omnid.Registry is
       Paths   : Store_Paths_T;
       Ops     : Ops_Bundle) return Str_Result;
 
+   function Hash_Universe_Preimage
+     (C       : Cfg.Config_T;
+      Ifaces  : Cfg.Str_Vector.Vector;
+      Wgs     : Cfg.Str_Vector.Vector;
+      Prefixes : Cfg.Str_Vector.Vector;
+      Paths   : Store_Paths_T;
+      Ops     : Ops_Bundle) return Str_Result;
+
    function Combined_Hash_Universe
      (Ifaces  : Cfg.Str_Vector.Vector;
+      Wgs     : Cfg.Str_Vector.Vector;
+      Prefixes : Cfg.Str_Vector.Vector;
+      Paths   : Store_Paths_T;
+      Ops     : Ops_Bundle) return Str_Result;
+
+   function Combined_Hash_Universe
+     (C       : Cfg.Config_T;
+      Ifaces  : Cfg.Str_Vector.Vector;
       Wgs     : Cfg.Str_Vector.Vector;
       Prefixes : Cfg.Str_Vector.Vector;
       Paths   : Store_Paths_T;

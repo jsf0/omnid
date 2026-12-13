@@ -125,9 +125,10 @@ package body Omnid.Registry is
          return R;
       end if;
       R := To_Reg_Unbound
-        (Unbound.Apply (C, Old, Txt (Paths.Unbound_Boot_Artifact),
-                        Ops.Unbound_Running, Ops.Unbound_Stop,
-                        Ops.Unbound_Start));
+        (Unbound.Apply_With_Files
+          (C, Old, Txt (Paths.Unbound_Boot_Artifact), "/var/unbound/etc",
+           Ops.Unbound_Running, Ops.Unbound_Stop, Ops.Unbound_Start,
+           Ops.Unbound_File_Publish, Ops.Unbound_File_Delete));
       if not R.Ok then
          return R;
       end if;
@@ -347,8 +348,9 @@ package body Omnid.Registry is
          return R;
       end if;
       R := To_Reg_Unbound
-        (Unbound.Verify (C, Txt (Paths.Unbound_Boot_Artifact),
-                         Ops.Unbound_Running));
+        (Unbound.Verify_Files
+          (C, Txt (Paths.Unbound_Boot_Artifact), "/var/unbound/etc",
+           Ops.Unbound_Running));
       if not R.Ok then
          return R;
       end if;
@@ -545,16 +547,27 @@ package body Omnid.Registry is
       return (Ok => True, Err => S);
    end Hash_Universe_Preimage;
 
-   function Combined_Hash_Universe
-     (Ifaces   : Cfg.Str_Vector.Vector;
+   function Hash_Universe_Preimage
+     (C        : Cfg.Config_T;
+      Ifaces   : Cfg.Str_Vector.Vector;
       Wgs      : Cfg.Str_Vector.Vector;
       Prefixes : Cfg.Str_Vector.Vector;
       Paths    : Store_Paths_T;
       Ops      : Ops_Bundle) return Str_Result
    is
-      Pre : constant Str_Result :=
-        Hash_Universe_Preimage (Ifaces, Wgs, Prefixes,
-                                Paths, Ops);
+      Base : constant Str_Result :=
+        Hash_Universe_Preimage (Ifaces, Wgs, Prefixes, Paths, Ops);
+   begin
+      if not Base.Ok then
+         return Base;
+      end if;
+      return
+        (Ok => True,
+         Err => Base.Err
+           & Unbound.State_File_Lines (C, "/var/unbound/etc"));
+   end Hash_Universe_Preimage;
+
+   function Hash_State_Preimage (Pre : Str_Result) return Str_Result is
    begin
       if not Pre.Ok then
          return Pre;
@@ -566,10 +579,34 @@ package body Omnid.Registry is
          if H.Ok then
             return (Ok => True, Err => +H.Hex);
          end if;
-         --  the recorded bound (the sha256-1MiB class)
          return (Ok => False,
            Err => +"sha256: input exceeds the recorded bound");
       end;
+   end Hash_State_Preimage;
+
+   function Combined_Hash_Universe
+     (Ifaces   : Cfg.Str_Vector.Vector;
+      Wgs      : Cfg.Str_Vector.Vector;
+      Prefixes : Cfg.Str_Vector.Vector;
+      Paths    : Store_Paths_T;
+      Ops      : Ops_Bundle) return Str_Result
+   is
+   begin
+      return Hash_State_Preimage
+        (Hash_Universe_Preimage (Ifaces, Wgs, Prefixes, Paths, Ops));
+   end Combined_Hash_Universe;
+
+   function Combined_Hash_Universe
+     (C        : Cfg.Config_T;
+      Ifaces   : Cfg.Str_Vector.Vector;
+      Wgs      : Cfg.Str_Vector.Vector;
+      Prefixes : Cfg.Str_Vector.Vector;
+      Paths    : Store_Paths_T;
+      Ops      : Ops_Bundle) return Str_Result
+   is
+   begin
+      return Hash_State_Preimage
+        (Hash_Universe_Preimage (C, Ifaces, Wgs, Prefixes, Paths, Ops));
    end Combined_Hash_Universe;
 
    function Combined_Hash
@@ -580,8 +617,8 @@ package body Omnid.Registry is
    is
       U : constant Universe_T := Universe (C, Old);
    begin
-      return Combined_Hash_Universe (U.Ifaces, U.Wgs, U.Prefixes,
-                                     Paths, Ops);
+      return Combined_Hash_Universe
+        (C, U.Ifaces, U.Wgs, U.Prefixes, Paths, Ops);
    end Combined_Hash;
 
    ----------------------------------------------------------------
@@ -622,8 +659,9 @@ package body Omnid.Registry is
         & ",""sysctl"":" & Sysctl.Drift (C,
                                           Txt (Paths.Sysctl_Boot_Artifact),
                                           Ops.Sysctl_Show)
-        & ",""unbound"":" & Unbound.Drift (C, Old,
-                                            Txt (Paths.Unbound_Boot_Artifact),
+        & ",""unbound"":" & Unbound.Drift_Files (C, Old,
+                                             Txt (Paths.Unbound_Boot_Artifact),
+                                             "/var/unbound/etc",
                                             Ops.Unbound_Running)
         & ",""wireguard"":" & Wg.Drift (C, Old,
                                         Ops.Wg_If_Show)

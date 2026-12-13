@@ -73,7 +73,8 @@ package Omnid.Privsep is
       Rq_IkedStop, Rq_IkedStart, Rq_IkedReload,
       Rq_SysctlSet, Rq_SysctlShow,
       Rq_IfAutoconf, Rq_IfWlanApply,
-      Rq_DhcpLeasedRunning, Rq_ResolvDeploy, Rq_ResolvShow);
+      Rq_DhcpLeasedRunning, Rq_ResolvDeploy, Rq_ResolvShow,
+      Rq_UnboundFilePublish, Rq_UnboundFileDelete);
 
    type Req_T is record
       Kind        : Req_Kind := Rq_Ping;

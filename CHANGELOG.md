@@ -5,6 +5,25 @@ history carries the full detail.
 
 ## Unreleased — daemon reliability and recovery hardening (2026-12-10)
 
+### Unbound managed external files (2026-12-12)
+
+- Add `[unbound.files]` and `{{file:name}}` references for non-secret native
+  Unbound companion files. Staged validation writes candidate files privately
+  before `unbound-checkconf`; apply publishes derived
+  `/var/unbound/etc/unbound-file-<name>` paths as root:wheel `0644`. Closed
+  parent-side publish/delete operations validate names independently and never
+  accept arbitrary paths or file contents over RPC.
+- Include published bytes in apply, verify, drift, repair, rollback, and live
+  state hashes; trigger service convergence on file-only changes and delete
+  stale source/published files. Secret material remains outside this surface.
+- Verification: 101/101 source-derived fields, 45/45 production native/model
+  cases, 25/25 r1 suites, focused RPC/path-fence and lifecycle probes, and
+  unchanged legacy differentials. A live zone-file commit published the exact
+  bytes, produced a file-aware state hash, detected deliberate published-file
+  tampering as running plus Unbound drift, repaired it with `audit --fix`, and
+  restored the exact committed/artifact baseline with both managed files
+  removed and `live == committed: true`.
+
 ### Unbound managed include resources (2026-12-11)
 
 - Add `[unbound.resources]` and native

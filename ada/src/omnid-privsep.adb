@@ -100,6 +100,23 @@ package body Omnid.Privsep is
       return True;
    end Valid_Iface;
 
+   function Valid_Unbound_File_Name (S : String) return Boolean is
+   begin
+      if S'Length = 0 or else S'Length > 64
+        or else not Is_Alnum (S (S'First))
+      then
+         return False;
+      end if;
+      for C of S loop
+         if not Is_Alnum (C) and then C /= '.' and then C /= '_'
+           and then C /= '-'
+         then
+            return False;
+         end if;
+      end loop;
+      return True;
+   end Valid_Unbound_File_Name;
+
    function Valid_Path (S : String) return Boolean is
       Head : constant String := "/var/omnid/";
    begin
@@ -356,8 +373,10 @@ package body Omnid.Privsep is
             return Valid_Regfile (U (R.Path));
 
          when Rq_UnboundRunning | Rq_UnboundStop
-            | Rq_UnboundStart =>
-            return True;
+           | Rq_UnboundStart =>
+           return True;
+         when Rq_UnboundFilePublish | Rq_UnboundFileDelete =>
+           return Valid_Unbound_File_Name (U (R.Name));
 
          when Rq_BgpdTest =>
             return Valid_Regfile (U (R.Path));
@@ -1016,6 +1035,49 @@ package body Omnid.Privsep is
             Args.Append ("-c");
             Args.Append ("/var/unbound/etc/unbound.conf");
             return Run_Rsp (UNBOUND, Args);
+         when Rq_UnboundFilePublish =>
+            declare
+               Name : constant String := U (R.Name);
+               Rd : constant Sys.Read_Result :=
+                 Sys.Read_Privileged_Capped
+                   ("/var/omnid/artifacts/unbound-file-" & Name,
+                    Sys.Artifact_Read_Cap, False);
+            begin
+               if Rd.Kind /= Sys.Read_Ok then
+                  return Rsp_T'
+                    (Kind => Rsp_Error,
+                     Detail => +"unbound file publish: source read failed",
+                     others => <>);
+               end if;
+               declare
+                  W : constant Sys.Op_Status := Sys.Atomic_Write
+                    ("/var/unbound/etc/unbound-file-" & Name,
+                     US.To_String (Rd.Content), 8#644#);
+               begin
+                  if not W.Ok then
+                     return Rsp_T'
+                       (Kind => Rsp_Error,
+                        Detail => US.To_Unbounded_String
+                          ("unbound file publish: "
+                           & US.To_String (W.Err)), others => <>);
+                  end if;
+               end;
+               return Rsp_T'(Kind => Rsp_Output, Code => 0, others => <>);
+            end;
+         when Rq_UnboundFileDelete =>
+            declare
+               W : constant Sys.Op_Status := Sys.Unlink_Durable
+                 ("/var/unbound/etc/unbound-file-" & U (R.Name));
+            begin
+               if not W.Ok then
+                  return Rsp_T'
+                    (Kind => Rsp_Error,
+                     Detail => US.To_Unbounded_String
+                       ("unbound file delete: "
+                        & US.To_String (W.Err)), others => <>);
+               end if;
+               return Rsp_T'(Kind => Rsp_Output, Code => 0, others => <>);
+            end;
 
          when Rq_BgpdTest =>
             --  fail closed on a missing chroot dir: bgpd would run

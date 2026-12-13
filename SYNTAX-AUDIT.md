@@ -1,8 +1,9 @@
 # omnid native syntax generation audit
 
-- **Audit date:** 2026-12-11
-- **Audited base:** `d138451` on `fix/security-audit-v2`, plus the
-  `feat/unbound-native-config` follow-up increment
+- **Audit date:** 2026-12-11; managed external-file follow-up verified
+  2026-12-12
+- **Audited base:** `d138451` on `fix/security-audit-v2`, plus the native
+  Unbound whole-document and managed-resource follow-up increments
 - **Target:** dedicated r1 lab, OpenBSD 8.0, GNAT 16.1
 - **Native validators exercised:** pf, dhcpd, unbound-checkconf, OpenBGPD 9.3,
   and OpenIKED 7.4. Command-side checks additionally used `ifconfig`, `route`,
@@ -17,7 +18,7 @@ it can express. The resulting guarantee is deliberately precise:
    `ada/src/omnid-cfg.ads` and requires every non-`Present` component of the
    configuration records to appear in at least one case. Adding a future
    field without adding coverage makes the suite fail. The current inventory
-   is **100/100 fields**.
+   is **101/101 fields**.
 2. **Every file-backed adapter goes through the production path.** Cases run
    `omnid load` followed by `omnid check`, reaching the same registry and
    native validation calls used before a real commit. No test candidate is
@@ -26,10 +27,10 @@ it can express. The resulting guarantee is deliberately precise:
    rules/tables/management; BGP sets, RTR/ASPA/ROA definitions, filter rules,
    and neighbor extras; IKE globals plus every accepted policy-extra
    position; and Unbound whole native documents with IPv6, AAAA local data,
-   stub/forward zones, remote control, comments, and two managed include
-   resources in quoted and unquoted forms are exercised. Raw text remains an
-   open-ended native-language surface, not a finite set of omnid-owned
-   options.
+   stub/forward zones, remote control, comments, two managed include
+   resources in quoted and unquoted forms, and a managed external zone file
+   are exercised. Raw text remains an open-ended native-language surface, not
+   a finite set of omnid-owned options.
 4. **Negative controls are mandatory.** Deliberately invalid pf, bgpd, iked,
    and native Unbound statements must pass omnid's lexical load stage and
    then fail at native validation. This prevents a vacuous matrix that never
@@ -68,8 +69,9 @@ sh ada/tests/run_native_syntax.sh
 - plain and DNS-over-TLS Unbound configurations, ACLs, DNSSEC, multiple local
   zones, native loopback duplication avoidance, and a whole native document
   with IPv6, AAAA data, a stub zone, remote control, managed include resources,
-  quoted references, unknown/nested/unmanaged include rejection, and
-  mode/include negative controls;
+  quoted references, a managed external zone file, and unknown, nested,
+  unmanaged, malformed, and traversal-reference rejection plus mode negative
+  controls;
 - DHCP globals, leases, plain/shared subnets, per-subnet options, ranges, host
   reservations, and independent lease-field boundaries;
 - IKE globals, ESP/AH policies, selectors, IDs, secret-file PSKs including the
@@ -83,7 +85,7 @@ sh ada/tests/run_native_syntax.sh
   keepalives, and descriptions;
 - representative arbitrary sysctl knobs with native read-back validation.
 
-Final result: **40/40 cases**, **100/100 typed fields**, clean restoration.
+Final result: **45/45 cases**, **101/101 typed fields**, clean restoration.
 
 The runner rebuilds the production entry points and requires the installed
 CLI/daemon hashes to match that build. This prevents accidentally certifying a
@@ -200,6 +202,14 @@ The audit used production-path failing cases before each validator change:
    rejection, and an expanded-size cap; seventeen 1 MiB expansions are now
    rejected at the 15 MiB boundary. Unknown and nested references have
    explicit fail-closed controls, and the production matrix reaches 40 cases.
+7. Managed external files first committed without publishing the referenced
+   zone file. The staged-validation and closed-parent publication increments
+   made that live probe green. A later comparison exposed a file-blind commit
+   hash because transactions called `Combined_Hash_Universe` directly; all
+   deploy/status/audit/repair/debug-hash paths now use the config-aware
+   preimage. The final live commit hash differed, deliberate published-file
+   tampering produced running plus Unbound drift, `audit --fix` restored the
+   exact bytes, and baseline restoration deleted both managed copies.
 
 ## Validation limits
 
@@ -209,11 +219,14 @@ The audit used production-path failing cases before each validator change:
   valid construct classes.
 - **Unbound native resources:** managed `{{resource:name}}` includes are
   inlined into the primary artifact and capped at 15 MiB; nested includes and
-  external include paths are deliberately outside this increment. Other
-  external filenames in native text (certificates, keys, zone files, trust
-  anchors, and similar paths) are passed to Unbound but are not yet hashed,
-  staged, or rolled back by omnid. Native parser acceptance is not a companion
-  resource attestation.
+  external include paths are deliberately rejected. Managed
+  `{{file:name}}` content is staged for native validation, published through
+  closed derived paths, hashed, verified, repaired, and removed when stale.
+  It is deliberately non-secret because published files are root-owned `0644`.
+  Other literal external filenames in native text (certificates, private keys,
+  trust anchors, and similar paths) remain outside omnid's transactional
+  staging/hash/rollback coverage. Native parser acceptance is not an attestation
+  for those unmanaged resources.
 - **Wireless hardware:** r1 has no physical radio. The audit verifies the
   exact `hostname.if` bytes, allowed modes against the native manual, and the
   existing netstart/artifact integration path. It does not claim a live WPA
@@ -230,9 +243,10 @@ Beyond the two new matrices, the audited build completed all of the following:
 | Gate | Result |
 |---|---|
 | Real `./install.sh` on r1 | Passed; committed config and control-token hashes preserved; clean audit |
-| r1 conformance battery | **24/24 suites**, `ALL-SUITES-GREEN` |
+| r1 conformance battery | **25/25 suites**, `ALL-SUITES-GREEN` |
 | Unbound native live apply | Disabled native candidate committed; stub-zone/AAAA artifact and `unbound-checkconf` verified; exact committed/artifact bytes restored and `audit --fix` clean |
 | Unbound managed include live apply | Two-resource disabled candidate committed; quoted/unquoted expansion produced stub/forward zones with no `include:` left; native validation and exact restore passed |
+| Unbound managed external-file live apply | Zone file published root:wheel `0644`; file-aware state hash differed from the file-blind hash; deliberate tampering caused running and Unbound drift; `audit --fix` repaired it; exact restore removed both managed copies |
 | Live integration | **399 PASS, 0 FAIL**, original committed hash restored |
 | Host differential suites | **13/13 passed** |
 | SPARK proof | **4,581 obligations, zero unproved**, 11 units, level 3, `-j16 --timeout=120` |

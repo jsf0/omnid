@@ -640,6 +640,20 @@ package body Omnid.Toml is
                end loop;
             end;
          end if;
+         if not Is_Empty (U.Native_Files) then
+            Sep (B);
+            Put_Line (B, "[unbound.files]");
+            declare
+               Fc : Cursor := First (U.Native_Files);
+            begin
+               while Has_Element (Fc) loop
+                  Put_Line
+                    (B, Render_Key (Key (Fc)) & " = "
+                      & Render_Native_Value (Element (Fc)));
+                  Next (Fc);
+               end loop;
+            end;
+         end if;
          return;
       end if;
       Put_Str_Array (B, "listen", U.Listen);
@@ -3071,11 +3085,12 @@ package body Omnid.Toml is
         Struct_View
           (V,
            "enabled mode config listen access forwarders dnssec "
-           & "tls_upstream records resources",
+           & "tls_upstream records resources files",
            "UnboundCfg");
       Saw_Config    : Boolean := False;
       Saw_Typed     : Boolean := False;
       Saw_Resources : Boolean := False;
+      Saw_Files   : Boolean := False;
    begin
       U := (Present => True, Enabled => True, others => <>);
       for K in 1 .. Natural (Ent_Vecs.Length (T.Tbl)) loop
@@ -3147,6 +3162,21 @@ package body Omnid.Toml is
                      Ent_Vecs.Next (Cm);
                   end loop;
                end;
+            elsif Key = "files" then
+               Saw_Files := True;
+               declare
+                  M : constant Value_T := Need_Map_View (E.Ref.all);
+                  Cm : Ent_Vecs.Cursor := Ent_Vecs.First (M.Tbl);
+               begin
+                  while Ent_Vecs.Has_Element (Cm) loop
+                     Cfg.Rec_Maps.Insert
+                       (U.Native_Files,
+                        US.To_String (Ent_Vecs.Element (Cm).Key),
+                        US.To_String
+                          (Need_Str (Ent_Vecs.Element (Cm).Ref.all)));
+                     Ent_Vecs.Next (Cm);
+                  end loop;
+               end;
             end if;
          end;
       end loop;
@@ -3159,7 +3189,7 @@ package body Omnid.Toml is
          if not Saw_Config then
             Fail_At (T.Pos, T.Len, "unbound native mode requires config");
          end if;
-      elsif Saw_Config or else Saw_Resources then
+      elsif Saw_Config or else Saw_Resources or else Saw_Files then
          Fail_At (T.Pos, T.Len, "unbound config requires native mode");
       end if;
    end Map_Unbound_Section;

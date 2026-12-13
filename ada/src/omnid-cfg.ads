@@ -106,6 +106,7 @@ package Omnid.Cfg is
       Mode_Native  : Boolean := False;
       Native_Config : Ada.Strings.Unbounded.Unbounded_String;
       Native_Resources : Rec_Maps.Map;
+      Native_Files : Rec_Maps.Map;
       Dnssec       : Boolean := False;
       Tls_Upstream : Boolean := False;
       Listen       : Str_Vector.Vector;
@@ -338,6 +339,11 @@ package Omnid.Cfg is
    --  this function so validation and generation cannot disagree.
    function Expand_Unbound_Native
      (U : Unbound_Section_T) return Text_Result_T;
+
+   --  As above, with `{{file:name}}` placeholders rooted at File_Root.  The
+   --  default above uses /var/unbound/etc; Validate supplies its staging root.
+   function Expand_Unbound_Native_At
+     (U : Unbound_Section_T; File_Root : String) return Text_Result_T;
 
    function Check (C : Config_T) return Check_Result_T;
 

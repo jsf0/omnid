@@ -217,9 +217,42 @@ characters and must start alphanumeric. Unknown references, unmanaged include
 paths, invalid names, and nested includes are rejected. Expansion is capped at
 15 MiB to bound repeated-reference amplification.
 
-Other external filenames embedded in native text (certificates, keys, zone
-files, trust anchors, and similar paths) are still passed to Unbound but are
-not yet managed by omnid; provision and back up those files separately.
+Non-secret external files use `{{file:name}}` references and `[unbound.files]`:
+
+```toml
+[unbound]
+enabled = false
+mode = "native"
+config = '''
+auth-zone:
+    name: "edge.lan."
+    zonefile: "{{file:edge-zone}}"
+'''
+
+[unbound.files]
+edge-zone = '''
+$TTL 60
+@ IN SOA ns.edge.lan. hostmaster.edge.lan. 1 3600 600 86400 60
+printer IN A 10.10.0.50
+'''
+```
+
+`check` writes candidate files into its private staging directory before
+running `unbound-checkconf`. Commit publishes the generated zone above as
+`/var/unbound/etc/unbound-file-edge-zone`, owned by `root:wheel` with mode
+`0644`; the staged and omnid-artifact copies are `0600`. Names follow the same
+closed grammar as resource names. Malformed/unknown references and traversal
+names are rejected, and arbitrary source or destination paths cannot cross
+the privileged RPC boundary.
+
+Published content participates in apply, verify, drift detection, state
+hashes, repair, and rollback. Removing a file declaration deletes both managed
+copies. File changes trigger normal Unbound service convergence even when the
+primary artifact text is unchanged. This surface is **not for private keys or
+other secrets**: published files are deliberately non-secret and `0644`.
+Other literal external filenames embedded in native text (certificates, keys,
+trust anchors, and similar paths) remain operator-managed and outside omnid's
+transactional hash/rollback coverage.
 
 ## The guarantee
 

@@ -1668,6 +1668,8 @@ package body Omnid.Sys is
       Perms.Append ("rwc");
       Paths.Append ("/var/omnid");
       Perms.Append ("rwc");
+      Paths.Append ("/var/unbound/etc");
+      Perms.Append ("r");  --  read-back of published non-secret files
       Paths.Append ("/dev/null");
       Perms.Append ("rw");
       Paths.Append ("/dev/log");
@@ -1741,6 +1743,8 @@ package body Omnid.Sys is
       Perms.Append ("r");     --  dhcpd chroot target
       Paths.Append ("/var/unbound");
       Perms.Append ("r");     --  unbound chroot + config symlink dir
+      Paths.Append ("/var/unbound/etc");
+      Perms.Append ("rwc");   --  publish non-secret external files
       --  v0.10.1: RFC5011 anchor dir must be writable by _unbound
       Paths.Append ("/var/unbound/db");
       Perms.Append ("rwc");

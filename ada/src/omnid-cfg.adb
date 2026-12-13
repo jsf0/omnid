@@ -631,8 +631,21 @@ package body Omnid.Cfg is
       end;
    end Unbound_Managed_Name;
 
-   function Expand_Unbound_Native
-     (U : Unbound_Section_T) return Text_Result_T
+   function Unbound_File_Marker (S : String; From : Positive) return Natural is
+   begin
+      if From > S'Last or else S'Last - From + 1 < 7 then
+         return 0;
+      end if;
+      for I in From .. S'Last - 6 loop
+         if S (I .. I + 6) = "{{file:" then
+            return I;
+         end if;
+      end loop;
+      return 0;
+   end Unbound_File_Marker;
+
+   function Expand_Unbound_Native_At
+     (U : Unbound_Section_T; File_Root : String) return Text_Result_T
    is
       Src : constant String := US.To_String (U.Native_Config);
       Pos : Natural := Src'First;
@@ -667,6 +680,20 @@ package body Omnid.Cfg is
                   Err => US.To_Unbounded_String
                     ("unbound.resources " & Dq (Name)
                      & ": nested include is not supported"));
+            end if;
+         end;
+         Rec_Maps.Next (Rc);
+      end loop;
+      Rc := Rec_Maps.First (U.Native_Files);
+      while Rc /= Rec_Maps.No_Element loop
+         declare
+            Name : constant String := Rec_Maps.Key (Rc);
+         begin
+            if not Unbound_Resource_Name_Ok (Name) then
+               return
+                 (Ok => False, Text => US.Null_Unbounded_String,
+                  Err => US.To_Unbounded_String
+                    ("unbound.files: bad file name " & Dq (Name)));
             end if;
          end;
          Rec_Maps.Next (Rc);
@@ -730,13 +757,83 @@ package body Omnid.Cfg is
             Pos := E + 1;
          end;
       end loop;
-      return (Ok => True, Text => Acc, Err => US.Null_Unbounded_String);
+      declare
+         Expanded : constant String := US.To_String (Acc);
+         Scan     : Natural := Expanded'First;
+      begin
+         Acc := US.Null_Unbounded_String;
+         while Scan <= Expanded'Last loop
+            declare
+               Marker : constant Natural := Unbound_File_Marker (Expanded, Scan);
+            begin
+               if Marker = 0 then
+                  Append_Checked (Expanded (Scan .. Expanded'Last));
+                  Scan := Expanded'Last + 1;
+               else
+                  if Marker > Scan then
+                     Append_Checked (Expanded (Scan .. Marker - 1));
+                  end if;
+                  declare
+                     Close : Natural := 0;
+                     J     : Natural := Marker + 7;
+                  begin
+                     while J < Expanded'Last loop
+                        if Expanded (J .. J + 1) = "}}" then
+                           Close := J;
+                           exit;
+                        end if;
+                        J := J + 1;
+                     end loop;
+                     if Close = 0 or else Close = Marker + 7 then
+                        return
+                          (Ok => False, Text => US.Null_Unbounded_String,
+                           Err => US.To_Unbounded_String
+                             ("unbound.config: malformed {{file:name}} "
+                              & "reference"));
+                     end if;
+                     declare
+                        Name : constant String :=
+                          Expanded (Marker + 7 .. Close - 1);
+                     begin
+                        if not Unbound_Resource_Name_Ok (Name) then
+                           return
+                             (Ok => False,
+                              Text => US.Null_Unbounded_String,
+                              Err => US.To_Unbounded_String
+                                ("unbound.config: malformed {{file:name}} "
+                                 & "reference"));
+                        end if;
+                        if not Rec_Maps.Contains (U.Native_Files, Name) then
+                           return
+                             (Ok => False,
+                              Text => US.Null_Unbounded_String,
+                              Err => US.To_Unbounded_String
+                                ("unbound.config: unknown external file "
+                                 & Dq (Name)));
+                        end if;
+                        Append_Checked
+                          (File_Root & "/unbound-file-" & Name);
+                     end;
+                     Scan := Close + 2;
+                  end;
+               end if;
+            end;
+         end loop;
+         return (Ok => True, Text => Acc, Err => US.Null_Unbounded_String);
+      end;
    exception
       when Expansion_Overflow =>
          return
            (Ok => False, Text => US.Null_Unbounded_String,
             Err => US.To_Unbounded_String
               ("expanded native Unbound config exceeds 15728640 bytes"));
+   end Expand_Unbound_Native_At;
+
+   function Expand_Unbound_Native
+     (U : Unbound_Section_T) return Text_Result_T
+   is
+   begin
+      return Expand_Unbound_Native_At (U, "/var/unbound/etc");
    end Expand_Unbound_Native;
 
    function Selector_Err (S : String) return String is
@@ -1928,7 +2025,8 @@ package body Omnid.Cfg is
             end if;
             if not U.Mode_Native
               and then (US.Length (U.Native_Config) > 0
-                or else not Rec_Maps.Is_Empty (U.Native_Resources))
+                or else not Rec_Maps.Is_Empty (U.Native_Resources)
+                or else not Rec_Maps.Is_Empty (U.Native_Files))
             then
                return Errv ("unbound.config requires native mode");
             end if;

@@ -73,7 +73,9 @@ package body Omnid.Rpc is
         when P.Rq_IfWlanApply => "IfWlanApply",
         when P.Rq_DhcpLeasedRunning => "DhcpLeasedRunning",
         when P.Rq_ResolvDeploy => "ResolvDeploy",
-        when P.Rq_ResolvShow => "ResolvShow");
+        when P.Rq_ResolvShow => "ResolvShow",
+        when P.Rq_UnboundFilePublish => "UnboundFilePublish",
+        when P.Rq_UnboundFileDelete => "UnboundFileDelete");
 
    function Is_Unit (K : P.Req_Kind) return Boolean is
      (case K is
@@ -202,6 +204,8 @@ package body Omnid.Rpc is
             Add_Field (Acc, First, "value", Jx.Jstr (Txt (R.Value)));
          when P.Rq_SysctlShow =>
             Add_Field (Acc, First, "name", Jx.Jstr (Txt (R.Name)));
+         when P.Rq_UnboundFilePublish | P.Rq_UnboundFileDelete =>
+            Add_Field (Acc, First, "name", Jx.Jstr (Txt (R.Name)));
          when P.Rq_IfAutoconf =>
             Add_Field (Acc, First, "iface", Jx.Jstr (Txt (R.Iface)));
             Add_Field (Acc, First, "on", Bool_Json (R.On));
@@ -288,6 +292,8 @@ package body Omnid.Rpc is
       elsif Name = "UnboundRunning" then return P.Rq_UnboundRunning;
       elsif Name = "UnboundStop" then return P.Rq_UnboundStop;
       elsif Name = "UnboundStart" then return P.Rq_UnboundStart;
+      elsif Name = "UnboundFilePublish" then return P.Rq_UnboundFilePublish;
+      elsif Name = "UnboundFileDelete" then return P.Rq_UnboundFileDelete;
       elsif Name = "BgpdTest" then return P.Rq_BgpdTest;
       elsif Name = "BgpdRunning" then return P.Rq_BgpdRunning;
       elsif Name = "BgpdStop" then return P.Rq_BgpdStop;
@@ -611,6 +617,10 @@ package body Omnid.Rpc is
                   return Req_Done (Parsed, Bad_Req ("bad SysctlSet fields"));
                end if;
             when P.Rq_SysctlShow =>
+               if not Need_Str (Payload.all, "name", R.Req.Name) then
+                  return Req_Done (Parsed, Bad_Req ("bad name field"));
+               end if;
+            when P.Rq_UnboundFilePublish | P.Rq_UnboundFileDelete =>
                if not Need_Str (Payload.all, "name", R.Req.Name) then
                   return Req_Done (Parsed, Bad_Req ("bad name field"));
                end if;

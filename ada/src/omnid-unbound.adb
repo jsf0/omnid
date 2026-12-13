@@ -2,6 +2,7 @@
 --  src/adapters/unbound.rs (v1.0.4 bd1694b).
 with Ada.Strings.Unbounded;
 with Ada.Containers;
+with Ada.Directories;
 with Omnid.Cfg;
 with Omnid.Jsonx;
 with Omnid.Sys;
@@ -126,7 +127,8 @@ package body Omnid.Unbound is
    ----------------------------------------------------------------
    --  generate (unbound.rs:62)
    ----------------------------------------------------------------
-   function Generate (C : Cfg.Config_T) return Str_Result is
+   function Generate_At
+     (C : Cfg.Config_T; File_Root : String) return Str_Result is
       use Cfg.Rec_Maps;
       U : Cfg.Unbound_Section_T renames C.Unbound;
       Acc : US.Unbounded_String;
@@ -142,7 +144,7 @@ package body Omnid.Unbound is
       if U.Mode_Native then
          declare
             X : constant Cfg.Text_Result_T :=
-              Cfg.Expand_Unbound_Native (U);
+              Cfg.Expand_Unbound_Native_At (U, File_Root);
          begin
             if not X.Ok then
                return (Ok => False, Err => X.Err);
@@ -256,7 +258,34 @@ package body Omnid.Unbound is
          US.Append (Acc, ASCII.HT & "forward-first: no" & ASCII.LF);
       end if;
       return (Ok => True, Err => Acc);
+   end Generate_At;
+
+   function Generate (C : Cfg.Config_T) return Str_Result is
+   begin
+      return Generate_At (C, "/var/unbound/etc");
    end Generate;
+
+   function Stage_Native_Files
+     (U : Cfg.Unbound_Section_T; Tmpdir : String) return Str_Result
+   is
+      Fc : Cfg.Rec_Maps.Cursor := Cfg.Rec_Maps.First (U.Native_Files);
+      use type Cfg.Rec_Maps.Cursor;
+   begin
+      while Fc /= Cfg.Rec_Maps.No_Element loop
+         declare
+            Path : constant String :=
+              Tmpdir & "/unbound-file-" & Cfg.Rec_Maps.Key (Fc);
+            W : constant Sys.Op_Status :=
+              Sys.Atomic_Write (Path, Cfg.Rec_Maps.Element (Fc), 8#600#);
+         begin
+            if not W.Ok then
+               return (Ok => False, Err => W.Err);
+            end if;
+         end;
+         Cfg.Rec_Maps.Next (Fc);
+      end loop;
+      return (Ok => True, Err => US.Null_Unbounded_String);
+   end Stage_Native_Files;
 
    ----------------------------------------------------------------
    --  validate (unbound.rs:139)
@@ -300,11 +329,18 @@ package body Omnid.Unbound is
          end;
       end loop;
       declare
-         G  : constant Str_Result := Generate (C);
+         G : constant Str_Result := Generate_At (C, Tmpdir);
       begin
          if not G.Ok then
             return G;
          end if;
+         declare
+            S : constant Str_Result := Stage_Native_Files (U, Tmpdir);
+         begin
+            if not S.Ok then
+               return S;
+            end if;
+         end;
          declare
             Text : US.Unbounded_String := G.Err;
          begin
@@ -384,20 +420,148 @@ package body Omnid.Unbound is
       end;
    end Validate;
 
+   function Artifact_Dir (Path : String) return String is
+   begin
+      for I in reverse Path'Range loop
+         if Path (I) = '/' then
+            if I = Path'First then
+               return "/";
+            end if;
+            return Path (Path'First .. I - 1);
+         end if;
+      end loop;
+      return ".";
+   end Artifact_Dir;
+
+   function Published_File_Path (Root, Name : String) return String is
+     (Root & "/unbound-file-" & Name);
+
+   function File_Content_Matches (Path, Content : String) return Boolean is
+      R : constant Sys.Read_Result :=
+        Sys.Read_Regfile_Capped (Path, Sys.Artifact_Read_Cap);
+      use type Sys.Read_Kind;
+   begin
+      return R.Kind = Sys.Read_Ok
+        and then US.To_String (R.Content) = Content;
+   end File_Content_Matches;
+
+   function Sync_Files
+     (C, Old         : Cfg.Config_T;
+      Boot_Artifact  : String;
+      Published_Root : String;
+      Publish        : access function (Name : String) return Run_R;
+      Delete         : access function (Name : String) return Run_R;
+      Changed        : out Boolean) return Str_Result
+   is
+      Fc : Cfg.Rec_Maps.Cursor := Cfg.Rec_Maps.First (C.Unbound.Native_Files);
+      use type Cfg.Rec_Maps.Cursor;
+   begin
+      Changed := False;
+      while Fc /= Cfg.Rec_Maps.No_Element loop
+         declare
+            Name      : constant String := Cfg.Rec_Maps.Key (Fc);
+            Content   : constant String := Cfg.Rec_Maps.Element (Fc);
+            Source    : constant String :=
+              Artifact_Dir (Boot_Artifact) & "/unbound-file-" & Name;
+            Published : constant String :=
+              Published_File_Path (Published_Root, Name);
+         begin
+            if not File_Content_Matches (Source, Content) then
+               declare
+                  W : constant Sys.Op_Status :=
+                    Sys.Atomic_Write (Source, Content, 8#600#);
+               begin
+                  if not W.Ok then
+                     return (Ok => False, Err => W.Err);
+                  end if;
+                  Changed := True;
+               end;
+            end if;
+            if not File_Content_Matches (Published, Content) then
+               declare
+                  R : constant Run_R := Publish (Name);
+               begin
+                  if not R.Ok then
+                     return (Ok => False, Err => R.Rpc);
+                  end if;
+                  if R.Code /= 0 then
+                     return Err ("unbound file publish " & Name & ": "
+                       & Trim_Ascii (US.To_String (R.Err)));
+                  end if;
+                  Changed := True;
+               end;
+            end if;
+         end;
+         Cfg.Rec_Maps.Next (Fc);
+      end loop;
+      Fc := Cfg.Rec_Maps.First (Old.Unbound.Native_Files);
+      while Fc /= Cfg.Rec_Maps.No_Element loop
+         declare
+            Name : constant String := Cfg.Rec_Maps.Key (Fc);
+         begin
+            if not Cfg.Rec_Maps.Contains (C.Unbound.Native_Files, Name) then
+               declare
+                  Published : constant String :=
+                    Published_File_Path (Published_Root, Name);
+                  Source    : constant String :=
+                    Artifact_Dir (Boot_Artifact) & "/unbound-file-" & Name;
+               begin
+                  if Ada.Directories.Exists (Published) then
+                     declare
+                        R : constant Run_R := Delete (Name);
+                     begin
+                        if not R.Ok then
+                           return (Ok => False, Err => R.Rpc);
+                        end if;
+                        if R.Code /= 0 then
+                           return Err ("unbound file delete " & Name & ": "
+                             & Trim_Ascii (US.To_String (R.Err)));
+                        end if;
+                        Changed := True;
+                     end;
+                  end if;
+                  if Ada.Directories.Exists (Source) then
+                     declare
+                        W : constant Sys.Op_Status :=
+                          Sys.Unlink_Durable (Source);
+                     begin
+                        if not W.Ok then
+                           return (Ok => False, Err => W.Err);
+                        end if;
+                        Changed := True;
+                     end;
+                  end if;
+               end;
+            end if;
+         end;
+         Cfg.Rec_Maps.Next (Fc);
+      end loop;
+      return (Ok => True, Err => US.Null_Unbounded_String);
+   end Sync_Files;
+
    ----------------------------------------------------------------
    --  apply (unbound.rs:234)
    ----------------------------------------------------------------
-   function Apply
-     (C             : Cfg.Config_T;
-      Old           : Cfg.Config_T;
-      Boot_Artifact : String;
-      Running       : access function return Bool_R;
-      Stop          : access function return Run_R;
-      Start         : access function return Run_R)
+   function Apply_With_Files
+     (C, Old         : Cfg.Config_T;
+      Boot_Artifact  : String;
+      Published_Root : String;
+      Running        : access function return Bool_R;
+      Stop           : access function return Run_R;
+      Start          : access function return Run_R;
+      Publish        : access function (Name : String) return Run_R;
+      Delete         : access function (Name : String) return Run_R)
      return Str_Result
    is
       Was_Managed : constant Boolean := Old.Unbound.Present;
+      Files_Changed : Boolean := False;
+      Sync : constant Str_Result := Sync_Files
+        (C, Old, Boot_Artifact, Published_Root, Publish, Delete,
+         Files_Changed);
    begin
+      if not Sync.Ok then
+         return Sync;
+      end if;
       if not C.Unbound.Present then
          --  leaving the config entirely: stop if we managed it
          if Was_Managed then
@@ -427,7 +591,7 @@ package body Omnid.Unbound is
       end if;
       --  Some(u): write the artifact, converge the service
       declare
-         G      : constant Str_Result := Generate (C);
+         G      : constant Str_Result := Generate_At (C, Published_Root);
          Text   : US.Unbounded_String;
       begin
          if not G.Ok then
@@ -438,7 +602,7 @@ package body Omnid.Unbound is
             Current : constant US.Unbounded_String :=
               Sys.Read_File_Or_Default (Boot_Artifact);
             Artifact_Changed : constant Boolean :=
-              Current /= Text;
+              Current /= Text or else Files_Changed;
             W : constant Sys.Op_Status :=
               Sys.Atomic_Write (Boot_Artifact,
                                 US.To_String (Text), 8#600#);
@@ -518,15 +682,40 @@ package body Omnid.Unbound is
          end;
       end;
       return (Ok => True, Err => US.Null_Unbounded_String);
+   end Apply_With_Files;
+
+   function Unsupported_File_Op (Name : String) return Run_R is
+   begin
+      return
+        (Ok => False, Code => -1, Outp => US.Null_Unbounded_String,
+         Err => US.Null_Unbounded_String,
+         Rpc => US.To_Unbounded_String
+           ("external Unbound files require the file-aware adapter"));
+   end Unsupported_File_Op;
+
+   function Apply
+     (C             : Cfg.Config_T;
+      Old           : Cfg.Config_T;
+      Boot_Artifact : String;
+      Running       : access function return Bool_R;
+      Stop          : access function return Run_R;
+      Start         : access function return Run_R)
+     return Str_Result
+   is
+   begin
+      return Apply_With_Files
+        (C, Old, Boot_Artifact, "/var/unbound/etc", Running, Stop, Start,
+         Unsupported_File_Op'Access, Unsupported_File_Op'Access);
    end Apply;
 
    ----------------------------------------------------------------
    --  verify (unbound.rs:269)
    ----------------------------------------------------------------
-   function Verify
-     (C             : Cfg.Config_T;
-      Boot_Artifact : String;
-      Running       : access function return Bool_R)
+   function Verify_Files
+     (C              : Cfg.Config_T;
+      Boot_Artifact  : String;
+      Published_Root : String;
+      Running        : access function return Bool_R)
      return Str_Result
    is
    begin
@@ -549,7 +738,7 @@ package body Omnid.Unbound is
          end if;
       end;
       declare
-         G : constant Str_Result := Generate (C);
+         G : constant Str_Result := Generate_At (C, Published_Root);
       begin
          if not G.Ok then
             return G;
@@ -564,11 +753,40 @@ package body Omnid.Unbound is
             end if;
          end;
       end;
+      declare
+         Fc : Cfg.Rec_Maps.Cursor :=
+           Cfg.Rec_Maps.First (C.Unbound.Native_Files);
+         use type Cfg.Rec_Maps.Cursor;
+      begin
+         while Fc /= Cfg.Rec_Maps.No_Element loop
+            declare
+               Name : constant String := Cfg.Rec_Maps.Key (Fc);
+            begin
+               if not File_Content_Matches
+                 (Published_File_Path (Published_Root, Name),
+                  Cfg.Rec_Maps.Element (Fc))
+               then
+                  return Err
+                    ("verify unbound: published external file " & Name
+                     & " differs from the committed config");
+               end if;
+            end;
+            Cfg.Rec_Maps.Next (Fc);
+         end loop;
+      end;
       return (Ok => True, Err => US.Null_Unbounded_String);
-   end Verify;
+   end Verify_Files;
 
-   ----------------------------------------------------------------
-   --  state_line (unbound.rs:291)
+   function Verify
+     (C             : Cfg.Config_T;
+      Boot_Artifact : String;
+      Running       : access function return Bool_R)
+     return Str_Result
+   is
+   begin
+      return Verify_Files
+        (C, Boot_Artifact, "/var/unbound/etc", Running);
+   end Verify;
    ----------------------------------------------------------------
    function State_Line
      (Boot_Artifact : String;
@@ -603,14 +821,75 @@ package body Omnid.Unbound is
         & ",artifact:" & US.To_String (Artifact);
    end State_Line;
 
+   function Published_File_Hash (Root, Name : String) return String is
+      F : constant Sys.Read_Result := Sys.Read_Regfile_Capped
+        (Published_File_Path (Root, Name), Sys.Artifact_Read_Cap);
+   begin
+      if F.Kind = Sys.Read_Ok then
+         declare
+            H : constant Sys.Hash_Result :=
+              Sys.Sha256_Hex (US.To_String (F.Content));
+         begin
+            if H.Ok then
+               return H.Hex;
+            end if;
+         end;
+      end if;
+      return "<none>";
+   end Published_File_Hash;
+
+   function State_Line_Resources
+     (C              : Cfg.Config_T;
+      Boot_Artifact  : String;
+      Published_Root : String;
+      Running        : access function return Bool_R) return String
+   is
+      Extra : US.Unbounded_String;
+      Fc    : Cfg.Rec_Maps.Cursor :=
+        Cfg.Rec_Maps.First (C.Unbound.Native_Files);
+      use type Cfg.Rec_Maps.Cursor;
+   begin
+      while Fc /= Cfg.Rec_Maps.No_Element loop
+         declare
+            Name : constant String := Cfg.Rec_Maps.Key (Fc);
+         begin
+            US.Append (Extra, ",file:" & Name & ":"
+              & Published_File_Hash (Published_Root, Name));
+         end;
+         Cfg.Rec_Maps.Next (Fc);
+      end loop;
+      return State_Line (Boot_Artifact, Running) & US.To_String (Extra);
+   end State_Line_Resources;
+
+   function State_File_Lines
+     (C : Cfg.Config_T; Published_Root : String) return String
+   is
+      Lines : US.Unbounded_String;
+      Fc    : Cfg.Rec_Maps.Cursor :=
+        Cfg.Rec_Maps.First (C.Unbound.Native_Files);
+      use type Cfg.Rec_Maps.Cursor;
+   begin
+      while Fc /= Cfg.Rec_Maps.No_Element loop
+         declare
+            Name : constant String := Cfg.Rec_Maps.Key (Fc);
+         begin
+            US.Append (Lines, "unbound-file:" & Name & "="
+              & Published_File_Hash (Published_Root, Name) & ASCII.LF);
+         end;
+         Cfg.Rec_Maps.Next (Fc);
+      end loop;
+      return US.To_String (Lines);
+   end State_File_Lines;
+
    ----------------------------------------------------------------
    --  drift (unbound.rs:303)
    ----------------------------------------------------------------
-   function Drift
-     (C             : Cfg.Config_T;
-      Old           : Cfg.Config_T;
-      Boot_Artifact : String;
-      Running       : access function return Bool_R)
+   function Drift_Files
+     (C              : Cfg.Config_T;
+      Old            : Cfg.Config_T;
+      Boot_Artifact  : String;
+      Published_Root : String;
+      Running        : access function return Bool_R)
      return String
    is
       Acc   : US.Unbounded_String;
@@ -650,7 +929,7 @@ package body Omnid.Unbound is
       end;
       if C.Unbound.Present then
          declare
-            G : constant Str_Result := Generate (C);
+            G : constant Str_Result := Generate_At (C, Published_Root);
          begin
             if G.Ok then
                declare
@@ -667,7 +946,56 @@ package body Omnid.Unbound is
             end if;
          end;
       end if;
+      declare
+         Fc : Cfg.Rec_Maps.Cursor :=
+           Cfg.Rec_Maps.First (C.Unbound.Native_Files);
+         use type Cfg.Rec_Maps.Cursor;
+      begin
+         while Fc /= Cfg.Rec_Maps.No_Element loop
+            if not File_Content_Matches
+              (Published_File_Path
+                (Published_Root, Cfg.Rec_Maps.Key (Fc)),
+               Cfg.Rec_Maps.Element (Fc))
+            then
+               Emit ("{"
+                 & Omnid.Jsonx.Jstr ("artifact") & ":"
+                 & Omnid.Jsonx.Jstr
+                   ("unbound-file-" & Cfg.Rec_Maps.Key (Fc)) & ","
+                 & Omnid.Jsonx.Jstr ("mismatch") & ":true}");
+            end if;
+            Cfg.Rec_Maps.Next (Fc);
+         end loop;
+         Fc := Cfg.Rec_Maps.First (Old.Unbound.Native_Files);
+         while Fc /= Cfg.Rec_Maps.No_Element loop
+            declare
+               Name : constant String := Cfg.Rec_Maps.Key (Fc);
+            begin
+               if not Cfg.Rec_Maps.Contains (C.Unbound.Native_Files, Name)
+                 and then Ada.Directories.Exists
+                   (Published_File_Path (Published_Root, Name))
+               then
+                  Emit ("{"
+                    & Omnid.Jsonx.Jstr ("artifact") & ":"
+                    & Omnid.Jsonx.Jstr ("unbound-file-" & Name) & ","
+                    & Omnid.Jsonx.Jstr ("mismatch") & ":true}");
+               end if;
+            end;
+            Cfg.Rec_Maps.Next (Fc);
+         end loop;
+      end;
       return "[" & US.To_String (Acc) & "]";
+   end Drift_Files;
+
+   function Drift
+     (C             : Cfg.Config_T;
+      Old           : Cfg.Config_T;
+      Boot_Artifact : String;
+      Running       : access function return Bool_R)
+     return String
+   is
+   begin
+      return Drift_Files
+        (C, Old, Boot_Artifact, "/var/unbound/etc", Running);
    end Drift;
 
 end Omnid.Unbound;

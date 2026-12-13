@@ -149,6 +149,10 @@ GROUPS = {
         "Bgpd_Policy_T.Defines",
         "Bgpd_Policy_T.Rules",
     ],
+    "bgpd_native": [
+        "Bgpd_Section_T.Mode_Native",
+        "Bgpd_Section_T.Native_Config",
+    ],
     "wireguard": [
         "Config_T.Wireguard",
         "Wg_Section_T.Private_Key",
@@ -895,6 +899,130 @@ route_reflector = true
     )
 
     add(
+        "bgpd-native-document",
+        r"""
+[bgpd]
+enabled = false
+mode = "native"
+config = '''
+# include md5sig ipsec socket dump are commented examples, not directives.
+AS 65010
+router-id 192.0.2.1
+fib-update no
+neighbor 203.0.113.10 {
+    descr "include md5sig ipsec socket dump are descriptive text"
+    remote-as 65020
+}
+network 192.0.2.0/24
+allow from 203.0.113.10
+allow to any prefix 192.0.2.0/24
+'''
+""",
+        ("bgpd_native",),
+    )
+
+    add(
+        "bgpd-native-typed-conflict",
+        r"""
+[bgpd]
+enabled = false
+mode = "native"
+fib_update = true
+config = "AS 65010"
+""",
+        expect="load_reject",
+        reject_contains="mutually exclusive",
+    )
+
+    add(
+        "bgpd-native-missing-config",
+        r"""
+[bgpd]
+enabled = false
+mode = "native"
+""",
+        expect="load_reject",
+        reject_contains="requires config",
+    )
+
+    add(
+        "bgpd-native-config-requires-mode",
+        r"""
+[bgpd]
+enabled = false
+router_id = "192.0.2.1"
+local_as = 65010
+config = "AS 65010"
+""",
+        expect="load_reject",
+        reject_contains="requires native mode",
+    )
+
+    for token in ("include", "md5sig", "ipsec", "socket", "dump"):
+        add(
+            f"bgpd-native-{token}-load-reject",
+            f"""
+[bgpd]
+enabled = false
+mode = "native"
+config = "{token}"
+""",
+            expect="load_reject",
+            reject_contains=token,
+        )
+
+    add(
+        "bgpd-native-escaped-include-load-reject",
+        r"""
+[bgpd]
+enabled = false
+mode = "native"
+config = 'in\clude "/etc/bgpd.extra"'
+""",
+        expect="load_reject",
+        reject_contains="include",
+    )
+
+    add(
+        "bgpd-native-sentinel-include-load-reject",
+        r"""
+[bgpd]
+enabled = false
+mode = "native"
+config = "in\u0001clude /etc/bgpd.extra"
+""",
+        expect="load_reject",
+        reject_contains="bgpd native config: expansion sentinel bytes are not supported",
+    )
+
+    add(
+        "bgpd-native-sentinel-md5sig-load-reject",
+        r"""
+[bgpd]
+enabled = false
+mode = "native"
+config = "tcp md5\u0002sig key deadbeef"
+""",
+        expect="load_reject",
+        reject_contains="bgpd native config: expansion sentinel bytes are not supported",
+    )
+
+    add(
+        "bgpd-native-macro-include-load-reject",
+        r"""
+[bgpd]
+enabled = false
+mode = "native"
+config = '''
+x = "include"
+$x "/etc/bgpd.extra"
+'''
+""",
+        expect="load_reject",
+        reject_contains="macro references are deferred",
+    )
+
+    add(
         "bgpd-multihop-1-rejected",
         r"""
 [bgpd]
@@ -1006,6 +1134,20 @@ fib_update = true
 
 [bgpd.policy]
 rules = ["allow from"]
+""",
+        expect="native_reject",
+    )
+
+    add(
+        "negative-bgpd-native-document-reject",
+        r"""
+[bgpd]
+enabled = false
+mode = "native"
+config = '''
+AS 65010
+this is definitely not valid native bgpd syntax
+'''
 """,
         expect="native_reject",
     )

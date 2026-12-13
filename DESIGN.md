@@ -426,8 +426,9 @@ routes -> pf -> dhcpd** (v0.4).
   remain native-document dependencies, not omnid-managed resources. Same
   absent/false/removed semantics as dhcpd.
 - **BGP daemon** (`[bgpd]`, v0.10.0): the pf/dhcpd/unbound artifact
-  pattern with one crucial difference — a config change on a RUNNING
-  daemon is a SIGHUP **reload**, not a restart: bgpd re-reads
+  pattern with one crucial difference in the default typed mode — a
+  typed-to-typed config change on a RUNNING daemon is a SIGHUP
+  **reload**, not a restart: bgpd re-reads
   /etc/bgpd.conf and soft-reconfigures without dropping established
   sessions (VM-verified: all four bgpd PIDs survive the HUP; an
   `omnid audit --fix` after a hand-edit reloads too, still without a
@@ -526,8 +527,45 @@ routes -> pf -> dhcpd** (v0.4).
     time; `bgpd -n` is the gate. The typed fields plus these two raw
     surfaces cover the intended neighbor and policy workflows without
     implying that arbitrary raw input is valid. Typed `networks` are
-    literal prefixes; the native `network connected/static/priority/
-    rtlabel` statement forms are not currently exposed.
+    literal prefixes; the `network connected/static/priority/rtlabel`
+    statement forms are not exposed by that typed field. They can instead be
+    authored in whole-document native mode, subject to the subset guards below.
+- **BGP whole-document native subset** (`[bgpd] mode = "native"`): the shared
+  `enabled` flag retains service semantics while a nonempty `config` carries
+  the complete native document. `router_id`, `local_as`, `fib_update`,
+  `neighbors`, `networks`, and `policy` are mutually exclusive with native
+  mode even when explicitly empty/default, including empty nested neighbor or
+  policy tables. `config` without native mode and unknown modes fail closed.
+  Canonical TOML preserves the native document through render/parse cycles,
+  including embedded triple-double-quote sequences. Generation emits the
+  standard banner followed by the native bytes and appends only a missing
+  final LF; no typed defaults or filters are inserted. Validation stages the
+  exact generated artifact and delegates syntax authority to `bgpd -n -f`.
+  This is deliberately the first self-contained subset, not a claim that the
+  whole bgpd language is managed.
+- Native lexical ownership guards reject `include`, `md5sig`, `ipsec`,
+  `socket`, and `dump` tokens outside comments and single/double-quoted
+  strings. Includes are unmanaged dependencies; authentication needs managed
+  secret and session semantics; dump/socket need output/control path policy.
+  Unquoted `$` macro references are likewise rejected with deferred-expansion
+  handling so expansion cannot synthesize a restricted keyword. Unquoted
+  backslash and backslash-newline handling follow bgpd's lexer, including
+  continued comments. Expansion-sentinel bytes `0x01` and `0x02` are rejected
+  everywhere, including comments and quoted strings, because bgpd discards them
+  before tokenization. Comments and quoted descriptive occurrences remain
+  legal. Inline ROA/ASPA and non-authenticated RTR are expressible; managed
+  includes, native secrets, custom paths, and macro expansion are future
+  increments.
+- Native lifecycle intentionally differs from typed SIGHUP convergence: any
+  native artifact change and either typed/native transition use stop/start.
+  This covers RTR/session changes without an established checked reload
+  contract and tears down sessions left by old typed MD5 peers. An unchanged
+  native artifact does not restart the service; typed-to-typed reload and MD5
+  reset handling are unchanged. Verify, state hashing, and drift cover native
+  artifact bytes plus requested process state only. RTR caches/sessions,
+  rpki-client output, isakmpd state, MRT output, and other runtime dependencies
+  are outside artifact drift coverage. Native `-n` validation is not hermetic
+  with respect to those dependencies.
 - **IKEv2 daemon** (`[iked]`, v0.12.0) — the last daemon of the
   original adapter contract. The pf/dhcpd/unbound/bgpd artifact
   pattern:

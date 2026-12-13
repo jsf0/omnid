@@ -255,13 +255,16 @@ package body Omnid.Toml is
 
    --  Native daemon documents may contain a triple-double-quote sequence in
    --  comments or quoted native data.  The legacy multiline renderer leaves
-   --  those quotes raw, which would terminate the TOML string.  Keep the
-   --  readable multiline form for ordinary documents and use a fully escaped
-   --  basic string only for this previously unrepresentable case.
+   --  those quotes raw, which would terminate the TOML string.  One or two
+   --  content quotes at the physical end likewise adjoin the multiline
+   --  closing delimiter.  Keep the readable multiline form for ordinary
+   --  documents and use a fully escaped basic string for these cases.
    function Render_Native_Value (S : String) return String is
       B : US.Unbounded_String;
    begin
-      if not Has_Triple_Dq (S) then
+      if not Has_Triple_Dq (S)
+        and then (S'Length = 0 or else S (S'Last) /= '"')
+      then
          return Render_Value (S);
       end if;
       US.Append (B, """");
@@ -676,6 +679,13 @@ package body Omnid.Toml is
    begin
       Put_Line (B, "[bgpd]");
       Put_Line (B, "enabled = " & Img_Bool (G.Enabled));
+      if G.Mode_Native then
+         Put_Line (B, "mode = ""native""");
+         Put_Line
+           (B, "config = "
+             & Render_Native_Value (US.To_String (G.Native_Config)));
+         return;
+      end if;
       Put_Str_Field
         (B, "router_id", Ada.Strings.Unbounded.To_String (G.Router_Id));
       Put_Line (B, "local_as = " & Img32 (G.Local_As));
@@ -3280,14 +3290,60 @@ package body Omnid.Toml is
         Struct_View
           (V,
            "enabled router_id local_as fib_update neighbors "
-           & "networks policy",
+           & "networks policy mode config",
            "BgpdCfg");
-      Saw_Rid : Boolean := False;
-      Saw_As  : Boolean := False;
+      Saw_Rid   : Boolean := False;
+      Saw_As    : Boolean := False;
+      Saw_Config : Boolean := False;
+      Saw_Typed : Boolean := False;
    begin
       --  serde defaults: enabled = true, fib_update = true
       B := (Present => True, Enabled => True, Fib_Update => True,
             others => <>);
+      --  Determine the document mode before descending into typed nested
+      --  records.  Thus even an explicitly empty neighbor/policy table is a
+      --  native/typed conflict, independent of TOML key order.
+      for K in 1 .. Natural (Ent_Vecs.Length (T.Tbl)) loop
+         declare
+            E   : constant Entry_T := Ent_Vecs.Element (T.Tbl, K);
+            Key : constant String := US.To_String (E.Key);
+         begin
+            if Key = "router_id" or else Key = "local_as"
+              or else Key = "fib_update" or else Key = "neighbors"
+              or else Key = "networks" or else Key = "policy"
+            then
+               Saw_Typed := True;
+            elsif Key = "config" then
+               Saw_Config := True;
+            elsif Key = "mode" then
+               declare
+                  M : constant String := US.To_String (Need_Str (E.Ref.all));
+               begin
+                  if M = "native" then
+                     B.Mode_Native := True;
+                  elsif M = "typed" then
+                     B.Mode_Native := False;
+                  else
+                     Fail_At
+                       (T.Pos, T.Len,
+                        "bgpd mode must be 'typed' or 'native'");
+                  end if;
+               end;
+            end if;
+         end;
+      end loop;
+      if B.Mode_Native then
+         if Saw_Typed then
+            Fail_At
+              (T.Pos, T.Len,
+               "bgpd native and typed configuration are mutually exclusive");
+         end if;
+         if not Saw_Config then
+            Fail_At (T.Pos, T.Len, "bgpd native mode requires config");
+         end if;
+      elsif Saw_Config then
+         Fail_At (T.Pos, T.Len, "bgpd config requires native mode");
+      end if;
       for K in 1 .. Natural (Ent_Vecs.Length (T.Tbl)) loop
          declare
             E   : constant Entry_T := Ent_Vecs.Element (T.Tbl, K);
@@ -3295,6 +3351,8 @@ package body Omnid.Toml is
          begin
             if Key = "enabled" then
                B.Enabled := Need_Bool (E.Ref.all);
+            elsif Key = "config" then
+               B.Native_Config := Need_Str (E.Ref.all);
             elsif Key = "router_id" then
                Saw_Rid := True;
                B.Router_Id := Need_Str (E.Ref.all);
@@ -3329,11 +3387,13 @@ package body Omnid.Toml is
             end if;
          end;
       end loop;
-      if not Saw_Rid then
-         Fail_At (T.Pos, T.Len, "missing field `router_id`");
-      end if;
-      if not Saw_As then
-         Fail_At (T.Pos, T.Len, "missing field `local_as`");
+      if not B.Mode_Native then
+         if not Saw_Rid then
+            Fail_At (T.Pos, T.Len, "missing field `router_id`");
+         end if;
+         if not Saw_As then
+            Fail_At (T.Pos, T.Len, "missing field `local_as`");
+         end if;
       end if;
    end Map_Bgpd_Section;
 

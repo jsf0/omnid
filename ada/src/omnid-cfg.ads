@@ -236,14 +236,16 @@ package Omnid.Cfg is
    --  model.rs's BgpdCfg (neighbors/networks are Vecs,
    --  insertion-ordered)
    type Bgpd_Section_T is record
-      Present    : Boolean := False;
-      Enabled    : Boolean := False;
-      Router_Id  : Ada.Strings.Unbounded.Unbounded_String;
-      Local_As   : Interfaces.Unsigned_32 := 0;
-      Fib_Update : Boolean := False;
-      Neighbors  : Bgpd_Neighbor_Vector.Vector;
-      Networks   : Str_Vector.Vector;
-      Policy     : Bgpd_Policy_T;
+      Present       : Boolean := False;
+      Enabled       : Boolean := False;
+      Mode_Native   : Boolean := False;
+      Native_Config : Ada.Strings.Unbounded.Unbounded_String;
+      Router_Id     : Ada.Strings.Unbounded.Unbounded_String;
+      Local_As      : Interfaces.Unsigned_32 := 0;
+      Fib_Update    : Boolean := False;
+      Neighbors     : Bgpd_Neighbor_Vector.Vector;
+      Networks      : Str_Vector.Vector;
+      Policy        : Bgpd_Policy_T;
    end record;
 
    --  model.rs's WgPeer ([[wireguard.<name>.peers]]); Options
@@ -327,6 +329,12 @@ package Omnid.Cfg is
       Ok  : Boolean;
       Err : Ada.Strings.Unbounded.Unbounded_String;
    end record;
+
+   --  Reject native bgpd directives whose external dependencies, secret or
+   --  session semantics, and output/control paths are not managed yet.
+   --  Both Cfg.Check and Bgpd.Generate use this lexical safety boundary.
+   function Check_Bgpd_Native_Document
+     (Document : String) return Check_Result_T;
 
    type Text_Result_T is record
       Ok   : Boolean;

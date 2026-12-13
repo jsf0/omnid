@@ -368,6 +368,25 @@ package body Omnid.Bgpd is
         & "edits are detected by" & ASCII.LF);
       US.Append (Acc, "# `omnid audit` and reverted with `omnid "
         & "audit --fix`." & ASCII.LF);
+      if B.Mode_Native then
+         declare
+            N : constant Cfg.Check_Result_T :=
+              Cfg.Check_Bgpd_Native_Document
+                (US.To_String (B.Native_Config));
+         begin
+            if not N.Ok then
+               return (Ok => False, Err => N.Err);
+            end if;
+         end;
+         US.Append (Acc, B.Native_Config);
+         if US.Length (B.Native_Config) > 0
+           and then US.Element
+             (B.Native_Config, US.Length (B.Native_Config)) /= ASCII.LF
+         then
+            US.Append (Acc, ASCII.LF);
+         end if;
+         return (Ok => True, Err => Acc);
+      end if;
       --  v0.11: operator defines first (bgpd.conf(5) section
       --  order: sets/macros before filters that reference them)
       if not Sv.Is_Empty (B.Policy.Defines) then
@@ -679,6 +698,9 @@ package body Omnid.Bgpd is
      return Str_Result
    is
       Was_Managed : constant Boolean := Old.Bgpd.Present;
+      Mode_Transition : constant Boolean :=
+        (Old.Bgpd.Present and then Old.Bgpd.Mode_Native)
+        /= (C.Bgpd.Present and then C.Bgpd.Mode_Native);
    begin
       if not C.Bgpd.Present then
          --  leaving the config entirely: stop if we managed it
@@ -736,7 +758,29 @@ package body Omnid.Bgpd is
                            return A;
                         end if;
                      end;
-                  elsif Artifact_Changed then
+                  elsif Artifact_Changed or else Mode_Transition then
+                     if C.Bgpd.Mode_Native or else Mode_Transition then
+                        --  Native RTR/session changes have no checked SIGHUP
+                        --  convergence contract.  Restart on native content
+                        --  changes and on either mode transition; this also
+                        --  clears sessions left by old typed MD5 peers.
+                        declare
+                           A : constant Str_Result := Do_Stop (Stop);
+                        begin
+                           if not A.Ok then
+                              return A;
+                           end if;
+                        end;
+                        declare
+                           A : constant Str_Result :=
+                             Do_Start (Running, Start);
+                        begin
+                           if not A.Ok then
+                              return A;
+                           end if;
+                        end;
+                        return (Ok => True, Err => US.Null_Unbounded_String);
+                     end if;
                      --  RELOAD, not restart: established sessions
                      --  and learned routes survive the config
                      --  change

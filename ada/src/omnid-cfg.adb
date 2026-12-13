@@ -854,6 +854,175 @@ package body Omnid.Cfg is
       return "";
    end Selector_Err;
 
+   function Check_Bgpd_Native_Document
+     (Document : String) return Check_Result_T
+   is
+      Pos        : Natural := Document'First;
+      Pending    : Character := ASCII.NUL;
+      Has_Pending : Boolean := False;
+      Token       : US.Unbounded_String;
+      Macro_Err   : constant String :=
+        "bgpd native config: unquoted macro references are deferred; "
+        & "macro expansion is not supported";
+
+      function Is_Alnum (Ch : Character) return Boolean is
+        (Ch in 'a' .. 'z' or else Ch in 'A' .. 'Z'
+         or else Ch in '0' .. '9');
+
+      function Is_Punctuation (Ch : Character) return Boolean is
+        (Ch in '!' .. '/' or else Ch in ':' .. '@'
+         or else Ch in '[' .. '`' or else Ch in '{' .. '~');
+
+      --  parse.y's allowed_in_string, after lgetc(0) has processed
+      --  backslashes.  Quotes only open a quoted string at token start;
+      --  inside an unquoted token they are ordinary punctuation.
+      function Allowed_In_String (Ch : Character) return Boolean is
+        (Is_Alnum (Ch)
+         or else (Is_Punctuation (Ch)
+                  and then Ch /= '(' and then Ch /= ')'
+                  and then Ch /= '{' and then Ch /= '}'
+                  and then Ch /= '<' and then Ch /= '>'
+                  and then Ch /= '!' and then Ch /= '='
+                  and then Ch /= '/' and then Ch /= '#'
+                  and then Ch /= ','));
+
+      function String_Start (Ch : Character) return Boolean is
+        (Is_Alnum (Ch) or else Ch = ':' or else Ch = '_'
+         or else Ch = '*');
+
+      function Restricted (Text : String) return Boolean is
+        (Text = "include" or else Text = "md5sig"
+         or else Text = "ipsec" or else Text = "socket"
+         or else Text = "dump");
+
+      --  Verbatim lgetc(0) semantics for the characters relevant to this
+      --  safety lexer: a backslash quotes the following byte, except that
+      --  backslash-LF splices both bytes away and reading continues.
+      function Read_Unquoted (Ch : out Character) return Boolean is
+      begin
+         while Pos <= Document'Last loop
+            Ch := Document (Pos);
+            Pos := Pos + 1;
+            if Ch = '\' then
+               if Pos > Document'Last then
+                  return False;
+               end if;
+               Ch := Document (Pos);
+               Pos := Pos + 1;
+               if Ch /= ASCII.LF then
+                  return True;
+               end if;
+            else
+               return True;
+            end if;
+         end loop;
+         return False;
+      end Read_Unquoted;
+
+      function Read_Outer (Ch : out Character) return Boolean is
+      begin
+         if Has_Pending then
+            Ch := Pending;
+            Has_Pending := False;
+            return True;
+         end if;
+         return Read_Unquoted (Ch);
+      end Read_Outer;
+
+      --  In a quoted string lgetc(quotec) is raw.  yylex removes a
+      --  backslash only before the active quote, space, tab, or LF; before
+      --  every other byte it keeps the backslash and pushes that byte back.
+      --  Consequently ANY nonempty run of backslashes before a quote leaves
+      --  the quote inside the string; parity does not toggle quote state.
+      procedure Skip_Quoted (Quote : Character) is
+         Ch   : Character;
+         Next : Character;
+      begin
+         while Pos <= Document'Last loop
+            Ch := Document (Pos);
+            Pos := Pos + 1;
+            if Ch = ASCII.LF then
+               null;
+            elsif Ch = '\' then
+               if Pos > Document'Last then
+                  return;
+               end if;
+               Next := Document (Pos);
+               Pos := Pos + 1;
+               if Next = Quote or else Next = ' '
+                 or else Next = ASCII.HT or else Next = ASCII.LF
+               then
+                  null;
+               else
+                  Pos := Pos - 1;
+               end if;
+            elsif Ch = Quote then
+               return;
+            end if;
+         end loop;
+      end Skip_Quoted;
+   begin
+      if Document'Length = 0 then
+         return Errv ("bgpd native mode requires config");
+      end if;
+      --  igetc discards START_EXPAND and DONE_EXPAND before tokenization.
+      --  Fence them before the safety lexer, including in comments/quotes,
+      --  so discarded bytes cannot splice a restricted token back together.
+      for I in Document'Range loop
+         if Document (I) = ASCII.SOH or else Document (I) = ASCII.STX then
+            return Errv
+              ("bgpd native config: expansion sentinel bytes are not supported");
+         end if;
+      end loop;
+      declare
+         Ch : Character;
+      begin
+         while Read_Outer (Ch) loop
+            if Ch = '$' then
+               return Errv (Macro_Err);
+            elsif Ch = '#' then
+               --  Comments consume lgetc(0), so a spliced LF continues the
+               --  comment while a real LF terminates it.
+               while Read_Unquoted (Ch) loop
+                  exit when Ch = ASCII.LF;
+               end loop;
+            elsif Ch = '"' or else Ch = ''' then
+               Skip_Quoted (Ch);
+            elsif String_Start (Ch) then
+               Token := US.To_Unbounded_String ((1 => Ch));
+               declare
+                  Next : Character;
+               begin
+                  loop
+                     exit when not Read_Unquoted (Next);
+                     if Next = '$' then
+                        return Errv (Macro_Err);
+                     elsif Allowed_In_String (Next) then
+                        US.Append (Token, Next);
+                     else
+                        Pending := Next;
+                        Has_Pending := True;
+                        exit;
+                     end if;
+                  end loop;
+               end;
+               declare
+                  Text : constant String := US.To_String (Token);
+               begin
+                  if Restricted (Text) then
+                     return Errv
+                       ("bgpd native config: " & Text
+                        & " is not supported; unmanaged dependencies, "
+                        & "secret/session handling, and output/control "
+                        & "path policy are deferred");
+                  end if;
+               end;
+            end if;
+         end loop;
+      end;
+      return Okv;
+   end Check_Bgpd_Native_Document;
+
    ----------------------------------------------------------------
    --  Check — the model.rs transcription
    ----------------------------------------------------------------
@@ -1328,6 +1497,37 @@ package body Omnid.Cfg is
          declare
             B : constant Bgpd_Section_T := C.Bgpd;
          begin
+            if B.Mode_Native then
+               --  Fib_Update is deliberately absent: true is the legacy
+               --  parser default and is not evidence of a direct-model
+               --  typed/native conflict.  Explicit TOML keys are rejected
+               --  by the parser before this value-level guard.
+               if US.Length (B.Router_Id) > 0 or else B.Local_As /= 0
+                 or else not Bgpd_Neighbor_Vector.Is_Empty (B.Neighbors)
+                 or else not Str_Vector.Is_Empty (B.Networks)
+                 or else not Str_Vector.Is_Empty (B.Policy.Defines)
+                 or else not Str_Vector.Is_Empty (B.Policy.Rules)
+               then
+                  return Errv
+                    ("bgpd: native and typed configuration are "
+                     & "mutually exclusive");
+               end if;
+               if US.Length (B.Native_Config) = 0 then
+                  return Errv ("bgpd native mode requires config");
+               end if;
+               declare
+                  N : constant Check_Result_T :=
+                    Check_Bgpd_Native_Document
+                      (US.To_String (B.Native_Config));
+               begin
+                  if not N.Ok then
+                     return N;
+                  end if;
+               end;
+            elsif US.Length (B.Native_Config) > 0 then
+               return Errv ("bgpd.config requires native mode");
+            end if;
+            if not B.Mode_Native then
             if not Net.Parse_Ipv4 (US.To_String (B.Router_Id)).Ok
             then
                return Errv ("bgpd: bad router_id "
@@ -1548,6 +1748,7 @@ package body Omnid.Cfg is
                   Str_Vector.Next (Rc);
                end loop;
             end;
+            end if;
          end;
       end if;
 

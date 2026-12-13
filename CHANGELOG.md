@@ -5,6 +5,32 @@ history carries the full detail.
 
 ## Unreleased — daemon reliability and recovery hardening (2026-12-10)
 
+### BGP whole-document native mode (2026-12-12)
+
+- Add `[bgpd] mode = "native"` with a nonempty `config` carrying the complete
+  native document and shared `enabled` semantics. Reject every typed-only
+  field, even when explicitly empty/default, and reject `config` without
+  native mode or an unknown mode. Preserve native text through canonical TOML
+  round-trips (including triple-double-quote content), emit the normal banner
+  plus only a missing final LF, and gate staged bytes with `bgpd -n -f`.
+- Label this as the first self-contained BGP native subset, not full
+  `bgpd.conf(5)` coverage. Reject native `include`, `md5sig`, `ipsec`,
+  `socket`, and `dump` tokens plus unquoted `$` macro references outside
+  comments/quoted strings; expansion-sentinel bytes `0x01` and `0x02` are
+  rejected everywhere because bgpd discards them before tokenization.
+  Managed includes, secrets/session handling, custom
+  output/control paths, and macro expansion remain deferred. Native artifact
+  changes and typed/native transitions use stop/start; unchanged native
+  content does not restart, and typed-to-typed SIGHUP/MD5 behavior is
+  unchanged.
+- Verification evidence: 103/103 source-derived fields, 59/59 production
+  cases, 26/26 r1 suites (`ALL-SUITES-GREEN`), the focused native suite, and
+  unchanged 77-line bgpd, 3033-line TOML, 31-line registry, and 928-line
+  transaction differentials. An enabled loopback/high-port native commit, a
+  comment-only restart, tamper detection and repair, and exact
+  baseline/process/artifact restoration completed on r1; external runtime
+  dependencies remain outside artifact drift coverage.
+
 ### Unbound managed external files (2026-12-12)
 
 - Add `[unbound.files]` and `{{file:name}}` references for non-secret native

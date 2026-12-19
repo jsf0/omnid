@@ -555,6 +555,14 @@ package body Omnid.Cli is
       Req : Jx.Json_Value := Jx.Jobjv;
       Op  : US.Unbounded_String;
       Audit_Quiet : Boolean := False;
+      Last : constant Natural := Ada.Command_Line.Argument_Count;
+
+      procedure Reject (Reason : String) is
+      begin
+         Put_Err ("omnid: " & Reason);
+         Jx.Free_Json (Req);
+         Ada.Command_Line.Set_Exit_Status (2);
+      end Reject;
    begin
       declare
          Old : System.Address := Csys.C_Signal (Csys.Sigpipe, null);
@@ -570,12 +578,17 @@ package body Omnid.Cli is
       if Txt (Op) = "commit" then
          declare
             I : Natural := 2;
+            Saw_Timer, Saw_Comment : Boolean := False;
          begin
             while I <= Ada.Command_Line.Argument_Count loop
                declare
                   F : constant String := Ada.Command_Line.Argument (I);
                begin
                   if F = "--confirm" then
+                     if Saw_Timer then
+                        Reject ("commit: --confirm specified twice"); return;
+                     end if;
+                     Saw_Timer := True;
                      I := I + 1;
                      if I > Ada.Command_Line.Argument_Count then
                         Put_Err ("omnid: --confirm needs a non-negative integer (got None)");
@@ -592,10 +605,17 @@ package body Omnid.Cli is
                         Jx.Set (Req, "confirm_secs", Jx.Jintv (N.N));
                      end;
                   elsif F = "--comment" then
+                     if Saw_Comment then
+                        Reject ("commit: --comment specified twice"); return;
+                     end if;
+                     Saw_Comment := True;
                      I := I + 1;
-                     Jx.Set (Req, "comment", Jx.Jstrv
-                       ((if I <= Ada.Command_Line.Argument_Count
-                         then Ada.Command_Line.Argument (I) else "")));
+                     if I > Last or else Ada.Command_Line.Argument (I) in
+                       "--comment" | "--confirm"
+                     then
+                        Reject ("commit: --comment requires comment text"); return;
+                     end if;
+                     Jx.Set (Req, "comment", Jx.Jstrv (Ada.Command_Line.Argument (I)));
                   else
                      Put_Err ("omnid: unknown flag " & Jx.Jstr (F));
                      Ada.Command_Line.Set_Exit_Status (2); return;
@@ -605,6 +625,9 @@ package body Omnid.Cli is
             end loop;
          end;
       elsif Txt (Op) = "rollback" then
+         if Last > 2 then
+            Reject ("rollback takes at most one revision count"); return;
+         end if;
          if Ada.Command_Line.Argument_Count >= 2 then
             declare
                N : constant U64_R := Parse_U64 (Ada.Command_Line.Argument (2));
@@ -617,6 +640,9 @@ package body Omnid.Cli is
             end;
          end if;
       elsif Txt (Op) = "load" then
+         if Last > 2 then
+            Reject ("load takes exactly one file"); return;
+         end if;
          if Ada.Command_Line.Argument_Count < 2 then
             Put_Err ("omnid: load <file> required");
             Ada.Command_Line.Set_Exit_Status (2); return;
@@ -653,6 +679,11 @@ package body Omnid.Cli is
               (if Ada.Command_Line.Argument_Count >= 2
                then Ada.Command_Line.Argument (2) else "");
          begin
+            if (Sub in "ls" | "list") and then Last > 2 then
+               Reject ("secret " & Sub & " takes no names"); return;
+            elsif (Sub in "set" | "rm" | "del") and then Last > 3 then
+               Reject ("secret " & Sub & " takes exactly one name"); return;
+            end if;
             if Sub = "set" then
                if Ada.Command_Line.Argument_Count < 3 then
                   Put_Err ("omnid: secret set <name> required");
@@ -704,6 +735,7 @@ package body Omnid.Cli is
       elsif Txt (Op) = "log" then
          declare
             Count : Interfaces.Unsigned_64 := 25;
+            Saw_Count : Boolean := False;
             Min_Present : Boolean := False;
             Min : US.Unbounded_String;
             Raw, Follow : Boolean := False;
@@ -712,6 +744,11 @@ package body Omnid.Cli is
                declare
                   F : constant String := Ada.Command_Line.Argument (I);
                begin
+                  if Min_Present and then F in "-w" | "--warn" | "-e" |
+                    "--err" | "-c" | "--crit"
+                  then
+                     Reject ("log accepts one severity filter"); return;
+                  end if;
                   if F = "-f" or else F = "--follow" then Follow := True;
                   elsif F = "-j" or else F = "--json" then Raw := True;
                   elsif F = "-w" or else F = "--warn" then
@@ -728,6 +765,10 @@ package body Omnid.Cli is
                            Put_Err ("omnid: unknown log flag " & Jx.Jstr (F));
                            Ada.Command_Line.Set_Exit_Status (2); return;
                         end if;
+                        if Saw_Count then
+                           Reject ("log accepts one count"); return;
+                        end if;
+                        Saw_Count := True;
                         Count := N.N;
                      end;
                   end if;

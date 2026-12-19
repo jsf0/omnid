@@ -285,8 +285,9 @@ package body Omnid.Txn is
    ----------------------------------------------------------------
    --  parse_cfg / rescue_blob / the artifact paths
    ----------------------------------------------------------------
-   function Parse_Cfg (Text : String) return Parse_Cfg_R is
-      P : constant Toml.Parse_Result_T := Toml.Parse (Text);
+   function Parse_Cfg (Text : String; Strict_Fields : Boolean := False)
+     return Parse_Cfg_R is
+      P : constant Toml.Parse_Result_T := Toml.Parse (Text, Strict_Fields);
    begin
       if not P.Ok then
          return (Ok => False, Err => P.Err);
@@ -1651,11 +1652,7 @@ package body Omnid.Txn is
             D := Omnid.Diff.Unified
               (Txt (Committed_Norm), Cand_Norm);
             if not D.Ok then
-               --  recorded bound (Max_Lines); unreachable for the
-               --  differential corpus
-               return Errv_Json
-                 ("diff",
-                  "input exceeds the Max_Lines bound");
+               return Errv_Json ("diff", Txt (D.Text));
             end if;
             --  status compares stored bytes, while diff compares the
             --  normalized configuration (e.g. a UTF-8 BOM is ignored).
@@ -2483,7 +2480,7 @@ package body Omnid.Txn is
            ("load", "config exceeds the 1 MiB blob identity bound");
       end if;
       declare
-         P : constant Parse_Cfg_R := Parse_Cfg (Content);
+         P : constant Parse_Cfg_R := Parse_Cfg (Content, Strict_Fields => True);
       begin
          if not P.Ok then
             return Errv_Json ("parse", Txt (P.Err));

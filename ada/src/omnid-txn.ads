@@ -62,7 +62,8 @@ package Omnid.Txn is
       end case;
    end record;
 
-   function Parse_Cfg (Text : String) return Parse_Cfg_R;
+   function Parse_Cfg (Text : String; Strict_Fields : Boolean := False)
+     return Parse_Cfg_R;
 
    ----------------------------------------------------------------
    --  rescue_blob (txn.rs:44): the config of last resort —

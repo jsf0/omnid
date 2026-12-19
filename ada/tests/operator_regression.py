@@ -72,4 +72,72 @@ with tempfile.TemporaryDirectory(prefix="omnid-ops-") as tmp:
           marker.get("ok") is True and marker.get("changed") is True
           and "block all # (no changes)" in marker.get("detail", ""), marker)
 
+    fixture = root / "file with space.toml"
+    fixture.write_text(base)
+    for argv in (["load", str(fixture), "other"], ["rollback", "1", "--preview"],
+                 ["secret", "rm", "a", "b"], ["secret", "del", "a", "b"],
+                 ["secret", "ls", "a"], ["secret", "list", "a"], ["secret", "set", "a", "b"],
+                 ["commit", "--comment"], ["commit", "--comment", "--confirm"],
+                 ["commit", "--confirm", "90", "--confirm", "1"],
+                 ["commit", "--comment", "a", "--comment", "b"],
+                 ["log", "-w", "-c"], ["log", "2", "4"]):
+        p = subprocess.run([cli, *argv], env=env, capture_output=True, input=b"fixture", timeout=5, check=False)
+        check(f"reject malformed {argv}", p.returncode == 2 and not p.stdout and bool(p.stderr), p.stderr)
+    for argv in (["commit", "--comment", ""], ["commit", "--comment", "hello world", "--confirm", "90"],
+                 ["load", str(fixture)], ["rollback", "1"], ["log", "3", "-w"]):
+        p = subprocess.run([cli, *argv], env=env, capture_output=True, timeout=5, check=False)
+        check(f"valid argv reaches private socket {argv[0]}", p.returncode == 3, p.stderr)
+
+    def load(text):
+        fixture.write_text(text)
+        run = subprocess.run([diff, root, fixture], capture_output=True, text=True, timeout=5, check=True)
+        return json.loads(run.stdout)
+
+    good = base + '[interfaces.em0]\ndescription = "old-label"\n[firewall.tables]\nmyhosts = ["192.0.2.1"]\n'
+    for bad, key, table in ((good.replace("description", "descripton"), "descripton", "Interface"),
+                            (base + "[firewal]\n", "firewal", "root"),
+                            (base.replace("protect =", '"protect ports" ='), "protect ports", "Management")):
+        assert load(good)["ok"]
+        result = load(bad)
+        check(f"reject unknown {key!r} without replacing staged file",
+              not result["ok"] and key in result.get("detail", "") and table in result.get("detail", "")
+              and candidate.read_text() == good, result)
+
+    rules = [f"pass out inet proto tcp to 192.0.2.1 port {8000+i}" for i in range(300)]
+
+    def policy(lines):
+        return base.replace('["block all"]', json.dumps(lines))
+
+    long = policy(rules)
+    for label, before, after, minus, plus in (
+        ("equal", long, long, [], []),
+        ("middle edit", long, long.replace("port 8150", "port 9500"), ["port 8150"], ["port 9500"]),
+        ("insert at start", long, policy(["block all", *rules]), [], ["block all"]),
+        ("remove last", long, policy(rules[:-1]), ["port 8299"], []),
+        ("full replacement", policy(["block all", "block in"]), long, ["block all", "block in"], rules),
+    ):
+        result = response(before, after)
+        lines = result.get("detail", "").splitlines()
+        check(f"large diff: {label}", result["ok"] and result["changed"] == bool(minus or plus)
+              and len([s for s in lines if s.startswith("  - ")]) == len(minus)
+              and len([s for s in lines if s.startswith("  + ")]) == len(plus)
+              and all(any(s.startswith("  - ") and t in s for s in lines) for t in minus)
+              and all(any(s.startswith("  + ") and t in s for s in lines) for t in plus),
+              f"{len(lines)} output lines; ok={result['ok']}")
+
+    # A changed block can contain unchanged lines; it must use the same
+    # redaction pass as the LCS output and never include an embedded value.
+    wifi = '\n[interfaces.em0.wireless]\nnwid = "testnet"\nchan = 6\nwpakey = "{}"\n'
+    old, new = "fixture-one", "fixture-two"
+    result = response(long + wifi.format(old), long + wifi.format(new))
+    detail = result.get("detail", "")
+    check("large diff redacts both sides", result["ok"] and result["changed"]
+          and detail.count("<redacted>") == 2 and old not in detail and new not in detail,
+          "fixture values withheld")
+
+    # Legacy decoding of already stored configurations must not be made
+    # strict by the staging-time check.
+    result = response(base + "[legacy_extension]\n", base)
+    check("stored legacy fields remain readable", result["ok"] and not result["changed"], result)
+
 raise SystemExit(bool(failures))

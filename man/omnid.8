@@ -94,10 +94,16 @@ Compare the normalized candidate and committed configurations.
 If their stored text differs but their normalized configuration matches,
 for example due to a comment or a UTF-8 byte order mark, report that
 distinction explicitly.
+For inputs longer than 256 normalized lines, omit the common prefix and
+suffix and show the remaining lines as one replacement block, including
+any unchanged lines between edits.
+If that block exceeds 2 MiB, report an error rather than a partial diff.
 .It Cm load Ar file
 Adopt
 .Ar file
 (a TOML document) as the working candidate.
+Unknown fields in typed tables are rejected before the current candidate
+is replaced; names in map tables such as firewall tables remain user-defined.
 Nothing reaches the running system.
 .It Cm commit Op Fl -confirm Ar N Op Fl -comment Ar comment
 Apply the candidate as a verified transaction.
@@ -111,6 +117,9 @@ session or the daemon dies (the deadline lives in
 .Pa /var/omnid/pending.json ) .
 .Fl -comment
 attaches a free-text comment to the history entry.
+The option requires a value; use an explicitly empty string for an empty
+comment.
+Repeated comment or timer options are usage errors.
 .It Cm confirm
 Keep a pending commit-confirm change (disarm the revert timer).
 .It Cm rollback Op Ar N

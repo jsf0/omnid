@@ -43,6 +43,9 @@ package Omnid.Toml is
       end case;
    end record;
 
-   function Parse (S : String) return Parse_Result_T;
+   --  New loads use strict field names. Retain the legacy decoder for
+   --  reading existing revisions during audit and recovery.
+   function Parse (S : String; Strict_Fields : Boolean := False)
+     return Parse_Result_T;
 
 end Omnid.Toml;

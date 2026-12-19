@@ -873,6 +873,9 @@ package body Omnid.Toml is
    end record;
 
    The_Fail : Fail_T;
+   --  Like The_Fail, this per-call mode is only used under Parse_Lock.
+   Reject_Unknown : Boolean := False;
+   Schema_Error : exception;
 
    --  The parser's failure record is package-global for compatibility
    --  with its pinned formatting code.  Serialize complete parse calls
@@ -2681,6 +2684,35 @@ package body Omnid.Toml is
       raise Parse_Fail;   --  unreachable: Fail_At raises
    end Need_Map_View;
 
+   function Field_List_Contains (Names : String; Key : US.Unbounded_String)
+     return Boolean is
+      use type US.Unbounded_String;
+      P : Integer := Names'First;
+   begin
+      while P <= Names'Last loop
+         declare
+            F : constant Integer := P;
+         begin
+            while P <= Names'Last and then Names (P) /= ' ' loop
+               P := P + 1;
+            end loop;
+            if P > F and then Key = Names (F .. P - 1) then
+               return True;
+            end if;
+            P := P + 1;
+         end;
+      end loop;
+      return False;
+   end Field_List_Contains;
+
+   procedure Unknown_Key (Key : US.Unbounded_String; Table : String; Pos : Natural) is
+   begin
+      --  Never echo the value or its source line in schema diagnostics.
+      raise Schema_Error with "unknown field " &
+        (if US.Length (Key) <= 96 then Render_Key (US.To_String (Key))
+         else "<long key>") & " in " & Table & " at byte " & Img_N (Pos);
+   end Unknown_Key;
+
    --  a struct view: V_Tbl passes through; a SEQ synthesizes a
    --  positional field table (serde visit_seq, probe-pinned via
    --  policy = [5]); anything else -> "expected struct <Name>"
@@ -2689,6 +2721,13 @@ package body Omnid.Toml is
    is
    begin
       if V.Kind = V_Tbl then
+         if Reject_Unknown then
+            for E of V.Tbl loop
+               if not Field_List_Contains (Names, E.Key) then
+                  Unknown_Key (E.Key, Struct, E.Ref.Pos);
+               end if;
+            end loop;
+         end if;
          return V;
       elsif V.Kind = V_Arr or else V.Kind = V_Arr_Tbl then
          declare
@@ -2703,7 +2742,12 @@ package body Omnid.Toml is
                loop
                   Start := Start + 1;
                end loop;
-               exit when Start > Names'Last;
+               if Start > Names'Last then
+                  if Reject_Unknown then
+                     raise Schema_Error with "extra positional field in " & Struct;
+                  end if;
+                  exit;
+               end if;
                declare
                   Fin : Natural := Start;
                begin
@@ -3677,6 +3721,8 @@ package body Omnid.Toml is
                      Ent_Vecs.Next (Cm);
                   end loop;
                end;
+            elsif Reject_Unknown then
+               Unknown_Key (E.Key, "root", E.Ref.Pos);
             end if;
          end;
       end loop;
@@ -3710,6 +3756,10 @@ package body Omnid.Toml is
                US.To_Unbounded_String (Format_Error (T, The_Fail)));
       end;
    exception
+      when E : Schema_Error =>
+         Free (R);
+         return (False, US.To_Unbounded_String
+           ("toml parse: " & Ada.Exceptions.Exception_Message (E)));
       when E : others =>
          Free (R);
          declare
@@ -3724,10 +3774,12 @@ package body Omnid.Toml is
          end;
    end Parse_Unlocked;
 
-   function Parse (S : String) return Parse_Result_T is
+   function Parse (S : String; Strict_Fields : Boolean := False)
+     return Parse_Result_T is
    begin
       Parse_Lock.Acquire;
       begin
+         Reject_Unknown := Strict_Fields;
          declare
             R : constant Parse_Result_T := Parse_Unlocked (S);
          begin

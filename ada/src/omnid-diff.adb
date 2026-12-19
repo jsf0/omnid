@@ -77,15 +77,9 @@ package body Omnid.Diff is
       end loop;
    end Get_Line;
 
-   function Unified (A, B : String) return Str_Result
+   function Small_Diff (A, B : String; N, M : Natural) return Str_Result
    is
-      N : constant Natural := Lines_Count (A);
-      M : constant Natural := Lines_Count (B);
    begin
-      if N > Max_Lines or else M > Max_Lines then
-         return (Ok => False, Changed => False,
-                 Text => +"input exceeds Max_Lines");
-      end if;
       declare
          Al : array (1 .. N) of US.Unbounded_String;
          Bl : array (1 .. M) of US.Unbounded_String;
@@ -151,6 +145,110 @@ package body Omnid.Diff is
          end if;
          return (Ok => True, Changed => Dels /= 0 or else Adds /= 0,
                  Text => Acc);
+      end;
+   end Small_Diff;
+
+   --  Show the changed interval rather than minimizing its edit script.
+   --  [first, end) cursors advance a whole line at a time; no line table.
+   function Changed_Block (A, B : String) return Str_Result is
+      Af : Integer := A'First;
+      Bf : Integer := B'First;
+      Ae : Integer := A'Last + 1;
+      Be : Integer := B'Last + 1;
+      Acc : US.Unbounded_String;
+
+      function Next (S : String; F, E : Integer) return Integer is
+         P : Integer := F;
+      begin
+         while P < E and then S (P) /= ASCII.LF loop
+            P := P + 1;
+         end loop;
+         return (if P < E then P + 1 else E);
+      end Next;
+
+      function Previous (S : String; F, E : Integer) return Integer is
+         P : Integer := E - 1;
+      begin
+         while P > F and then S (P - 1) /= ASCII.LF loop
+            P := P - 1;
+         end loop;
+         return P;
+      end Previous;
+
+      function Last_Char (S : String; F, E : Integer) return Integer is
+         P : Integer := E - 1;
+      begin
+         if P >= F and then S (P) = ASCII.LF then P := P - 1; end if;
+         if P >= F and then S (P) = ASCII.CR then P := P - 1; end if;
+         return P;
+      end Last_Char;
+
+      function Same_Line (I, J, K, L : Integer) return Boolean is
+        (A (I .. Last_Char (A, I, J)) = B (K .. Last_Char (B, K, L)));
+
+      function Emit (S : String; F, E : Integer; Mark : String) return Boolean is
+         P : Integer := F;
+      begin
+         while P < E loop
+            declare
+               Q : constant Integer := Next (S, P, E);
+               Last : constant Integer := Last_Char (S, P, Q);
+               Room : constant Natural := Max_Review_Bytes - US.Length (Acc);
+            begin
+               if Room < Mark'Length + 1 or else
+                 Last - P + 1 > Room - Mark'Length - 1
+               then
+                  return False;
+               end if;
+               US.Append (Acc, Mark);
+               US.Append (Acc, S (P .. Last));
+               US.Append (Acc, ASCII.LF);
+               P := Q;
+            end;
+         end loop;
+         return True;
+      end Emit;
+   begin
+      while Af < Ae and then Bf < Be loop
+         declare
+            Ap : constant Integer := Next (A, Af, Ae);
+            Bp : constant Integer := Next (B, Bf, Be);
+         begin
+            exit when not Same_Line (Af, Ap, Bf, Bp);
+            Af := Ap; Bf := Bp;
+         end;
+      end loop;
+      while Af < Ae and then Bf < Be loop
+         declare
+            Ap : constant Integer := Previous (A, Af, Ae);
+            Bp : constant Integer := Previous (B, Bf, Be);
+         begin
+            exit when not Same_Line (Ap, Ae, Bp, Be);
+            Ae := Ap; Be := Bp;
+         end;
+      end loop;
+      if Af = Ae and then Bf = Be then
+         return (True, False, +("  (no changes)" & ASCII.LF));
+      end if;
+      if not Emit (A, Af, Ae, "  - ") or else not Emit (B, Bf, Be, "  + ") then
+         return (False, False, +"changed block exceeds the 2 MiB review limit; split the change");
+      end if;
+      return (True, True, Acc);
+   end Changed_Block;
+
+   function Unified (A, B : String) return Str_Result is
+   begin
+      if A = B then
+         return (True, False, +("  (no changes)" & ASCII.LF));
+      end if;
+      declare
+         N : constant Natural := Lines_Count (A);
+         M : constant Natural := Lines_Count (B);
+      begin
+         if N > Max_Lines or else M > Max_Lines then
+            return Changed_Block (A, B);
+         end if;
+         return Small_Diff (A, B, N, M);
       end;
    end Unified;
 

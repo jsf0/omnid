@@ -5,6 +5,7 @@ T=$(cd "$(dirname "$0")" && pwd)
 A=$(cd "$T/.." && pwd)
 OUT="$T/out"
 mkdir -p "$OUT" "$A/bin" "$A/obj"
+cd "$OUT"
 gnatmake -D "$A/obj" \
   -I"$A/src" -I"$A/../spark-core/src" \
   -o "$A/bin/bgpd-native-test" "$A/bgpd_native_test.adb" \
@@ -13,4 +14,7 @@ gnatmake -D "$A/obj" \
     cat "$OUT/bgpd-native-build.log"
     exit 1
   }
-"$A/bin/bgpd-native-test"
+umask 077
+ROOT=$(mktemp -d "${TMPDIR:-/tmp}/omnid-bgpd-native.XXXXXXXX")
+trap 'rm -rf "$ROOT"' EXIT
+"$A/bin/bgpd-native-test" "$ROOT"

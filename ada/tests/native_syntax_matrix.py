@@ -153,9 +153,6 @@ GROUPS = {
         "Bgpd_Section_T.Mode_Native",
         "Bgpd_Section_T.Native_Config",
     ],
-    "bgpd_resources": [
-        "Bgpd_Section_T.Native_Resources",
-    ],
     "wireguard": [
         "Config_T.Wireguard",
         "Wg_Section_T.Private_Key",
@@ -176,6 +173,22 @@ GROUPS = {
 
 CASES = []
 COVERED = set()
+
+def bgpd_verbatim_doc(work):
+    return (
+        'peer_as = "65020"\n'
+        "AS 65010\n"
+        "router-id 127.0.0.1\n"
+        "fib-update no\n"
+        "listen on 127.0.0.1 port 11790\n"
+        f'socket "{work / "bgpd.sock"}"\n'
+        f'dump all in "{work / "bgpd-mrt-%H%M"}" 300\n'
+        "neighbor 203.0.113.10 {\n"
+        "    remote-as $peer_as\n"
+        "    tcp md5sig key deadbeef\n"
+        "}\n"
+        f'include "{work / "bgpd-verbatim-extra.conf"}"\n'
+    )
 
 
 def add(name, toml, groups=(), expect="ok", reject_contains=""):
@@ -229,7 +242,7 @@ def random_key():
     return result.stdout.strip()
 
 
-def build_cases(secret):
+def build_cases(secret, bgpd_document):
     add(
         "management-pf-full",
         r"""
@@ -925,86 +938,11 @@ allow to any prefix 192.0.2.0/24
     )
 
     add(
-        "bgpd-native-managed-resource",
-        r"""
-[bgpd]
-enabled = false
-mode = "native"
-config = '''
-AS 65010
-router-id 192.0.2.1
-fib-update no
-include "{{resource:neighbors}}"
-network 192.0.2.0/24
-allow from 203.0.113.10
-allow to any prefix 192.0.2.0/24
-'''
-
-[bgpd.resources]
-neighbors = '''
-neighbor 203.0.113.10 {
-    descr "managed native resource"
-    remote-as 65020
-}
-'''
-        """,
-        ("bgpd_resources",),
-    )
-
-    add(
-        "bgpd-native-unknown-resource-load-reject",
-        r"""
-[bgpd]
-enabled = false
-mode = "native"
-config = 'include "{{resource:missing}}"'
-        """,
-        expect="load_reject",
-        reject_contains="unknown managed resource",
-    )
-
-    add(
-        "bgpd-native-nested-resource-load-reject",
-        r"""
-[bgpd]
-enabled = false
-mode = "native"
-config = 'include "{{resource:outer}}"'
-
-[bgpd.resources]
-outer = 'include "{{resource:inner}}"'
-inner = "AS 65020"
-        """,
-        expect="load_reject",
-        reject_contains="nested include is not supported",
-    )
-
-    add(
-        "bgpd-native-bad-resource-name-load-reject",
-        r"""
-[bgpd]
-enabled = false
-mode = "native"
-config = "AS 65010"
-
-[bgpd.resources]
-"bad name" = "AS 65020"
-        """,
-        expect="load_reject",
-        reject_contains="bad resource name",
-    )
-
-    add(
-        "bgpd-typed-resources-load-reject",
-        r"""
-[bgpd]
-enabled = false
-
-[bgpd.resources]
-peer = "AS 65020"
-        """,
-        expect="load_reject",
-        reject_contains="requires native mode",
+        "bgpd-verbatim-document",
+        "[bgpd]\nenabled = false\nmode = \"native\"\nconfig = '''\n"
+        + bgpd_document
+        + "'''\n",
+        ("bgpd_native",),
     )
 
     add(
@@ -1044,68 +982,19 @@ config = "AS 65010"
         reject_contains="requires native mode",
     )
 
-    for token in ("include", "md5sig", "ipsec", "socket", "dump"):
-        add(
-            f"bgpd-native-{token}-load-reject",
-            f"""
-[bgpd]
-enabled = false
-mode = "native"
-config = "{token}"
-""",
-            expect="load_reject",
-            reject_contains=token,
-        )
-
     add(
-        "bgpd-native-escaped-include-load-reject",
+        "bgpd-composed-resources-reject",
         r"""
 [bgpd]
 enabled = false
 mode = "native"
-config = 'in\clude "/etc/bgpd.extra"'
-""",
-        expect="load_reject",
-        reject_contains="include",
-    )
+config = "AS 65010"
 
-    add(
-        "bgpd-native-sentinel-include-load-reject",
-        r"""
-[bgpd]
-enabled = false
-mode = "native"
-config = "in\u0001clude /etc/bgpd.extra"
+[bgpd.resources]
+peer = "AS 65020"
 """,
         expect="load_reject",
-        reject_contains="bgpd native config: expansion sentinel bytes are not supported",
-    )
-
-    add(
-        "bgpd-native-sentinel-md5sig-load-reject",
-        r"""
-[bgpd]
-enabled = false
-mode = "native"
-config = "tcp md5\u0002sig key deadbeef"
-""",
-        expect="load_reject",
-        reject_contains="bgpd native config: expansion sentinel bytes are not supported",
-    )
-
-    add(
-        "bgpd-native-macro-include-load-reject",
-        r"""
-[bgpd]
-enabled = false
-mode = "native"
-config = '''
-x = "include"
-$x "/etc/bgpd.extra"
-'''
-""",
-        expect="load_reject",
-        reject_contains="macro references are deferred",
+        reject_contains="native config is verbatim",
     )
 
     add(
@@ -1239,23 +1128,6 @@ this is definitely not valid native bgpd syntax
     )
 
     add(
-        "negative-bgpd-native-resource-reject",
-        r"""
-[bgpd]
-enabled = false
-mode = "native"
-config = '''
-AS 65010
-include "{{resource:bad}}"
-'''
-
-[bgpd.resources]
-bad = "this is definitely not valid native bgpd syntax"
-""",
-        expect="native_reject",
-    )
-
-    add(
         "negative-iked-native-reject",
         r"""
 [iked]
@@ -1279,18 +1151,6 @@ def main():
         "peer3": random_key(),
         "psk1": random_key(),
     }
-    build_cases(key_values)
-
-    required = source_fields()
-    missing = sorted(required - COVERED)
-    extra = sorted(COVERED - required)
-    if missing or extra:
-        print("FAIL coverage inventory")
-        print("missing:", *missing, sep="\n  ")
-        print("unexpected:", *extra, sep="\n  ")
-        return 1
-    print(f"coverage: {len(required)}/{len(required)} typed semantic fields")
-
     baseline = run([OMNID, "status"])
     if baseline.returncode != 0:
         print("FAIL baseline omnid status:", baseline.stderr.strip())
@@ -1305,7 +1165,19 @@ def main():
     baseline_hash = hashlib.sha256(COMMITTED.read_bytes()).hexdigest()
 
     work = Path(tempfile.mkdtemp(prefix="omnid-native-syntax-", dir="/var/omnid/tmp"))
-    work.chmod(0o700)
+    bgpd_document = bgpd_verbatim_doc(work)
+    build_cases(key_values, bgpd_document)
+    required = source_fields()
+    missing = sorted(required - COVERED)
+    extra = sorted(COVERED - required)
+    if missing or extra:
+        print("FAIL coverage inventory")
+        print("missing:", *missing, sep="\n  ")
+        print("unexpected:", *extra, sep="\n  ")
+        shutil.rmtree(work)
+        return 1
+    print(f"coverage: {len(required)}/{len(required)} typed semantic fields")
+
     snapshot = work / "committed.conf"
     shutil.copyfile(COMMITTED, snapshot)
     snapshot.chmod(0o600)
@@ -1322,8 +1194,12 @@ def main():
     installed = []
     results = []
     try:
+        include_path = work / "bgpd-verbatim-extra.conf"
+        include_path.write_text("allow from any\n")
+        include_path.chmod(0o600)
         for name, value in secret_values.items():
-            if (SECRETS / name).exists():
+            path = SECRETS / name
+            if path.exists() or path.is_symlink():
                 raise RuntimeError(f"refusing to replace pre-existing secret {name}")
             result = run([OMNID, "secret", "set", name], value)
             if result.returncode != 0:
@@ -1375,6 +1251,25 @@ def main():
                     checked = run([OMNID, "check"])
                     ok = checked.returncode == 0
                     detail = (checked.stdout + checked.stderr).strip()
+            if case["name"] == "bgpd-verbatim-document" and loaded.returncode == 0:
+                displayed = run([OMNID, "diff"])
+                display_text = displayed.stdout + displayed.stderr
+                fingerprint = hashlib.sha256(bgpd_document.encode()).hexdigest()
+                leaked = any(
+                    marker in display_text
+                    for marker in ("deadbeef", "bgpd-verbatim-extra.conf", "$peer_as")
+                )
+                if (
+                    displayed.returncode != 0
+                    or fingerprint not in display_text
+                    or "native-sha256:" not in display_text
+                    or leaked
+                ):
+                    ok = False
+                    detail += (
+                        "\nDISPLAY: native diff did not replace source content "
+                        "with its SHA-256 fingerprint (details suppressed)"
+                    )
             results.append((case["name"], ok, detail))
             print(("PASS " if ok else "FAIL ") + case["name"])
             if not ok:

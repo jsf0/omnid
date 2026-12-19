@@ -28,6 +28,12 @@ package Omnid.Toml is
    --  naming parity with model.rs (normalized())
    function Normalize (C : Cfg.Config_T) return String renames Render;
 
+   --  Operator-display form.  Typed configuration is byte-identical to Render.
+   --  Native documents are opaque because they may contain native credentials:
+   --  their source is represented by SHA-256 rather than displayed verbatim.
+   --  This never affects canonical storage, artifact generation, or rollback.
+   function Render_For_Display (C : Cfg.Config_T) return Cfg.Text_Result_T;
+
    --  model.rs Config::parse(): toml::from_str with the
    --  "toml parse: " prefix on errors.  Ok carries the semantic
    --  config; Err carries the FULL byte-parity error text (the

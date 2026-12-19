@@ -529,57 +529,51 @@ routes -> pf -> dhcpd** (v0.4).
     implying that arbitrary raw input is valid. Typed `networks` are
     literal prefixes; the `network connected/static/priority/rtlabel`
     statement forms are not exposed by that typed field. They can instead be
-    authored in whole-document native mode, subject to the subset guards below.
-- **BGP whole-document native subset** (`[bgpd] mode = "native"`): the shared
+    authored in whole-document native mode.
+- **BGP typed versus verbatim native** (`[bgpd] mode = "native"`): the shared
   `enabled` flag retains service semantics while a nonempty `config` carries
   the complete native document. `router_id`, `local_as`, `fib_update`,
   `neighbors`, `networks`, and `policy` are mutually exclusive with native
   mode even when explicitly empty/default, including empty nested neighbor or
-  policy tables. `config` without native mode and unknown modes fail closed.
-  Canonical TOML preserves the native document through render/parse cycles,
-  including embedded triple-double-quote sequences. Generation emits the
-  standard banner followed by the native bytes and appends only a missing
-  final LF; outside managed include statements it copies raw source spans, so
-  escapes and comments are not lexer-normalized. No typed defaults or filters
-  are inserted. Validation stages the expanded generated artifact and
-  delegates syntax authority to `bgpd -n -f`. This is deliberately the first
-  self-contained subset, not a claim that the whole bgpd language is managed.
-- Native lexical ownership guards reject `md5sig`, `ipsec`, `socket`, and
-  `dump` tokens outside comments and single/double-quoted strings.
-  Authentication needs managed secret and session semantics; dump/socket need
-  output/control path policy. Unquoted `$` macro references are likewise
-  rejected with deferred-expansion handling so expansion cannot synthesize a
-  restricted keyword. Unquoted backslash and backslash-newline handling follow
-  bgpd's lexer, including continued comments. Expansion-sentinel bytes `0x01`
-  and `0x02` are rejected everywhere, including comments and quoted strings,
-  because bgpd discards them before tokenization. Comments and quoted
-  descriptive occurrences remain legal. Inline ROA/ASPA and non-authenticated
-  RTR are expressible; native secrets, custom paths, and macro expansion are
-  future increments.
-- **Managed BGP include resources** (`[bgpd.resources]`): a literal
-  statement-start `include "{{resource:name}}"` (single quotes also accepted)
-  is replaced inline by the named resource. Only that closed form is managed;
-  escaped/spliced or non-initial include tokens, unquoted references, external
-  paths, unknown names, nested includes, and invalid declared names fail
-  closed. Resource maps are native-mode-only, including explicitly empty
-  tables in typed mode. Repeated references are expanded, with a final LF
-  added to nonempty resource text when needed to separate the following
-  statement, and expansion is capped at 15 MiB to leave room below the
-  artifact read cap. `Cfg.Check` and `Bgpd.Generate` call the same expander,
-  and the expanded document passes the native lexical fence again. Primary
-  artifact hashes, resource-only stop/start convergence, staged validation,
-  drift repair, and rollback therefore cover the full included bytes without
-  introducing a new companion-file write surface.
+  policy tables. `config` without native mode, unknown modes, and the former
+  `[bgpd.resources]` preprocessing surface fail closed. Canonical TOML
+  preserves the native document through render/parse cycles, including
+  embedded triple-double-quote sequences. Generation emits the standard
+  banner followed by the exact native bytes and appends only a missing final
+  LF, subject to the 1 MiB bound on the whole artifact (the state hash
+  must be able to consume it). No typed defaults, filters, macros, includes,
+  or resource directives are inserted. Native `include`, macro, `md5sig`,
+  `ipsec`, `socket`, and `dump` syntax is not lexically fenced or expanded by
+  omnid. Validation stages the exact generated artifact and delegates syntax
+  authority to `bgpd -n -f`.
+- **Native source and artifact versioning:** the exact source is stored in
+  protected TOML/history and in the generated artifact.
+  Deterministic generation makes the source-to-artifact relationship
+  reproducible. `Bgpd.State_Line` hashes installed artifact bytes with SHA-256
+  and combines that digest with requested process state, while history stores
+  committed-blob and combined state hashes. Status/audit recompute the expected
+  artifact, `audit --fix` repairs drift from the committed source, and rollback
+  uses the same transaction/version path as typed mode. Native documents are
+  opaque on operator display because arbitrary native text may carry
+  credentials: `Txn.Diff` and the daemon `config` RPC call
+  `Toml.Render_For_Display`, which substitutes a `<native-sha256:...>` marker
+  without changing canonical storage, generated bytes, or typed display.
+  Stored parse failures on these display paths do not echo source excerpts.
+  Omnid also suppresses native bgpd validator and startup output on failure.
+- **Native dependency boundary:** only the root generated artifact is hashed.
+  External include targets are read by native validation/runtime but remain
+  operator-managed; changing one neither changes the root hash nor requests a
+  restart by itself. Socket/control paths, MRT output, RTR caches/sessions,
+  rpki-client output, isakmpd state, and other external dependencies are not
+  made transactional merely because their directives are accepted. Native
+  parser acceptance is not policy, runtime, or hermeticity proof.
 - Native lifecycle intentionally differs from typed SIGHUP convergence: any
   native artifact change and either typed/native transition use stop/start.
   This covers RTR/session changes without an established checked reload
   contract and tears down sessions left by old typed MD5 peers. An unchanged
-  native artifact does not restart the service; typed-to-typed reload and MD5
-  reset handling are unchanged. Verify, state hashing, and drift cover native
-  artifact bytes plus requested process state only. RTR caches/sessions,
-  rpki-client output, isakmpd state, MRT output, and other runtime dependencies
-  are outside artifact drift coverage. Native `-n` validation is not hermetic
-  with respect to those dependencies.
+  native artifact does not restart the service. Stop occurs before artifact
+  replacement so an unsuccessful stop does not erase retryable drift.
+  Typed-to-typed reload and MD5 reset handling are unchanged.
 - **IKEv2 daemon** (`[iked]`, v0.12.0) — the last daemon of the
   original adapter contract. The pf/dhcpd/unbound/bgpd artifact
   pattern:

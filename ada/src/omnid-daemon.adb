@@ -129,6 +129,25 @@ package body Omnid.Daemon is
       return Dest;
    end Copy_Names;
 
+   function Config_For_Display (Text, Name : String) return Txn.Redact_Result is
+      P : constant Toml.Parse_Result_T := Toml.Parse (Text);
+   begin
+      if not P.Ok then
+         return (Ok => False, Err => +("stored " & Name & " is not valid TOML"));
+      end if;
+      if P.Conf.Bgpd.Present and then P.Conf.Bgpd.Mode_Native then
+         declare
+            D : constant Cfg.Text_Result_T := Toml.Render_For_Display (P.Conf);
+         begin
+            if not D.Ok then
+               return (Ok => False, Err => D.Err);
+            end if;
+            return Txn.Redact_Secrets_Checked (Txt (D.Text));
+         end;
+      end if;
+      return Txn.Redact_Secrets_Checked (Text);
+   end Config_For_Display;
+
    ----------------------------------------------------------------
    --  Client request dispatch (omnidd.rs:679)
    ----------------------------------------------------------------
@@ -171,27 +190,36 @@ package body Omnid.Daemon is
          return Txn.Check (S, Ops);
       elsif Op = "config" then
          declare
-            V : Jx.Json_Value := Jx.Jobjv;
-            Committed : constant US.Unbounded_String :=
-              Sys.Read_File_Or_Default (Txt (S.Committed));
-            Candidate : constant US.Unbounded_String :=
-              Sys.Read_File_Or_Default (Txt (S.Candidate));
-            CR : constant Txn.Redact_Result :=
-              Txn.Redact_Secrets_Checked (Txt (Committed));
-            NR : constant Txn.Redact_Result :=
-              Txn.Redact_Secrets_Checked (Txt (Candidate));
+            Committed : constant Sys.Read_Result := St.Read_Committed (S);
+            Candidate : constant Sys.Read_Result := St.Read_Candidate (S);
          begin
-            if not CR.Ok or else not NR.Ok then
-               Jx.Free_Json (V);
+            if Committed.Kind not in Sys.Read_Ok | Sys.Read_Absent then
+               return Errv ("store", "read committed: "
+                            & Sys.Read_Kind'Image (Committed.Kind));
+            elsif Candidate.Kind not in Sys.Read_Ok | Sys.Read_Absent then
+               return Errv ("store", "read candidate: "
+                            & Sys.Read_Kind'Image (Candidate.Kind));
+            end if;
+            declare
+               CR : constant Txn.Redact_Result :=
+                 Config_For_Display (Txt (Committed.Content), "committed");
+               NR : constant Txn.Redact_Result :=
+                 Config_For_Display (Txt (Candidate.Content), "candidate");
+            begin
                if not CR.Ok then
                   return Errv ("redact", Txt (CR.Err));
+               elsif not NR.Ok then
+                  return Errv ("redact", Txt (NR.Err));
                end if;
-               return Errv ("redact", Txt (NR.Err));
-            end if;
-            Jx.Set (V, "ok", Jx.Jboolv (True));
-            Jx.Set (V, "committed", Jx.Jstrv (Txt (CR.Text)));
-            Jx.Set (V, "candidate", Jx.Jstrv (Txt (NR.Text)));
-            return V;
+               declare
+                  V : Jx.Json_Value := Jx.Jobjv;
+               begin
+                  Jx.Set (V, "ok", Jx.Jboolv (True));
+                  Jx.Set (V, "committed", Jx.Jstrv (Txt (CR.Text)));
+                  Jx.Set (V, "candidate", Jx.Jstrv (Txt (NR.Text)));
+                  return V;
+               end;
+            end;
          end;
       elsif Op = "diff" then
          return Txn.Diff (S);

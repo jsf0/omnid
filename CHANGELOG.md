@@ -5,53 +5,32 @@ history carries the full detail.
 
 ## Unreleased — daemon reliability and recovery hardening (2026-12-10)
 
-### BGP managed include resources (2026-12-12)
+### BGP typed versus verbatim native configuration
 
-- Add `[bgpd.resources]` and literal statement-start native
-  `include "{{resource:name}}"` directives (single quotes also accepted).
-  Model checking and generation share one inline expander, so staged `bgpd -n`
-  validation, the primary artifact hash, resource-only stop/start convergence,
-  drift repair, and rollback cover the complete included text without external
-  companion-file writes. Canonical TOML round-trips preserve resource content.
-- Preserve unrelated native source bytes exactly, including escapes and
-  backslash-LF comment splicing. Accept repeated references and supply a
-  missing resource-final LF between statements; cap expanded native text at
-  15 MiB. Reject unmanaged paths, malformed/non-initial or escaped include
-  directives, unknown references, nested includes, invalid names, and
-  typed-mode resource tables, including explicitly empty ones.
-- Verification: 104/104 source-derived fields, 65/65 production cases, 26/26
-  r1 suites (`ALL-SUITES-GREEN`), 13/13 host suites, and 4,581 SPARK
-  obligations with zero unproved. The real installer preserved clean
-  convergence. Two enabled loopback/high-port resource variants passed
-  `bgpd -n`, the resource-only change replaced the bgpd PID set, deliberate
-  tampering produced running plus bgpd drift, `audit --fix` restored exact
-  bytes, and the original committed/artifact/token/process state was restored.
-
-### BGP whole-document native mode (2026-12-12)
-
-- Add `[bgpd] mode = "native"` with a nonempty `config` carrying the complete
-  native document and shared `enabled` semantics. Reject every typed-only
-  field, even when explicitly empty/default, and reject `config` without
-  native mode or an unknown mode. Preserve native text through canonical TOML
-  round-trips (including triple-double-quote content), emit the normal banner
-  plus only a missing final LF, and gate staged bytes with `bgpd -n -f`.
-- Label this as the first self-contained BGP native subset, not full
-  `bgpd.conf(5)` coverage. Reject native `md5sig`, `ipsec`, `socket`, and
-  `dump` tokens plus unmanaged `include` directives and unquoted `$` macro
-  references outside comments/quoted strings; expansion-sentinel bytes `0x01`
-  and `0x02` are rejected everywhere because bgpd discards them before
-  tokenization. Managed inline resources are described above; unmanaged
-  external includes, secrets/session handling, custom output/control paths,
-  and macro expansion remain deferred. Native artifact changes and
-  typed/native transitions use stop/start; unchanged native content does not
-  restart, and typed-to-typed SIGHUP/MD5 behavior is unchanged.
-- Verification evidence: 103/103 source-derived fields, 59/59 production
-  cases, 26/26 r1 suites (`ALL-SUITES-GREEN`), the focused native suite, and
-  unchanged 77-line bgpd, 3033-line TOML, 31-line registry, and 928-line
-  transaction differentials. An enabled loopback/high-port native commit, a
-  comment-only restart, tamper detection and repair, and exact
-  baseline/process/artifact restoration completed on r1; external runtime
-  dependencies remain outside artifact drift coverage.
+- Keep the default typed schema and make `[bgpd] mode = "native"` a verbatim
+  whole-document alternative rather than a restricted subset or preprocessing
+  language. Preserve every native byte after the generated banner, normalize
+  only a missing final LF, and let `bgpd -n -f` validate native includes,
+  macros, `md5sig`, `ipsec`, `socket`, `dump`, and all other syntax. Remove the
+  native lexical fence and reject the short-lived `[bgpd.resources]` surface
+  explicitly; typed/native mutual exclusion and `enabled` semantics remain.
+- Version native configurations through the existing transaction pipeline:
+  exact source in protected committed TOML/history, deterministic artifact
+  generation, SHA-256 in `Bgpd.State_Line` and the combined state hash, drift
+  detection/repair, and rollback. Treat native documents as opaque on display:
+  `Toml.Render_For_Display` substitutes `<native-sha256:...>` in `Txn.Diff` and
+  the daemon `config` RPC, preventing native credential leaks while preserving
+  change visibility and leaving typed display/canonical storage unchanged.
+  Native bgpd validator/start output and stored source excerpts are withheld
+  from the corresponding operator error responses. Reject native artifacts
+  beyond the 1 MiB state-hash bound, counting the banner and any final LF.
+- Keep the dependency boundary explicit: only the root generated artifact is
+  hashed. External include targets and socket/MRT/RTR/rpki-client/isakmpd
+  runtime state remain operator-managed and are not silently claimed to be
+  transactional. A changed root artifact and either typed/native transition
+  use stop/start; a failed stop leaves the previous artifact in place so
+  later repair can retry. Unchanged native content does not restart, and
+  typed SIGHUP/MD5 behavior is unchanged.
 
 ### Unbound managed external files (2026-12-12)
 

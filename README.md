@@ -24,7 +24,7 @@ neighbor clauses; originated networks; a raw policy surface —
 `[bgpd.policy]` defines and filter rules, `bgpd -n` gated, merged
 after the generated defaults under last-match-wins; typed-to-typed
 changes use SIGHUP reload, with MD5 rotations resetting only affected
-sessions; a first self-contained whole-document native subset uses
+sessions; a complete verbatim whole-document native alternative uses
 stop/start convergence), **IKEv2 daemon** (iked: raw
 globals, automatic-keying policies — traffic selectors, local/peer,
 srcid/dstid, ikesa/childsa clauses via raw extras — with PSKs from
@@ -257,82 +257,84 @@ transactional hash/rollback coverage.
 
 ### BGP whole-document native mode
 
-`[bgpd]` also defaults to **typed** mode. Set `mode = "native"` and put the
-complete native document in a nonempty `config` string:
+`[bgpd]` defaults to **typed** mode. Set `mode = "native"` to supply a
+complete, verbatim `bgpd.conf(5)` document instead:
 
 ```toml
 [bgpd]
 enabled = true
 mode = "native"
 config = '''
+peer_as = "65020"
 AS 65001
 router-id 127.0.0.1
 fib-update no
 listen on 127.0.0.1 port 11790
-include "{{resource:neighbors}}"
-'''
 
-[bgpd.resources]
-neighbors = '''
 neighbor 203.0.113.10 {
-    descr "managed peer"
-    remote-as 65020
+    remote-as $peer_as
 }
 '''
 ```
 
 `enabled` is shared with typed mode. Native mode rejects the typed-only
 `router_id`, `local_as`, `fib_update`, `neighbors`, `networks`, and `policy`
-fields even when they are explicitly empty or set to defaults; an empty
-`[bgpd.policy]` or neighbor table is still a conflict. `config` without native
-mode and unknown modes fail at load. The native document is complete: omnid
-does not add the typed globals, neighbors, networks, or generated default
-filters.
+fields even when explicitly empty or set to defaults. `config` without native
+mode, unknown modes, and the former `[bgpd.resources]` preprocessing surface
+are rejected. Omnid does not add typed globals, neighbors, networks, filters,
+macros, includes, or resource directives.
 
-The artifact is the normal generated-file banner followed by the native bytes.
-Outside managed include statements, source bytes are preserved exactly; the only
-other normalization is one final LF when it is missing. Canonical TOML
-round-trips preserve the native document and resource map, including embedded
-triple-double-quote content. The production `check` path stages the expanded
-artifact and uses `bgpd -n -f <artifact>` as the syntax authority. Native parser
-acceptance is not a policy-intent or runtime-dependency proof.
+If upgrading from the development build with `[bgpd.resources]`, inline the
+resource bodies (in include order), remove that table, and commit the converted
+configuration **before** upgrading. History entries that still use that table
+must be converted before they can be reapplied by the new build.
 
-A literal statement-start `include "{{resource:name}}"` (single quotes are also
-accepted) inline-expands text from `[bgpd.resources]`. Unknown references,
-unmanaged include paths, malformed or non-initial include directives, invalid
-names, and nested includes fail at load. Repeated references are allowed, a
-missing resource-final LF is supplied between statements, and total expanded
-native text is capped at 15 MiB. Because model checking and generation share the
-expander, validation, the primary artifact hash, resource-only stop/start
-convergence, drift repair, and rollback all cover the complete included content
-without adding companion-file writes.
+The artifact is the normal generated-file banner followed by the exact native
+bytes, plus one final LF when it is missing. The complete artifact (including
+banner and final LF) must fit the 1 MiB state-hash limit. Canonical TOML
+round-trips preserve the document, including embedded triple-double quotes.
+Native `include`, macro, `md5sig`, `ipsec`, `socket`, and `dump` syntax is left
+for bgpd to interpret; omnid does not pre-parse, expand, or rewrite it.
+The production `check` path stages the generated artifact and uses
+`bgpd -n -f <artifact>` as the syntax authority.
 
-This is the **first self-contained BGP native subset**, not support for the
-whole `bgpd.conf(5)` language:
+Versioning needs no separate native-file side channel:
 
-- Native `md5sig`, `ipsec`, `socket`, and `dump` tokens outside comments and
-  quoted strings are rejected. Native authentication needs managed
-  secret/session handling; dump and socket directives need output/control path
-  policy. Unquoted `$` macro references are rejected as well because expansion
-  is deferred, so a macro cannot synthesize a restricted keyword. Occurrences
-  in comments and single- or double-quoted descriptive text remain allowed.
-  Unquoted backslash handling and backslash-newline splicing follow bgpd's
-  lexer, including backslash-continued comments. Native bytes `0x01` and `0x02`
-  are rejected everywhere, including comments and quoted strings, because bgpd
-  discards these expansion sentinels before tokenization.
-- Inline ROA/ASPA and non-authenticated RTR statements are expressible.
-  Unmanaged includes, native secrets, custom output/control paths, and macro
-  expansion are deferred.
-- A changed native artifact, including a comment-only change, and either
-  typed/native transition use stop/start. Transitioning away from typed mode
-  therefore also tears down sessions left by old typed MD5 peers. Unchanged
-  native content does not restart bgpd. Typed-to-typed SIGHUP reload and MD5
-  session-reset behavior are unchanged.
+1. The exact native source remains in the protected committed TOML/history.
+2. Generation is deterministic, so the committed source always produces the
+   same artifact bytes.
+3. `Bgpd.State_Line` hashes those installed bytes with SHA-256 and combines the
+   result with requested process state; history records the committed blob and
+   combined state hashes.
+4. Status/audit recompute the expected artifact and report drift. `audit --fix`
+   restores it from the committed source, while rollback restores the prior
+   committed version through the normal transaction path.
 
-Verify and drift cover the generated artifact and requested process state.
-RTR caches/sessions, `rpki-client` output, `isakmpd` state, MRT output, and
-other external runtime dependencies are outside artifact drift coverage;
-neither `bgpd -n` nor an artifact hash makes them hermetic or self-contained.
+Native documents are opaque on display because they may contain native
+credentials. `omnid diff` and the daemon's `config` RPC replace the document
+with `config = "<native-sha256:<digest>">`; they never print the native source.
+A changed document therefore remains visible as a changed fingerprint without
+exposing an MD5 key, macro value, or include path. Canonical storage and
+artifact generation still use the exact source, and typed-config display is
+unchanged. Native bgpd validator and startup errors returned by omnid omit raw
+daemon diagnostics; for details, run `bgpd -n -f` on a protected copy of the
+native document. Native credentials are still stored on disk as plaintext.
+
+**The hash covers the root generated artifact, not external dependencies.**
+Native include targets such as `/etc/bgpd/peers.conf` are read by `bgpd -n` and
+bgpd but are operator-managed. Use trusted absolute paths such as
+`include "/etc/bgpd/peers.conf"`; editing an included file does not change
+omnid's root-artifact hash and does not by itself request a restart.
+Socket/control files, MRT dump output, RTR caches/sessions, `rpki-client`
+output, `isakmpd` state, and similar external runtime state are likewise
+outside the transaction. Parser acceptance is not a policy-intent,
+runtime-dependency, or hermeticity proof.
+
+A changed native artifact, including a comment-only change, and either
+typed/native transition use stop/start. Unchanged native content does not
+restart bgpd. A failed stop leaves the previous artifact intact so a later
+repair can retry. Typed-to-typed SIGHUP reload and MD5 session-reset behavior
+are unchanged.
 
 ## The guarantee
 
@@ -569,9 +571,12 @@ rotation, transaction durability, audit failure handling, confirm overflow,
 canonical-file type confusion, and RPC late-response desynchronization).
 `sh ada/tests/run_native_syntax.sh` checks every source-derived semantic
 `Omnid.Cfg` field against the production model and native OpenBSD validators
-(103 fields, 59 cases, including negative controls) without committing a
+(103 fields, 52 cases, including negative controls) without committing a
 candidate. `sh ada/tests/run_bgpd_native.sh` is the focused parser/model/
-renderer/staged-validation/restart/drift suite for the BGP native subset.
+renderer/staged-validation/restart/drift suite for verbatim BGP native mode.
+`sh ada/tests/run_bgpd_native_txn.sh` runs actual `bgpd -n` and exercises commit,
+hashing, drift repair, and rollback in a private store on OpenBSD (root; no
+live service changes).
 `sh ada/tests/run_command_syntax_live.sh` is the separate 19-assertion,
 destructive-but-reversible command-side lab check for interfaces, routes,
 WireGuard, strict mode, and wireless artifacts; see `SYNTAX-AUDIT.md` for the

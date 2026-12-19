@@ -8,11 +8,20 @@ OUT="$T/out"
 mkdir -p "$OUT"
 LOG="$OUT/native-syntax.log"
 
+# Refuse before arming cleanup: the cleanup itself loads a candidate.
+if ! STATUS=$(/usr/local/bin/omnid status) \
+  || ! printf '%s\n' "$STATUS" | grep -qx 'candidate differs: false' \
+  || ! printf '%s\n' "$STATUS" | grep -qx 'live == committed: true' \
+  || [ -e /var/omnid/pending.json ]; then
+  echo "FAIL native syntax: baseline not clean; no candidate was loaded"
+  exit 1
+fi
+
 # Refuse collisions before installing the cleanup trap.
 for name in syntax-wlan syntax-bgp-key syntax-bgp-password \
             syntax-iked-psk syntax-iked-psk-max \
             syntax-wg-private syntax-wg-psk; do
-  if [ -e "/var/omnid/secrets/$name" ]; then
+  if [ -e "/var/omnid/secrets/$name" ] || [ -L "/var/omnid/secrets/$name" ]; then
     echo "FAIL native syntax: pre-existing secret $name"
     exit 1
   fi

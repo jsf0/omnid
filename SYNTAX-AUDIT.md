@@ -1,10 +1,10 @@
 # omnid native syntax generation audit
 
-- **Audit date:** 2026-12-11; Unbound managed-file and BGP native
-  follow-up evidence dated 2026-12-12
+- **Audit dates:** 2026-12-11 initial audit; 2026-12-12 Unbound managed-file
+  and BGP native follow-ups; 2026-12-19 isolated verbatim BGP completion
 - **Audited base:** `d138451` on `fix/security-audit-v2`, plus the native
-  Unbound whole-document, managed-resource, BGP native, and BGP
-  managed-resource follow-up increments
+  Unbound whole-document/managed-resource increments and the BGP
+  typed-versus-verbatim-native increment
 - **Target:** dedicated r1 lab, OpenBSD 8.0, GNAT 16.1
 - **Native validators exercised:** pf, dhcpd, unbound-checkconf, OpenBGPD 9.3,
   and OpenIKED 7.4. Command-side checks additionally used `ifconfig`, `route`,
@@ -19,22 +19,21 @@ it can express. The resulting guarantee is deliberately precise:
    `ada/src/omnid-cfg.ads` and requires every non-`Present` component of the
    configuration records to appear in at least one case. Adding a future
    field without adding coverage makes the suite fail. The current inventory
-   is **104/104 fields**.
+   is **103/103 fields**.
 2. **Every file-backed adapter goes through the production path.** Cases run
    `omnid load` followed by `omnid check`, reaching the same registry and
    native validation calls used before a real commit. No test candidate is
    committed by the native matrix.
 3. **Documented raw construct classes have representative valid cases.** pf
    rules/tables/management; BGP sets, RTR/ASPA/ROA definitions, filter rules,
-   neighbor extras, and a native document with restricted words confined to
-   comments/quoted descriptions plus an inline managed neighbor resource; IKE
-   globals plus every accepted policy-extra position; and Unbound whole native
-   documents with IPv6, AAAA local data,
-   stub/forward zones, remote control, comments, two managed include
-   resources in quoted and unquoted forms, and a managed external zone file
-   are exercised. Raw text remains an open-ended native-language surface, not
-   a finite set of omnid-owned options. BGP native mode is explicitly a first
-   self-contained subset, not whole-language coverage.
+   neighbor extras, and a verbatim native document with an external include,
+   macro expansion, MD5 syntax, a control socket, and an MRT dump; IKE globals
+   plus every accepted policy-extra position; and Unbound whole native documents
+   with IPv6, AAAA local data, stub/forward zones, remote control, comments, two
+   managed include resources in quoted and unquoted forms, and a managed
+   external zone file are exercised. Raw text remains an open-ended
+   native-language surface, not a finite set of omnid-owned options. BGP native
+   validation is delegated to bgpd rather than reimplemented by omnid.
 4. **Negative controls are mandatory.** Deliberately invalid pf, typed and
    native bgpd, iked, and native Unbound statements must pass omnid's lexical
    load stage and then fail at native validation. This prevents a vacuous
@@ -47,9 +46,8 @@ it can express. The resulting guarantee is deliberately precise:
 A successful check proves that the generated syntax is accepted and that the
 tested apply paths converge. It does not prove that an arbitrary raw rule has
 the operator's intended policy semantics, that every possible value is
-meaningful on every hardware device, or that every valid statement in a native
-configuration language is represented by a typed field or accepted by the
-documented native subset.
+meaningful on every hardware device, or that external include targets and
+runtime dependencies are covered by the root-artifact transaction.
 
 ## Permanent coverage
 
@@ -85,33 +83,59 @@ sh ada/tests/run_native_syntax.sh
 - BGP AS bounds, IPv4/IPv6 neighbors, both MD5 secret forms, multihop,
   route-reflector/cluster forms, originated networks, valid neighbor extras,
   prefix/AS/origin/ROA/ASPA sets, RTR, and filters;
-- BGP whole-document native generation with restricted words in comments and
-  quoted descriptions, typed/native conflicts, missing native `config`,
-  `config` without native mode, managed include resources, unknown/nested/
-  invalid-name and typed-mode resource rejection, rejection of unmanaged
-  `include`, `md5sig`, `ipsec`, `socket`, and `dump`, and native-parser
-  rejection of invalid native text in both the primary document and a resource;
+- BGP whole-document verbatim generation with typed/native conflicts, missing
+  native `config`, `config` without native mode, explicit rejection of the
+  former composed-resource surface, native `bgpd -n` acceptance of external
+  includes/macros/MD5/socket/dump syntax, fingerprint-only `omnid diff`, and
+  native-parser rejection of invalid native text;
 - WireGuard embedded and secret-file private keys and PSKs, strict mode,
   listen ports, multiple peers, allowed IPs, literal/hostname endpoints,
   keepalives, and descriptions;
 - representative arbitrary sysctl knobs with native read-back validation.
 
-Final result: **65/65 cases**, **104/104 source-derived fields**, clean
-restoration. The managed-resource increment adds the 104th field; the focused
+The development verbatim build passed **52/52 cases** against **103/103
+source-derived fields**, with clean restoration. This installed matrix was
+not rerun during the final BGP follow-up because r1 had a staged candidate.
+The two native fields are the BGP mode and document; the focused
 BGP native suite additionally covers canonical triple-double-quote
-round-trips, exact rendering/final-LF behavior, explicit empty/default typed
-conflicts, unknown modes, restricted tokens in model and generation paths,
+round-trips, exact verbatim rendering/final-LF behavior, explicit
+empty/default typed conflicts, unknown modes, direct empty-document rejection,
 staged validation, native/typed restart transitions, unchanged-content
-convergence, repeated/single-quoted includes, resource-only restarts, nested
-and malformed resource rejection, raw-source preservation, expansion limits,
-and artifact drift repair. Independent review of the original native-document
-slice drove additional escape, macro, expansion-sentinel, trailing-quote, and
-positional-compatibility regressions; its final read-only release review
-passed with no security or logic findings.
+convergence, artifact drift repair, and SHA-256-only native display. The
+production matrix adds a native `bgpd -n` document with an external include,
+macro expansion, MD5 syntax, a control socket, and an MRT dump, plus explicit
+rejection of the removed composed-resource table.
 
 The runner rebuilds the production entry points and requires the installed
-CLI/daemon hashes to match that build. This prevents accidentally certifying a
-stale daemon. It also refuses pre-existing test-secret collisions.
+CLI/daemon hashes to match that build. It refuses a staged candidate or pending
+commit before arming any cleanup, and refuses pre-existing test-secret
+collisions.
+
+### Verbatim BGP completion: private OpenBSD store
+
+`run_bgpd_native_txn.sh` exercises `Txn.Load`, `Txn.Check`, `Txn.Commit`,
+`Txn.Status`, `Txn.Audit`, and `Txn.Rollback` in a private store. The BGP
+validator is OpenBGPD 9.3, reading a private root-owned staged artifact and
+an absolute include. PF operations and BGP service start/stop are fixture
+callbacks, not live system changes. The test verifies:
+
+- Actual syntax acceptance of includes, macros, MD5 and IPsec peer options,
+  a control socket, and an MRT dump; an invalid included file fails at the
+  native validation stage.
+- The committed source and generated artifact are byte-exact. Changing the
+  root document changes the combined state hash and requests a restart.
+- Changing just the external include leaves the root bytes, combined state,
+  and restart count alone. Root artifact drift is reported, repaired, and
+  reverified. Rollback restores the original committed blob and combined
+  hash but never overwrites the operator-managed include.
+
+The focused adapter tests separately exercise exact-limit hashing and rejection
+when the banner/final LF makes the generated artifact too large, failed-stop
+retry, native validator/start diagnostic suppression, and typed reload parity.
+The daemon dispatch tests verify exact, distinct native fingerprints for both
+committed and candidate config, including diff rendering, and fail-closed
+handling of invalid or unreadable stored config. This does not attest a live
+bgpd restart, routing behavior, or a new installation on r1.
 
 ### Live command matrix
 
@@ -243,14 +267,15 @@ The audit used production-path failing cases before each validator change:
    part of the documented first-slice contract, with quoted/comment
    occurrences allowed. Final independent read-only release review passed
    with no security or logic findings.
-9. BGP managed resources began RED on r1: a valid include was left unexpanded
-   and all unmanaged-include generation controls failed until `Bgpd.Generate`
-   used the shared expander. A second RED proved that lexer-based reconstruction
-   changed unrelated escaped/comment bytes; raw-span splicing restored exact
-   preservation. The focused suite now covers repeated and single-quoted
-   references, missing resource-final LFs, canonical resource round-trips,
-   malformed/unknown/nested/restricted/macro content, typed-mode tables,
-   resource-only restarts, and expansion-cap rejection in model and generation.
+9. The verbatim-native contract began RED when a real include/macro/MD5/
+   socket/dump document failed model and generation fences. Removing those
+   fences preserved exact bytes and kept the direct empty-document guard;
+   the former composed-resource table gained an explicit rejection. A
+   production case then passed `bgpd -n` but failed the display boundary until
+   `Txn.Diff` used `Render_For_Display`; an 11th daemon dispatch case pins the
+   same fingerprint behavior for the `config` RPC. Direct native probes also
+   corrected the fixture's macro quoting and section order rather than
+   weakening the native-parser assertion.
 
 ## Validation limits
 
@@ -258,22 +283,17 @@ The audit used production-path failing cases before each validator change:
   accepted by pf, bgpd, or iked. Their raw lines are gated by native parsers;
   the matrix covers each documented injection position and representative
   valid construct classes.
-- **BGP native subset:** `mode = "native"` carries a complete document but is
-  not whole-`bgpd.conf(5)` support. Literal statement-start
-  `include "{{resource:name}}"` directives (single quotes also accepted) are
-  inlined from `[bgpd.resources]`; unknown, nested, malformed/non-initial,
-  escaped, and unmanaged includes are rejected. Expanded text is capped at
-  15 MiB and participates in the primary artifact hash and rollback. Native
-  `md5sig`, `ipsec`, `socket`, and `dump` tokens outside comments/quoted
-  strings remain rejected until secret/session handling and output/control
-  paths are managed. Unquoted `$` macro references are rejected because
-  expansion is deferred; expansion-sentinel bytes `0x01` and `0x02` are
-  rejected everywhere because bgpd discards them before tokenization. Other
-  quoted/comment occurrences are allowed. Inline ROA/ASPA and
-  non-authenticated RTR remain expressible. `bgpd -n -f` is the staged syntax
-  authority, not a hermetic check or a proof of policy/runtime behavior.
-  RTR caches/sessions, rpki-client output, isakmpd state, MRT output, and
-  other runtime dependencies are outside artifact drift coverage.
+- **BGP native dependency boundary:** `mode = "native"` carries a complete,
+  verbatim document. Native `include`, macro, `md5sig`, `ipsec`, `socket`,
+  `dump`, and other syntax is interpreted by bgpd, not by an omnid lexer or
+  preprocessor. The exact source is versioned in root-only committed TOML and
+  the generated root artifact is hashed with SHA-256. Display paths substitute
+  a native-source fingerprint so native credentials are not printed. External
+  include targets are operator-managed: changing one does not change the root
+  artifact hash or by itself request a restart. Socket/control files, MRT
+  output, RTR caches/sessions, rpki-client output, isakmpd state, and other
+  runtime dependencies are outside artifact drift coverage. `bgpd -n -f` is
+  the staged syntax authority, not a policy/runtime or hermeticity proof.
 - **Unbound native resources:** managed `{{resource:name}}` includes are
   inlined into the primary artifact and capped at 15 MiB; nested includes and
   external include paths are deliberately rejected. Managed
@@ -295,7 +315,8 @@ The audit used production-path failing cases before each validator change:
 
 ## Full regression evidence
 
-Beyond the two new matrices, the audited build completed all of the following:
+These are historical results from the original audit and earlier increments;
+the final verbatim BGP follow-up is scoped to the private-store evidence above.
 
 | Gate | Result |
 |---|---|
@@ -304,8 +325,7 @@ Beyond the two new matrices, the audited build completed all of the following:
 | Unbound native live apply | Disabled native candidate committed; stub-zone/AAAA artifact and `unbound-checkconf` verified; exact committed/artifact bytes restored and `audit --fix` clean |
 | Unbound managed include live apply | Two-resource disabled candidate committed; quoted/unquoted expansion produced stub/forward zones with no `include:` left; native validation and exact restore passed |
 | Unbound managed external-file live apply | Zone file published root:wheel `0644`; file-aware state hash differed from the file-blind hash; deliberate tampering caused running and Unbound drift; `audit --fix` repaired it; exact restore removed both managed copies |
-| BGP native focused suite | Parser/model guards, canonical TOML preservation, exact renderer/staged-validation bytes, restricted-token controls, typed/native restart transitions, unchanged native convergence, and drift repair passed |
-| BGP managed-resource live apply | Two enabled loopback/high-port variants expanded inline and passed `bgpd -n`; the resource-only commit replaced the bgpd PID set; deliberate tampering produced running+bgpd drift; `audit --fix` restored exact bytes; committed/artifact/token/PID baselines were restored |
+| BGP native focused suite | Typed/native guards, canonical TOML preservation, exact verbatim/staged-validation bytes, direct empty-document rejection, typed/native restart transitions, unchanged native convergence, drift repair, and SHA-256-only display passed |
 | BGP native live apply | Enabled native commit used `AS 65001`, `router-id 127.0.0.1`, `fib-update no`, and `listen 127.0.0.1 port 11790`; a comment-only second commit replaced the bgpd PID set; deliberate artifact tampering produced running+bgpd drift; `audit --fix` restored exact bytes and `live == committed`; exact baseline/process/artifact restoration finished clean |
 | Legacy differential parity | **77-line bgpd**, **3033-line TOML**, **31-line registry**, and **928-line transaction** outputs unchanged |
 | Live integration | **399 PASS, 0 FAIL**, original committed hash restored |

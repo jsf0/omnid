@@ -1634,11 +1634,12 @@ package body Omnid.Txn is
            Parse_Cfg (Txt (Cand.Text));
       begin
          if not P.Ok then
-            return Errv_Json ("parse", Txt (P.Err));
+            --  TOML diagnostics can include excerpts of stored native data.
+            return Errv_Json ("parse", "stored candidate configuration is invalid");
          end if;
          declare
-            Cand_Norm : constant String :=
-              Toml.Render (P.Conf);
+            Cand_Norm : constant Cfg.Text_Result_T :=
+              Toml.Render_For_Display (P.Conf);
             Raw_Committed : constant Sys.Read_Result := St.Read_Committed (S);
             Committed : constant Str_Or_Err :=
               Collapse (Raw_Committed, "committed");
@@ -1651,6 +1652,9 @@ package body Omnid.Txn is
             then
                return Errv_Json ("store", Txt (Committed.Err));
             end if;
+            if not Cand_Norm.Ok then
+               return Errv_Json ("redact", Txt (Cand_Norm.Err));
+            end if;
             if Committed.Ok then
                declare
                   Pc : constant Parse_Cfg_R :=
@@ -1658,14 +1662,21 @@ package body Omnid.Txn is
                begin
                   if not Pc.Ok then
                      return Errv_Json
-                       ("parse", Txt (Pc.Err));
+                       ("parse", "stored committed configuration is invalid");
                   end if;
-                  Committed_Norm :=
-                    +Toml.Render (Pc.Conf);
+                  declare
+                     Display : constant Cfg.Text_Result_T :=
+                       Toml.Render_For_Display (Pc.Conf);
+                  begin
+                     if not Display.Ok then
+                        return Errv_Json ("redact", Txt (Display.Err));
+                     end if;
+                     Committed_Norm := Display.Text;
+                  end;
                end;
             end if;
             D := Omnid.Diff.Unified
-              (Txt (Committed_Norm), Cand_Norm);
+              (Txt (Committed_Norm), Txt (Cand_Norm.Text));
             if not D.Ok then
                return Errv_Json ("diff", Txt (D.Text));
             end if;

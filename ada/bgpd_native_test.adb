@@ -20,8 +20,6 @@ procedure Bgpd_Native_Test is
 
    LF : constant Character := ASCII.LF;
    Dq : constant String := """";
-   Sentinel_Err : constant String :=
-     "bgpd native config: expansion sentinel bytes are not supported";
    Failures : Natural := 0;
 
    function "+"
@@ -73,123 +71,6 @@ procedure Bgpd_Native_Test is
 
    function Native_Config
      (Enabled : Boolean; Document : String) return Cfg.Config_T;
-
-   procedure Expect_Restricted (Token, Document : String) is
-      C : constant Cfg.Config_T := Native_Config (False, Document);
-      V : constant Cfg.Check_Result_T := Cfg.Check (C);
-      G : constant Bg.Str_Result := Bg.Generate (C);
-   begin
-      if V.Ok then
-         Fail ("Cfg.Check accepted restricted native token " & Token);
-      elsif not Contains (US.To_String (V.Err), Token)
-        or else not Contains (US.To_String (V.Err), "not supported")
-      then
-         Fail ("restricted " & Token & " model error is unclear: "
-               & US.To_String (V.Err));
-      end if;
-      if G.Ok then
-         Fail ("Generate accepted restricted native token " & Token);
-      elsif not Contains (US.To_String (G.Err), Token)
-        or else not Contains (US.To_String (G.Err), "not supported")
-      then
-         Fail ("restricted " & Token & " generation error is unclear: "
-               & US.To_String (G.Err));
-      end if;
-   end Expect_Restricted;
-
-   procedure Expect_Sentinel_Config_Reject
-     (Name, Stage : String; C : Cfg.Config_T)
-   is
-      V : constant Cfg.Check_Result_T := Cfg.Check (C);
-      G : constant Bg.Str_Result := Bg.Generate (C);
-   begin
-      if V.Ok then
-         Fail (Name & " " & Stage & ": Cfg.Check accepted expansion sentinel");
-      elsif US.To_String (V.Err) /= Sentinel_Err then
-         Fail (Name & " " & Stage & ": wrong model sentinel error: "
-               & US.To_String (V.Err));
-      end if;
-      if G.Ok then
-         Fail (Name & " " & Stage & ": Generate accepted expansion sentinel");
-      elsif US.To_String (G.Err) /= Sentinel_Err then
-         Fail (Name & " " & Stage & ": wrong generation sentinel error: "
-               & US.To_String (G.Err));
-      end if;
-   end Expect_Sentinel_Config_Reject;
-
-   procedure Expect_Sentinel_Reject (Name, Document : String) is
-      C : constant Cfg.Config_T := Native_Config (False, Document);
-   begin
-      Expect_Sentinel_Config_Reject (Name, "direct", C);
-   end Expect_Sentinel_Reject;
-
-   procedure Expect_Sentinel_Toml_Reject
-     (Name, Input, Document, Canonical_Escape : String)
-   is
-      P : constant Omnid.Toml.Parse_Result_T := Omnid.Toml.Parse (Input);
-   begin
-      if not P.Ok then
-         Fail (Name & ": handwritten escaped TOML parse: "
-               & US.To_String (P.Err));
-         return;
-      end if;
-      if US.To_String (P.Conf.Bgpd.Native_Config) /= Document then
-         Fail (Name & ": handwritten TOML did not decode the sentinel byte");
-      end if;
-      Expect_Sentinel_Config_Reject
-        (Name, "handwritten escaped TOML", P.Conf);
-      declare
-         Rendered : constant String := Omnid.Toml.Render (P.Conf);
-         Q : constant Omnid.Toml.Parse_Result_T :=
-           Omnid.Toml.Parse (Rendered);
-      begin
-         if not Contains (Rendered, Canonical_Escape) then
-            Fail (Name & ": canonical TOML omitted " & Canonical_Escape);
-         end if;
-         if not Q.Ok then
-            Fail (Name & ": canonical TOML parse: " & US.To_String (Q.Err));
-            return;
-         end if;
-         if US.To_String (Q.Conf.Bgpd.Native_Config) /= Document then
-            Fail (Name & ": canonical TOML changed the sentinel byte");
-         end if;
-         Expect_Sentinel_Config_Reject (Name, "canonical TOML", Q.Conf);
-      end;
-   end Expect_Sentinel_Toml_Reject;
-
-   procedure Expect_Macro_Reject (Name, Document : String) is
-      C : constant Cfg.Config_T := Native_Config (False, Document);
-      V : constant Cfg.Check_Result_T := Cfg.Check (C);
-      G : constant Bg.Str_Result := Bg.Generate (C);
-   begin
-      if V.Ok then
-         Fail (Name & ": Cfg.Check accepted an unquoted macro reference");
-      elsif not Contains (US.To_String (V.Err), "macro references are deferred")
-      then
-         Fail (Name & ": unclear model macro error: "
-               & US.To_String (V.Err));
-      end if;
-      if G.Ok then
-         Fail (Name & ": Generate accepted an unquoted macro reference");
-      elsif not Contains (US.To_String (G.Err), "macro references are deferred")
-      then
-         Fail (Name & ": unclear generation macro error: "
-               & US.To_String (G.Err));
-      end if;
-   end Expect_Macro_Reject;
-
-   procedure Expect_Native_Accept (Name, Document : String) is
-      C : constant Cfg.Config_T := Native_Config (False, Document);
-      V : constant Cfg.Check_Result_T := Cfg.Check (C);
-      G : constant Bg.Str_Result := Bg.Generate (C);
-   begin
-      if not V.Ok then
-         Fail (Name & " model control: " & US.To_String (V.Err));
-      end if;
-      if not G.Ok then
-         Fail (Name & " generation control: " & US.To_String (G.Err));
-      end if;
-   end Expect_Native_Accept;
 
    procedure Expect_Native_Round_Trip (Name, Document : String) is
       C  : constant Cfg.Config_T := Native_Config (False, Document);
@@ -245,10 +126,13 @@ procedure Bgpd_Native_Test is
       return C;
    end Typed_Config;
 
-   Root : constant String := "/tmp/omnid-bgpd-native-test";
+   Root : constant String := Ada.Command_Line.Argument (1);
    Art  : constant String := Root & "/bgpd.conf";
    Is_Running : Boolean := True;
+   Stop_Code : Integer := 0;
+   Start_Code : Integer := 0;
    Validate_Code : Integer := 0;
+   Private_Diagnostic : constant String := "native-fixture-diagnostic";
    Ops : US.Unbounded_String;
    Validate_Text : US.Unbounded_String;
 
@@ -275,8 +159,10 @@ procedure Bgpd_Native_Test is
    function H_Stop return Bg.Run_R is
    begin
       US.Append (Ops, "stop;");
-      Is_Running := False;
-      return (Ok => True, Code => 0, Outp => US.Null_Unbounded_String,
+      if Stop_Code = 0 then
+         Is_Running := False;
+      end if;
+      return (Ok => True, Code => Stop_Code, Outp => US.Null_Unbounded_String,
               Err => US.Null_Unbounded_String,
               Rpc => US.Null_Unbounded_String);
    end H_Stop;
@@ -284,9 +170,10 @@ procedure Bgpd_Native_Test is
    function H_Start return Bg.Run_R is
    begin
       US.Append (Ops, "start;");
-      Is_Running := True;
-      return (Ok => True, Code => 0, Outp => US.Null_Unbounded_String,
-              Err => US.Null_Unbounded_String,
+      Is_Running := Start_Code = 0;
+      return (Ok => True, Code => Start_Code, Outp => US.Null_Unbounded_String,
+              Err => (if Start_Code = 0 then US.Null_Unbounded_String
+                      else +Private_Diagnostic),
               Rpc => US.Null_Unbounded_String);
    end H_Start;
 
@@ -313,7 +200,7 @@ procedure Bgpd_Native_Test is
         (Ok => True, Code => Validate_Code,
          Outp => US.Null_Unbounded_String,
          Err => (if Validate_Code = 0 then US.Null_Unbounded_String
-                 else +"staged native syntax error"),
+                 else +Private_Diagnostic),
          Rpc => US.Null_Unbounded_String);
    end H_Test;
 
@@ -359,30 +246,20 @@ procedure Bgpd_Native_Test is
      & "config = '''" & LF
      & Native_Doc
      & "'''" & LF;
-
-   Native_Include_Doc : constant String :=
-     "AS 65010" & LF
-     & "include ""{{resource:peer}}""" & LF
-     & "fib-update no" & LF;
-
-   Native_Include_Resource : constant String :=
-     "# """""" and include are comment text in a resource" & LF
+   Verbatim_Doc : constant String :=
+     "peer_as = ""65020""" & LF
+     & "AS 65010" & LF
+     & "router-id 127.0.0.1" & LF
+     & "fib-update no" & LF
+     & "listen on 127.0.0.1 port 11790" & LF
+     & "socket ""/var/run/bgpd.sock.0""" & LF
+     & "dump all in ""/var/omnid/tmp/bgpd-mrt-%H%M"" 300" & LF
+     & "include ""/var/omnid/tmp/bgpd-verbatim-extra.conf""" & LF
      & "neighbor 203.0.113.10 {" & LF
-     & "    descr ""managed peer""" & LF
-     & "    remote-as 65020" & LF
+     & "    remote-as $peer_as" & LF
+     & "    tcp md5sig key deadbeef" & LF
      & "}" & LF;
 
-   Include_Input : constant String :=
-     "[bgpd]" & LF
-     & "enabled = false" & LF
-     & "mode = ""native""" & LF
-     & "config = '''" & LF
-     & Native_Include_Doc
-     & "'''" & LF
-     & "[bgpd.resources]" & LF
-     & "peer = '''" & LF
-     & Native_Include_Resource
-     & "'''" & LF;
 
 begin
    declare
@@ -445,53 +322,6 @@ begin
    end;
 
    declare
-      P : constant Omnid.Toml.Parse_Result_T :=
-        Omnid.Toml.Parse (Include_Input);
-   begin
-      if not P.Ok then
-         Fail ("managed include parse: " & US.To_String (P.Err));
-      else
-         declare
-            V : constant Cfg.Check_Result_T := Cfg.Check (P.Conf);
-            G : constant Bg.Str_Result := Bg.Generate (P.Conf);
-            Want : constant String :=
-              Banner & "AS 65010" & LF & Native_Include_Resource
-              & "fib-update no" & LF;
-         begin
-            if not V.Ok then
-               Fail ("managed include model check: " & US.To_String (V.Err));
-            end if;
-            if not G.Ok then
-               Fail ("managed include generation: " & US.To_String (G.Err));
-            elsif US.To_String (G.Err) /= Want then
-               Fail ("managed include was not expanded to exact inline bytes");
-            end if;
-            declare
-               R : constant String := Omnid.Toml.Render (P.Conf);
-               Q : constant Omnid.Toml.Parse_Result_T := Omnid.Toml.Parse (R);
-            begin
-               if not Q.Ok then
-                  Fail ("managed include canonical reparse: "
-                        & US.To_String (Q.Err));
-               elsif not Cfg.Rec_Maps.Contains
-                 (Q.Conf.Bgpd.Native_Resources, "peer")
-               then
-                  Fail ("managed include resource did not survive TOML round-trip");
-               else
-                  declare
-                     Got : constant Bg.Str_Result := Bg.Generate (Q.Conf);
-                  begin
-                     if not Got.Ok or else Got.Err /= G.Err then
-                        Fail ("managed include changed during canonical round-trip");
-                     end if;
-                  end;
-               end if;
-            end;
-         end;
-      end if;
-   end;
-
-   declare
       C : constant Cfg.Config_T := Native_Config (False, "AS 65010");
       G : constant Bg.Str_Result := Bg.Generate (C);
    begin
@@ -501,47 +331,48 @@ begin
    end;
 
    declare
-      Doc : constant String :=
-        "include ""{{resource:network}}""" & LF
-        & "include '{{resource:network}}'";
-      Resource : constant String := "network 192.0.2.0/24";
-      C : Cfg.Config_T := Native_Config (False, Doc);
+      C : constant Cfg.Config_T := Native_Config (False, Verbatim_Doc);
+      V : constant Cfg.Check_Result_T := Cfg.Check (C);
+      G : constant Bg.Str_Result := Bg.Generate (C);
    begin
-      Cfg.Rec_Maps.Insert (C.Bgpd.Native_Resources, "network", Resource);
-      declare
-         V : constant Cfg.Check_Result_T := Cfg.Check (C);
-         G : constant Bg.Str_Result := Bg.Generate (C);
-      begin
-         if not V.Ok then
-            Fail ("repeated managed include model check: "
-                  & US.To_String (V.Err));
-         end if;
-         if not G.Ok then
-            Fail ("repeated managed include generation: "
-                  & US.To_String (G.Err));
-         elsif US.To_String (G.Err) /=
-           Banner & Resource & LF & Resource & LF
-         then
-            Fail ("repeated include or missing-resource-LF expansion differs");
-         end if;
-      end;
+      if not V.Ok then
+         Fail ("verbatim native model check: " & US.To_String (V.Err));
+      end if;
+      if not G.Ok then
+         Fail ("verbatim native generation: " & US.To_String (G.Err));
+      elsif US.To_String (G.Err) /= Banner & Verbatim_Doc then
+         Fail ("verbatim native bytes changed during generation");
+      end if;
    end;
 
    declare
-      Doc : constant String :=
-        "AS 65010" & LF
-        & "# a spliced comment \" & LF
-        & "continues here" & LF
-        & "descr foo\bar" & LF
-        & "descr 'single\quote'" & LF;
-      C : constant Cfg.Config_T := Native_Config (False, Doc);
-      G : constant Bg.Str_Result := Bg.Generate (C);
+      C : constant Cfg.Config_T := Native_Config (False, Verbatim_Doc);
+      D : constant Cfg.Text_Result_T := Omnid.Toml.Render_For_Display (C);
+      H : constant Omnid.Sys.Hash_Result := Omnid.Sys.Sha256_Hex (Verbatim_Doc);
    begin
-      if not G.Ok then
-         Fail ("escaped native document generation: " & US.To_String (G.Err));
-      elsif US.To_String (G.Err) /= Banner & Doc then
-         Fail ("native bytes changed without a managed include");
+      if not D.Ok then
+         Fail ("native display rendering failed: " & US.To_String (D.Err));
+      elsif not H.Ok or else not Contains (US.To_String (D.Text), H.Hex) then
+         Fail ("native display omitted the source SHA-256 fingerprint");
+      elsif Contains (US.To_String (D.Text), "deadbeef")
+        or else Contains (US.To_String (D.Text), "bgpd-verbatim-extra")
+        or else Contains (US.To_String (D.Text), "$peer_as")
+      then
+         Fail ("native display leaked verbatim document content");
       end if;
+      if not Contains (Omnid.Toml.Render (C), Verbatim_Doc) then
+         Fail ("canonical storage rendering stopped preserving native content");
+      end if;
+      declare
+         T : constant Cfg.Text_Result_T :=
+           Omnid.Toml.Render_For_Display (Typed_Config);
+      begin
+         if not T.Ok or else US.To_String (T.Text) /=
+           Omnid.Toml.Render (Typed_Config)
+         then
+            Fail ("typed display rendering diverged from canonical TOML");
+         end if;
+      end;
    end;
 
    Expect_Native_Round_Trip
@@ -619,6 +450,13 @@ begin
    end;
 
    Expect_Reject
+     ("composed bgpd resources are not verbatim native",
+      "[bgpd]" & LF & "mode = ""native""" & LF
+      & "config = ""AS 65010""" & LF
+      & "[bgpd.resources]" & LF & "peer = ""AS 65020""" & LF,
+      "resources");
+
+   Expect_Reject
      ("native router_id conflict",
       "[bgpd]" & LF & "mode = ""native""" & LF
       & "router_id = ""192.0.2.1""" & LF & "config = ""AS 65010""" & LF,
@@ -693,76 +531,6 @@ begin
       & "router_id = ""192.0.2.1""" & LF & "local_as = 65010" & LF,
       "mode must be");
 
-   Expect_Reject
-     ("unmanaged bgpd include path",
-      "[bgpd]" & LF & "mode = ""native""" & LF
-      & "config = '''" & LF
-      & "include ""/etc/bgpd.extra""" & LF
-      & "'''" & LF,
-      "include is not supported");
-   Expect_Reject
-     ("unquoted bgpd resource reference",
-      "[bgpd]" & LF & "mode = ""native""" & LF
-      & "config = ""include {{resource:peer}}""" & LF
-      & "[bgpd.resources]" & LF & "peer = ""AS 65020""" & LF,
-      "include is not supported");
-   Expect_Reject
-     ("unknown managed bgpd resource",
-      "[bgpd]" & LF & "mode = ""native""" & LF
-      & "config = 'include ""{{resource:missing}}""'" & LF,
-      "unknown managed resource");
-   Expect_Reject
-     ("nested managed bgpd include",
-      "[bgpd]" & LF & "mode = ""native""" & LF
-      & "config = 'include ""{{resource:outer}}""'" & LF
-      & "[bgpd.resources]" & LF
-      & "outer = 'include ""{{resource:inner}}""'" & LF
-      & "inner = ""AS 65020""" & LF,
-      "nested include is not supported");
-   Expect_Reject
-     ("escaped nested managed bgpd include",
-      "[bgpd]" & LF & "mode = ""native""" & LF
-      & "config = 'include ""{{resource:outer}}""'" & LF
-      & "[bgpd.resources]" & LF
-      & "outer = '''in\clude ""/etc/bgpd.extra""'''" & LF,
-      "nested include is not supported");
-   Expect_Reject
-     ("invalid declared bgpd resource name",
-      "[bgpd]" & LF & "mode = ""native""" & LF
-      & "config = ""AS 65010""" & LF
-      & "[bgpd.resources]" & LF
-      & """bad name"" = ""AS 65020""" & LF,
-      "bad resource name");
-   Expect_Reject
-     ("typed bgpd resource block",
-      "[bgpd]" & LF & "enabled = false" & LF
-      & "[bgpd.resources]" & LF & "foo = ""AS 65020""" & LF,
-      "requires native mode");
-   Expect_Reject
-     ("typed empty bgpd resource block",
-      "[bgpd]" & LF & "enabled = false" & LF
-      & "[bgpd.resources]" & LF,
-      "requires native mode");
-   Expect_Reject
-     ("non-initial bgpd include directive",
-      "[bgpd]" & LF & "mode = ""native""" & LF
-      & "config = 'AS 65010 include ""{{resource:peer}}""'" & LF
-      & "[bgpd.resources]" & LF & "peer = ""AS 65020""" & LF,
-      "include is not supported");
-   Expect_Reject
-     ("restricted token inside bgpd resource",
-      "[bgpd]" & LF & "mode = ""native""" & LF
-      & "config = 'include ""{{resource:peer}}""'" & LF
-      & "[bgpd.resources]" & LF
-      & "peer = 'socket ""/var/run/bgpd.sock""'" & LF,
-      "not supported");
-   Expect_Reject
-     ("macro inside bgpd resource",
-      "[bgpd]" & LF & "mode = ""native""" & LF
-      & "config = 'include ""{{resource:peer}}""'" & LF
-      & "[bgpd.resources]" & LF & "peer = ""$x""" & LF,
-      "macro references are deferred");
-
    declare
       C : Cfg.Config_T := Native_Config (False, "AS 65010");
    begin
@@ -788,20 +556,6 @@ begin
       end;
    end;
    declare
-      C : Cfg.Config_T := Typed_Config;
-   begin
-      Cfg.Rec_Maps.Insert (C.Bgpd.Native_Resources, "peer", "AS 65020");
-      declare
-         V : constant Cfg.Check_Result_T := Cfg.Check (C);
-      begin
-         if V.Ok or else not Contains
-           (US.To_String (V.Err), "requires native mode")
-         then
-            Fail ("direct model typed mode accepted native resources");
-         end if;
-      end;
-   end;
-   declare
       C : constant Cfg.Config_T := Native_Config (False, "");
       V : constant Cfg.Check_Result_T := Cfg.Check (C);
       G : constant Bg.Str_Result := Bg.Generate (C);
@@ -814,54 +568,46 @@ begin
       end if;
    end;
 
+   Ada.Directories.Create_Path (Root);
    declare
-      C     : Cfg.Config_T := Cfg.Empty_Config;
-      Chunk : US.Unbounded_String;
-      Big   : US.Unbounded_String;
-      Doc   : US.Unbounded_String;
+      --  At the hash input limit the final LF must already be present.
+      Doc : String (1 .. Omnid.Sys.Max_Hash_Input - Banner'Length) :=
+        (others => ' ');
    begin
-      for I in 1 .. 1024 loop
-         US.Append (Chunk, "x");
-      end loop;
-      for I in 1 .. 1024 loop
-         US.Append (Big, Chunk);
-      end loop;
-      for I in 1 .. 16 loop
-         US.Append (Doc, "include ""{{resource:big}}""" & LF);
-      end loop;
-      C.Management.Protect := False;
-      C.Bgpd.Present := True;
-      C.Bgpd.Enabled := False;
-      C.Bgpd.Mode_Native := True;
-      C.Bgpd.Native_Config := Doc;
-      Cfg.Rec_Maps.Insert
-        (C.Bgpd.Native_Resources, "big", US.To_String (Big));
+      Doc (1 .. 9) := "AS 65010" & LF;
+      Doc (10) := '#';
+      Doc (Doc'Last) := LF;
       declare
+         C : constant Cfg.Config_T := Native_Config (False, Doc);
          V : constant Cfg.Check_Result_T := Cfg.Check (C);
          G : constant Bg.Str_Result := Bg.Generate (C);
       begin
-         if V.Ok then
-            Fail ("expanded native bgpd artifact has no model size cap");
-         elsif not Contains
-           (US.To_String (V.Err),
-            "expanded native bgpd config exceeds 15728640 bytes")
+         if not V.Ok or else not G.Ok
+           or else US.Length (G.Err) /= Omnid.Sys.Max_Hash_Input
          then
-            Fail ("expanded bgpd cap: wrong model rejection: "
-                  & US.To_String (V.Err));
+            Fail ("native artifact at the exact hash limit was rejected");
+         else
+            Seed (Art, US.To_String (G.Err));
+            Is_Running := False;
+            if not Bg.Verify (C, Art, H_Running'Access).Ok
+              or else Contains (Bg.State_Line (Art, H_Running'Access), "<none>")
+            then
+               Fail ("exact-limit native artifact did not verify and hash");
+            end if;
          end if;
-         if G.Ok then
-            Fail ("expanded native bgpd artifact has no generation size cap");
-         elsif not Contains
-           (US.To_String (G.Err),
-            "expanded native bgpd config exceeds 15728640 bytes")
-         then
-            Fail ("expanded bgpd cap: wrong generation rejection: "
-                  & US.To_String (G.Err));
+      end;
+
+      Doc (Doc'Last) := ' ';
+      declare
+         C : constant Cfg.Config_T := Native_Config (False, Doc);
+         V : constant Cfg.Check_Result_T := Cfg.Check (C);
+         G : constant Bg.Str_Result := Bg.Generate (C);
+      begin
+         if V.Ok or else G.Ok then
+            Fail ("native artifact beyond the hash limit was accepted");
          end if;
       end;
    end;
-
-   Ada.Directories.Create_Path (Root);
    declare
       Old_C : constant Cfg.Config_T := Native_Config (True, "AS 65010" & LF);
       New_C : constant Cfg.Config_T := Native_Config (True, "AS 65020" & LF);
@@ -908,30 +654,45 @@ begin
    end;
 
    declare
-      Doc : constant String := "include ""{{resource:network}}""" & LF;
-      Old_C : Cfg.Config_T := Native_Config (True, Doc);
-      New_C : Cfg.Config_T := Native_Config (True, Doc);
+      C : constant Cfg.Config_T := Native_Config (True, "AS 65010" & LF);
+      Old_Bytes : constant String := "previous artifact" & LF;
+      R : Bg.Str_Result;
    begin
-      Cfg.Rec_Maps.Insert
-        (Old_C.Bgpd.Native_Resources, "network", "network 192.0.2.0/24");
-      Cfg.Rec_Maps.Insert
-        (New_C.Bgpd.Native_Resources, "network", "network 198.51.100.0/24");
-      declare
-         G_Old : constant Bg.Str_Result := Bg.Generate (Old_C);
-         G_New : constant Bg.Str_Result := Bg.Generate (New_C);
-      begin
-         Is_Running := True;
-         Seed (Art, US.To_String (G_Old.Err));
-         Clear_Ops;
-         Apply_Config (New_C, Old_C);
-         Expect_Ops ("resource-only native artifact change", "stop;start;");
-         if Omnid.Sys.Read_File_Or_Default (Art) /= G_New.Err then
-            Fail ("resource-only native apply installed stale bytes");
-         end if;
-         Clear_Ops;
-         Apply_Config (New_C, New_C);
-         Expect_Ops ("unchanged native resource map", "");
-      end;
+      Seed (Art, Old_Bytes);
+      Is_Running := True;
+      Stop_Code := 1;
+      Clear_Ops;
+      R := Bg.Apply (C, C, Art, H_Running'Access, H_Stop'Access,
+                     H_Start'Access, H_Reload'Access, H_Reset'Access);
+      Expect_Ops ("native repair with unsuccessful stop", "stop;");
+      if R.Ok or else not Is_Running
+        or else Omnid.Sys.Read_File_Or_Default (Art) /= +Old_Bytes
+        or else Bg.Drift (C, C, Art, H_Running'Access) = "[]"
+      then
+         Fail ("failed native stop did not preserve retryable artifact drift");
+      end if;
+      Stop_Code := 0;
+      Clear_Ops;
+      Apply_Config (C, C);
+      Expect_Ops ("native repair retries after failed stop", "stop;start;");
+   end;
+
+   declare
+      C : constant Cfg.Config_T := Native_Config (True, "AS 65010" & LF);
+      R : Bg.Str_Result;
+   begin
+      Is_Running := False;
+      Start_Code := 1;
+      Clear_Ops;
+      R := Bg.Apply (C, C, Art, H_Running'Access, H_Stop'Access,
+                     H_Start'Access, H_Reload'Access, H_Reset'Access);
+      Expect_Ops ("unsuccessful native start", "start;");
+      if R.Ok or else not Contains (US.To_String (R.Err), "bgpd start")
+        or else Contains (US.To_String (R.Err), Private_Diagnostic)
+      then
+         Fail ("native start did not report failure with opaque diagnostics");
+      end if;
+      Start_Code := 0;
    end;
 
    declare
@@ -1016,130 +777,11 @@ begin
       Validate_Code := 0;
       if V.Ok or else not Contains
         (US.To_String (V.Err), "bgpd -n rejected the config")
+        or else Contains (US.To_String (V.Err), Private_Diagnostic)
       then
-         Fail ("native Validate did not preserve the bgpd -n rejection");
+         Fail ("native Validate did not report an opaque bgpd -n rejection");
       end if;
    end;
-
-   Expect_Restricted
-     ("include", "include ""/etc/bgpd.extra""" & LF);
-   Expect_Restricted
-     ("md5sig",
-      "neighbor 203.0.113.10 {" & LF
-      & "    tcp md5sig key ""deadbeef""" & LF & "}" & LF);
-   Expect_Restricted
-     ("ipsec", "ipsec 203.0.113.10" & LF);
-   Expect_Restricted
-     ("socket", "socket ""/var/run/bgpd.sock""" & LF);
-   Expect_Restricted
-     ("dump", "dump ""/tmp/bgpd.dump""" & LF);
-   Expect_Restricted
-     ("include", "in\clude ""/etc/bgpd.extra""" & LF);
-   Expect_Restricted
-     ("include", "in\" & LF & "clude ""/etc/bgpd.extra""" & LF);
-   Expect_Restricted
-     ("md5sig", "tcp md5\sig key ""deadbeef""" & LF);
-   Expect_Restricted
-     ("md5sig", "tcp md5\" & LF & "sig key ""deadbeef""" & LF);
-   Expect_Restricted
-     ("ipsec", "ip\sec 203.0.113.10" & LF);
-   Expect_Restricted
-     ("socket", "so\cket ""/var/run/bgpd.sock""" & LF);
-   Expect_Restricted
-     ("dump", "du\mp ""/tmp/bgpd.dump""" & LF);
-   Expect_Restricted
-     ("include", "# two backslashes leave a real newline \\" & LF
-      & "include ""/etc/bgpd.extra""" & LF);
-
-   Expect_Sentinel_Reject
-     ("include 0x01", "in" & ASCII.SOH & "clude /etc/bgpd.extra" & LF);
-   Expect_Sentinel_Reject
-     ("md5sig 0x01", "tcp md5" & ASCII.SOH & "sig key deadbeef" & LF);
-   Expect_Sentinel_Reject
-     ("ipsec 0x01", "ip" & ASCII.SOH & "sec 203.0.113.10" & LF);
-   Expect_Sentinel_Reject
-     ("socket 0x01", "so" & ASCII.SOH & "cket /var/run/bgpd.sock" & LF);
-   Expect_Sentinel_Reject
-     ("dump 0x01", "du" & ASCII.SOH & "mp /tmp/bgpd.dump" & LF);
-   Expect_Sentinel_Reject
-     ("include 0x02", "in" & ASCII.STX & "clude /etc/bgpd.extra" & LF);
-   Expect_Sentinel_Reject
-     ("md5sig 0x02", "tcp md5" & ASCII.STX & "sig key deadbeef" & LF);
-   Expect_Sentinel_Reject
-     ("ipsec 0x02", "ip" & ASCII.STX & "sec 203.0.113.10" & LF);
-   Expect_Sentinel_Reject
-     ("socket 0x02", "so" & ASCII.STX & "cket /var/run/bgpd.sock" & LF);
-   Expect_Sentinel_Reject
-     ("dump 0x02", "du" & ASCII.STX & "mp /tmp/bgpd.dump" & LF);
-   Expect_Sentinel_Reject
-     ("comment 0x01", "# sentinel " & ASCII.SOH & " in a comment" & LF
-      & "AS 65010" & LF);
-   Expect_Sentinel_Reject
-     ("quote 0x02", "descr " & Dq & "sentinel " & ASCII.STX
-      & " in a quote" & Dq & LF);
-
-   Expect_Sentinel_Toml_Reject
-     ("escaped TOML include 0x01",
-      "[bgpd]" & LF & "enabled = false" & LF & "mode = ""native""" & LF
-      & "config = ""in\u0001clude /etc/bgpd.extra""" & LF,
-      "in" & ASCII.SOH & "clude /etc/bgpd.extra", "\u0001");
-   Expect_Sentinel_Toml_Reject
-     ("escaped TOML md5sig 0x02",
-      "[bgpd]" & LF & "enabled = false" & LF & "mode = ""native""" & LF
-      & "config = ""tcp md5\u0002sig key deadbeef""" & LF,
-      "tcp md5" & ASCII.STX & "sig key deadbeef", "\u0002");
-
-   Expect_Native_Accept
-     ("commented restricted tokens",
-      "# include md5sig ipsec socket dump" & LF
-      & "AS 65010 # include md5sig ipsec socket dump" & LF);
-   Expect_Native_Accept
-     ("comment backslash-LF continuation",
-      "# this comment continues \" & LF
-      & "include md5sig ipsec socket dump are still comment text" & LF
-      & "AS 65010" & LF);
-   Expect_Native_Accept
-     ("double-quoted restricted tokens and escaped quote",
-      "neighbor 203.0.113.10 {" & LF
-      & "    descr ""escaped \"" quote; include md5sig ipsec socket dump""" & LF
-      & "    remote-as 65020" & LF & "}" & LF);
-   Expect_Native_Accept
-     ("single-quoted restricted tokens",
-      "neighbor 203.0.113.10 {" & LF
-      & "    descr 'include md5sig ipsec socket dump'" & LF
-      & "    remote-as 65020" & LF & "}" & LF);
-   Expect_Native_Accept
-     ("one backslash before quoted quote",
-      "descr " & Dq & "one\" & Dq
-      & " include md5sig ipsec socket dump" & Dq & LF);
-   Expect_Native_Accept
-     ("two backslashes before quoted quote",
-      "descr " & Dq & "two\\" & Dq
-      & " include md5sig ipsec socket dump" & Dq & LF);
-   Expect_Native_Accept
-     ("three backslashes before quoted quote",
-      "descr " & Dq & "three\\\" & Dq
-      & " include md5sig ipsec socket dump" & Dq & LF);
-   Expect_Native_Accept
-     ("four backslashes before quoted quote",
-      "descr " & Dq & "four\\\\" & Dq
-      & " include md5sig ipsec socket dump" & Dq & LF);
-
-   Expect_Macro_Reject
-     ("macro-generated include",
-      "x = ""include""" & LF & "$x ""/etc/bgpd.extra""" & LF);
-   Expect_Macro_Reject
-     ("embedded macro reference", "prefix$x" & LF);
-   Expect_Macro_Reject
-     ("escaped macro reference", "\$x ""/etc/bgpd.extra""" & LF);
-   Expect_Native_Accept
-     ("quoted and commented macro references",
-      "# $x include" & LF
-      & "descr " & Dq & "$x include" & Dq & LF
-      & "descr '$x md5sig'" & LF);
-   Expect_Native_Accept
-     ("continued comment macro reference",
-      "# continued \" & LF & "$x include" & LF & "AS 65010" & LF);
 
    if Failures = 0 then
       Ada.Text_IO.Put_Line

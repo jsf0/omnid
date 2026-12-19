@@ -83,6 +83,10 @@ Show committed/candidate/live state: pf enabled, the committed
 configuration hash and comment, whether the stored candidate text differs,
 whether live state matches committed, history length, and any
 pending commit-confirm countdown.
+A committed-file read error other than absence is reported as a failed
+operation rather than an empty committed configuration.
+Comments and transaction identifiers are escaped for a single output line
+when they contain line breaks or terminal control characters.
 .It Cm check
 Validate the currently loaded candidate without applying it.
 This command takes no arguments.
@@ -107,6 +111,9 @@ is replaced; names in map tables such as firewall tables remain user-defined.
 Nothing reaches the running system.
 .It Cm commit Op Fl -confirm Ar N Op Fl -comment Ar comment
 Apply the candidate as a verified transaction.
+Only an absent committed file selects first-run behavior.
+Any other committed-file read error stops the commit before apply, so a
+previous-config rollback rung is not silently discarded.
 .Fl -confirm N
 arms an on-disk revert timer: unless
 .Cm confirm
@@ -120,6 +127,8 @@ attaches a free-text comment to the history entry.
 The option requires a value; use an explicitly empty string for an empty
 comment.
 Repeated comment or timer options are usage errors.
+The stored text is unchanged; status and history escape line breaks and
+terminal controls for display.
 .It Cm confirm
 Keep a pending commit-confirm change (disarm the revert timer).
 .It Cm rollback Op Ar N
@@ -135,6 +144,7 @@ Compare the running system against the committed configuration:
 per-daemon file drift, pf running ruleset drift, and interface,
 WireGuard, route, sysctl, dhcpd, unbound, bgpd, iked and resolver
 drift.
+The report includes the detailed adapter issues for each of these surfaces.
 .Fl -fix
 re-deploys the committed configuration and verifies the repair.
 .Fl -quiet

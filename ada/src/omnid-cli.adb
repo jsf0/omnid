@@ -194,6 +194,48 @@ package body Omnid.Cli is
      (if S'Length >= Width then S
       else S & (1 .. Width - S'Length => ' '));
 
+   --  Keep operator-supplied text on one physical line. Preserve the
+   --  established rendering for ordinary printable comments and txn ids.
+   function Display_Text (S : String) return String is
+      Needs_Quoting : Boolean := False;
+      Hex : constant String := "0123456789abcdef";
+   begin
+      for I in S'Range loop
+         if Character'Pos (S (I)) < 32 or else Character'Pos (S (I)) = 127
+           or else (S (I) = Character'Val (16#C2#) and then I < S'Last
+             and then Character'Pos (S (I + 1)) in 16#80# .. 16#9F#)
+         then
+            Needs_Quoting := True;
+         end if;
+      end loop;
+      if not Needs_Quoting then
+         return S;
+      end if;
+      declare
+         Raw : constant String := Jx.Jstr (S);
+         Acc : US.Unbounded_String;
+         I : Natural := Raw'First;
+      begin
+         while I <= Raw'Last loop
+            if Raw (I) = Character'Val (16#C2#) and then I < Raw'Last
+              and then Character'Pos (Raw (I + 1)) in 16#80# .. 16#9F#
+            then
+               declare
+                  N : constant Natural := Character'Pos (Raw (I + 1));
+               begin
+                  US.Append (Acc, "\u00" & Hex (N / 16 + 1)
+                    & Hex (N mod 16 + 1));
+                  I := I + 2;
+               end;
+            else
+               US.Append (Acc, Raw (I));
+               I := I + 1;
+            end if;
+         end loop;
+         return US.To_String (Acc);
+      end;
+   end Display_Text;
+
    procedure Append_Line
      (Acc : in out US.Unbounded_String; S : String) is
    begin
@@ -252,7 +294,8 @@ package body Omnid.Cli is
          begin
             Append_Line (Acc, "committed       : "
               & Prefix16 (Sha)
-              & " (" & Str_Field (Resp, "committed_comment", "no commits yet") & ")");
+              & " (" & Display_Text
+                (Str_Field (Resp, "committed_comment", "no commits yet")) & ")");
          end;
          Append_Line (Acc, "candidate differs: " & Bool_Text (Bool_Field (Resp, "candidate_differs")));
          Append_Line (Acc, "live == committed: " & Bool_Text (Bool_Field (Resp, "state_matches_live")));
@@ -264,7 +307,8 @@ package body Omnid.Cli is
             if P /= null and then P.Kind = Jx.J_Obj then
                Append_Line (Acc, "PENDING commit-confirm: "
                  & Num_Text (Num_Field (P.all, "seconds_remaining", 0))
-                 & "s remaining (txn " & Str_Field (P.all, "txn_id", "?") & ")");
+                 & "s remaining (txn " & Display_Text
+                   (Str_Field (P.all, "txn_id", "?")) & ")");
             end if;
          end;
       elsif Op = "debug-hash" then
@@ -317,8 +361,9 @@ package body Omnid.Cli is
                      begin
                         Append_Line (Acc, "seq "
                           & Pad_Left (Num_Text (Num_Field (E.all, "seq", 0)), 4)
-                          & "  " & Pad_Right (Str_Field (E.all, "txn_id", ""), 10)
-                          & "  " & Str_Field (E.all, "comment", ""));
+                          & "  " & Pad_Right
+                            (Display_Text (Str_Field (E.all, "txn_id", "")), 10)
+                          & "  " & Display_Text (Str_Field (E.all, "comment", "")));
                      end;
                      Jx.Json_Vectors.Next (C);
                   end loop;
@@ -342,6 +387,10 @@ package body Omnid.Cli is
          Print_Issues (Acc, Resp, "routes", "route issue : ");
          Print_Issues (Acc, Resp, "dhcpd", "dhcpd issue : ");
          Print_Issues (Acc, Resp, "unbound", "unbound issue: ");
+         Print_Issues (Acc, Resp, "bgpd", "bgpd issue  : ");
+         Print_Issues (Acc, Resp, "iked", "iked issue  : ");
+         Print_Issues (Acc, Resp, "sysctl", "sysctl issue: ");
+         Print_Issues (Acc, Resp, "resolver", "resolver issue: ");
          declare
             F : constant Jx.Json_Ref := Proto.Obj_Field (Resp, "fixed");
          begin

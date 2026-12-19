@@ -853,8 +853,9 @@ package body Omnid.Txn is
       procedure Locked is
          Cand : constant Str_Or_Err :=
            Collapse (St.Read_Candidate (S), "candidate");
+         Raw_Old : constant Sys.Read_Result := St.Read_Committed (S);
          Old  : constant Str_Or_Err :=
-           Collapse (St.Read_Committed (S), "committed");
+           Collapse (Raw_Old, "committed");
          Now  : constant Interfaces.Unsigned_64 := Sys.Now;
          D    : Deploy_R;
       begin
@@ -867,6 +868,14 @@ package body Omnid.Txn is
          end if;
          if not Cand.Ok then
             Res := Errv_Json ("candidate", Txt (Cand.Err));
+            return;
+         end if;
+         if Raw_Old.Kind /= Sys.Read_Ok
+           and then Raw_Old.Kind /= Sys.Read_Absent
+         then
+            --  Only genuine absence is a first run. A read error must not
+            --  erase the previous-config revert rung and continue anyway.
+            Res := Errv_Json ("store", Txt (Old.Err));
             return;
          end if;
          D := Run_Deploy
@@ -1630,12 +1639,18 @@ package body Omnid.Txn is
          declare
             Cand_Norm : constant String :=
               Toml.Render (P.Conf);
+            Raw_Committed : constant Sys.Read_Result := St.Read_Committed (S);
             Committed : constant Str_Or_Err :=
-              Collapse (St.Read_Committed (S), "committed");
+              Collapse (Raw_Committed, "committed");
             Committed_Norm : US.Unbounded_String := +"";
             D : Omnid.Diff.Str_Result;
             O : Jx.Json_Value := Jx.Jobjv;
          begin
+            if Raw_Committed.Kind /= Sys.Read_Ok
+              and then Raw_Committed.Kind /= Sys.Read_Absent
+            then
+               return Errv_Json ("store", Txt (Committed.Err));
+            end if;
             if Committed.Ok then
                declare
                   Pc : constant Parse_Cfg_R :=
@@ -1682,8 +1697,9 @@ package body Omnid.Txn is
    function Status
      (S : St.Store_T; Ops : Reg.Ops_Bundle)
      return Jx.Json_Value is
+      Raw_Committed : constant Sys.Read_Result := St.Read_Committed (S);
       Committed : constant Str_Or_Err :=
-        Collapse (St.Read_Committed (S), "committed");
+        Collapse (Raw_Committed, "committed");
       Cand      : constant Str_Or_Err :=
         Collapse (St.Read_Candidate (S), "candidate");
       H         : constant St.Hist_Result := St.History (S);
@@ -1695,6 +1711,11 @@ package body Omnid.Txn is
       Flags     : Drift_Flags;
       O         : Jx.Json_Value := Jx.Jobjv;
    begin
+      if Raw_Committed.Kind /= Sys.Read_Ok
+        and then Raw_Committed.Kind /= Sys.Read_Absent
+      then
+         return Errv_Json ("store", Txt (Committed.Err));
+      end if;
       --  state_matches_live: recompute over the RECORDED universe and
       --  committed config so managed external files enter the preimage.
       if Stt.Ok and then Stt.Present and then Committed.Ok then
@@ -2147,6 +2168,11 @@ package body Omnid.Txn is
             Set_Bool (O, "dhcpd_drift", Flags.Dhcpd);
             Set_Bool (O, "unbound_drift", Flags.Unbound);
             Set_Bool (O, "bgpd_drift", Flags.Bgpd);
+            --  Retain the legacy wire shape for clean/no-IKE audits;
+            --  most importantly, never report real IKE drift as false.
+            if Flags.Iked then
+               Set_Bool (O, "iked_drift", True);
+            end if;
             Set_Bool (O, "resolver_drift", Flags.Resolver);
             Jx.Set (O, "adapters", Dv);
             Set_Bool (O, "fixed", False);

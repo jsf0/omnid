@@ -1781,4 +1781,30 @@ begin
          PM ("t.confirm_overflow.pending_absent=true");
       end if;
    end;
+
+   --  Operator regressions: real transaction/store code, stubbed OS effects.
+   Flag ("svc-down");
+   PJ ("operator.load.iked", Txn.Load (DB, CFG_A & ASCII.LF &
+     "[iked]" & ASCII.LF & "enabled = false" & ASCII.LF));
+   PJ ("operator.commit.iked", Txn.Commit (DB, Ops, False, 0, "iked baseline"));
+   Unflag ("svc-down");
+   PJ ("operator.audit.iked", Txn.Audit (DB, Ops, False));
+   Flag ("svc-down");
+
+   declare
+      Before : constant Interfaces.Unsigned_64 := St.Next_Seq (DB);
+   begin
+      Write_File (Txt (DB.Committed), String'(1 => Character'Val (255)));
+      PJ ("operator.diff.committed_error", Txn.Diff (DB));
+      PJ ("operator.status.committed_error", Txn.Status (DB, Ops));
+      PJ ("operator.commit.committed_error",
+          Txn.Commit (DB, Ops, False, 0, "must not deploy"));
+      if St.Next_Seq (DB) = Before
+        and then St.Read_Committed (DB).Kind = Sys.Read_Not_Utf8
+      then
+         PM ("t.operator.committed_error_preserved=true");
+      else
+         PM ("t.operator.committed_error_preserved=false");
+      end if;
+   end;
 end Reliability_Txn_Probe;

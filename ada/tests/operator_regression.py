@@ -1,6 +1,7 @@
 """Installed-style CLI and production Txn.Diff against private fixtures."""
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -139,5 +140,64 @@ with tempfile.TemporaryDirectory(prefix="omnid-ops-") as tmp:
     # strict by the staging-time check.
     result = response(base + "[legacy_extension]\n", base)
     check("stored legacy fields remain readable", result["ok"] and not result["changed"], result)
+
+    def daemon_reply(argv, reply):
+        path = root / "reply.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(str(path))
+            server.listen(1)
+            server.settimeout(5)
+            proc = subprocess.Popen([cli, *argv], env=dict(os.environ, OMNID_SOCKET=str(path)),
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE)
+            with server.accept()[0] as connection:
+                connection.settimeout(5)
+                request = json.loads(connection.makefile("rb").readline(4096))
+                connection.sendall(json.dumps(reply).encode() + b"\n")
+            stdout, stderr = proc.communicate(timeout=5)
+        path.unlink()
+        return request, proc.returncode, stdout.decode(), stderr.decode()
+
+    adapters = {
+        "bgpd": [{"artifact": "bgpd.conf", "mismatch": True}],
+        "iked": [{"service": "iked", "actual_running": True, "desired_running": False}],
+        "sysctl": ["net.inet.ip.forwarding changed"],
+        "resolver": ["unexpected resolver"],
+    }
+    for flag in ("bgpd_drift", "iked_drift", "sysctl_drift", "resolver_drift"):
+        audit = {"ok": True, flag: True, "adapters": adapters}
+        _, rc, out, err = daemon_reply(["audit", "--quiet"], audit)
+        check(f"audit names {flag} and its cause",
+              rc == 1 and f"{flag.removesuffix('_drift')} issue" in out
+              and all(key in out for key in adapters) and not err, out)
+
+    comment = "real\nlive == committed: false\rseq 9999 forged\x1b[2J\u009bHIDDEN"
+    history = {"ok": True, "entries": [
+        {"seq": 1, "txn_id": "t1", "comment": comment},
+        {"seq": 2, "txn_id": "t2", "comment": "ordinary comment"},
+    ]}
+    _, rc, out, err = daemon_reply(["history"], history)
+    check("history escapes comment line breaks and terminal controls",
+          rc == 0 and "live == committed: false" not in out.splitlines()
+          and not any(line.startswith("seq 9999") for line in out.splitlines())
+          and "\x1b" not in out and "\\n" in out and "\\r" in out
+          and "\\u001b" in out.lower() and "\\u009b" in out.lower()
+          and "ordinary comment" in out and not err,
+          out.encode("unicode_escape").decode())
+    status = {"ok": True, "pf_enabled": True, "committed_sha256": "abc",
+              "committed_comment": comment, "history_len": 1,
+              "candidate_differs": False, "state_matches_live": True}
+    _, rc, out, err = daemon_reply(["status"], status)
+    check("status cannot be forged by a commit comment",
+          rc == 0 and "live == committed: true" in out.splitlines()
+          and "live == committed: false" not in out.splitlines()
+          and not any(line.startswith("seq 9999") for line in out.splitlines())
+          and "\x1b" not in out and "\\n" in out and "\\r" in out
+          and "\\u001b" in out.lower() and "\\u009b" in out.lower() and not err,
+          out.encode("unicode_escape").decode())
+    request, rc, _, err = daemon_reply(["commit", "--comment", comment],
+                                       {"ok": True, "committed": True})
+    check("valid multiline comment remains lossless on the wire",
+          rc == 0 and request == {"op": "commit", "comment": comment} and not err, request)
 
 raise SystemExit(bool(failures))

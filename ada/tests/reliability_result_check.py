@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Acceptance checks for isolated omnid reliability fixtures."""
+import json
 import sys
 from pathlib import Path
 
@@ -43,6 +44,26 @@ else:
         problems.append("overflowing confirm interval was not rejected")
     if "t.confirm_overflow.pending_absent=true" not in log:
         problems.append("overflowing confirm interval left an armed timer")
+    decoder = json.JSONDecoder()
+
+    def result(tag):
+        marker = f"t.{tag}\n"
+        if marker not in log:
+            problems.append(f"missing result {tag}")
+            return {}
+        return decoder.raw_decode(log.split(marker, 1)[1].lstrip())[0]
+
+    for operation in ("diff", "status", "commit"):
+        value = result(f"operator.{operation}.committed_error")
+        if value.get("ok") is not False or value.get("stage") != "store":
+            problems.append(f"committed read error did not stop {operation}")
+        if "READ_NOT_UTF8" not in value.get("detail", ""):
+            problems.append(f"committed read error not diagnosed by {operation}")
+    if "t.operator.committed_error_preserved=true" not in log:
+        problems.append("committed read error changed history or committed bytes")
+    iked = result("operator.audit.iked")
+    if iked.get("iked_drift") is not True or not iked.get("adapters", {}).get("iked"):
+        problems.append("real IKE drift missing its summary flag")
 if problems:
     print("FAIL reliability", mode, "-", "; ".join(problems))
     raise SystemExit(1)

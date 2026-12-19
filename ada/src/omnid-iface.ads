@@ -35,6 +35,7 @@
 with Ada.Containers.Indefinite_Vectors;
 with Ada.Strings.Unbounded;
 with Interfaces;
+with Omnid.Boundary.Ifconfig.Replies;
 with Omnid.Cfg;
 
 package Omnid.Iface is
@@ -97,8 +98,9 @@ package Omnid.Iface is
       Wlan         : Wlan_State_T;
    end record;
 
+   package Replies renames Omnid.Boundary.Ifconfig.Replies;
    type State_Result is record
-      Ok  : Boolean;
+      Status : Replies.Observation_Kind;
       St  : Iface_State_T;
       Err : US.Unbounded_String;
    end record;
@@ -126,7 +128,7 @@ package Omnid.Iface is
      return State_Result;
 
    ----------------------------------------------------------------
-   --  state_line (iface.rs:247): the hash line, or "<missing>";
+   --  state_line: the hash line, or "<missing>" on named absence only;
    --  the boot artifact feeds the hash through the PROVED
    --  Sha256_Hex.
    ----------------------------------------------------------------
@@ -134,7 +136,7 @@ package Omnid.Iface is
      (Name      : String;
       Artifacts : String;
       If_Show   : access function (N : String) return Run_R)
-     return String;
+     return Str_Result;
 
    ----------------------------------------------------------------
    --  hostname_artifact_path (iface.rs:277)

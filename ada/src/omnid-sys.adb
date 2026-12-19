@@ -289,7 +289,8 @@ package body Omnid.Sys is
 
    function Run_With_Limits
      (Cmd : String; Args : String_Vector;
-      Timeout_Ms, Output_Cap : Interfaces.Unsigned_64) return Run_Result is
+      Timeout_Ms, Output_Cap : Interfaces.Unsigned_64;
+      Require_Utf8 : Boolean := False) return Run_Result is
       Out_Fds, Err_Fds, Sync_Fds : Csys.Fd_Pair_T;
       Pid : IC.int;
    begin
@@ -501,6 +502,13 @@ package body Omnid.Sys is
                Code := Integer ((Status / 256) mod 256);
             else
                Code := -1;
+            end if;
+            if Require_Utf8 then
+               if not Is_Valid_Utf8 (US.To_String (Stdout_B)) or else
+                 not Is_Valid_Utf8 (US.To_String (Stderr_B)) then
+                  return Run_Result'(False, +"helper returned invalid UTF-8");
+               end if;
+               return Run_Result'(True, Code, Stdout_B, Stderr_B);
             end if;
             return Run_Result'
               (True, Code,

@@ -223,7 +223,7 @@ procedure W4_Iface_Test is
       if Exists (Ifd & "/" & N & ".HIDDEN") then
          return (Ok => True, Code => 1,
                  Outp => US.Null_Unbounded_String,
-                 Err  => +"ifconfig: device not found");
+                 Err  => +(N & ": no such interface" & ASCII.LF));
       end if;
       declare
          Text : constant String :=
@@ -234,7 +234,7 @@ procedure W4_Iface_Test is
          then
             return (Ok => True, Code => 1,
                     Outp => US.Null_Unbounded_String,
-                    Err  => +"ifconfig: device not found");
+                    Err  => +(N & ": no such interface" & ASCII.LF));
          end if;
          return (Ok => True, Code => 0,
                  Outp => +Text,
@@ -619,23 +619,23 @@ begin
      & "MULTICAST,AUTOCONF4> mtu 1500" & ASCII.LF
      & ASCII.HT & "inet 45.1.2.3 netmask 0xfffffe00" & ASCII.LF
      & ASCII.HT & "inet 45.9.8.7 netmask 0xfffffe00" & ASCII.LF);
-   Seed ("ath0", "athn0: flags=8943<UP,BROADCAST,RUNNING,SIMPLEX,"
+   Seed ("ath0", "ath0: flags=8943<UP,BROADCAST,RUNNING,SIMPLEX,"
      & "MULTICAST> mtu 1500" & ASCII.LF
      & ASCII.HT & "media: IEEE802.11 autoselect mode 11n hostap"
      & ASCII.LF
      & ASCII.HT & "ieee80211: nwid AP chan 6 wpakey" & ASCII.LF);
    Art_Del ("em0");
-   P ("h.static=" & Iface.State_Line ("em0", Art,
-                                      H_If_Show'Access));
-   P ("h.auto=" & Iface.State_Line ("ax0", Art,
-                                    H_If_Show'Access));
-   P ("h.wlan=" & Iface.State_Line ("ath0", Art,
-                                    H_If_Show'Access));
+   P ("h.static=" & US.To_String (Iface.State_Line ("em0", Art,
+                                      H_If_Show'Access).Err));
+   P ("h.auto=" & US.To_String (Iface.State_Line ("ax0", Art,
+                                    H_If_Show'Access).Err));
+   P ("h.wlan=" & US.To_String (Iface.State_Line ("ath0", Art,
+                                    H_If_Show'Access).Err));
    Write_File (Art_Path ("em0"), "inet 10.0.0.5/24" & ASCII.LF);
-   P ("h.art=" & Iface.State_Line ("em0", Art,
-                                   H_If_Show'Access));
-   P ("h.miss=" & Iface.State_Line ("em8", Art,
-                                     H_If_Show'Access));
+   P ("h.art=" & US.To_String (Iface.State_Line ("em0", Art,
+                                   H_If_Show'Access).Err));
+   P ("h.miss=" & US.To_String (Iface.State_Line ("em8", Art,
+                                     H_If_Show'Access).Err));
    Art_Del ("em0");
 
    --  ---- g.* : generate_hostname (RESOLVED configs)
@@ -964,7 +964,7 @@ begin
    end;
 
    Seed ("em0", Hdr);
-   Seed ("eth5", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,"
+   Seed ("eth5", "eth5: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,"
      & "MULTICAST> mtu 1500" & ASCII.LF);
    declare
       C0 : Cfg.Config_T := Cfg_New;
@@ -981,7 +981,7 @@ begin
    Seed ("em0", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,"
      & "MULTICAST> mtu 1500" & ASCII.LF
      & ASCII.HT & "inet 10.0.0.1 netmask 0xffffff00" & ASCII.LF);
-   Seed ("eth5", "em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,"
+   Seed ("eth5", "eth5: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,"
      & "MULTICAST> mtu 1500" & ASCII.LF
      & ASCII.HT & "inet 10.0.0.2 netmask 0xffffff00" & ASCII.LF);
    declare

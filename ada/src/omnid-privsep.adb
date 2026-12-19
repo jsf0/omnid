@@ -6,6 +6,8 @@ with Ada.Strings.Fixed;
 with Ada.Strings.Unbounded;
 with Interfaces;
 with Interfaces.C;
+with Omnid.Boundary.Ifconfig;
+with Omnid.Ifconfig_Submit;
 with Omnid.Csys;
 with Omnid.Model;
 with Omnid.Net;
@@ -14,6 +16,7 @@ with Omnid.Valid;
 
 package body Omnid.Privsep is
 
+   package If_Boundary renames Omnid.Boundary.Ifconfig;
    package IC   renames Interfaces.C;
    package SF   renames Ada.Strings.Fixed;
    package Sys  renames Omnid.Sys;
@@ -88,17 +91,7 @@ package body Omnid.Privsep is
    ----------------------------------------------------------------
 
    function Valid_Iface (S : String) return Boolean is
-   begin
-      if S'Length = 0 or else S'Length > 15 then
-         return False;
-      end if;
-      for I in S'Range loop
-         if not Is_Lower_Or_Digit (S (I)) then
-            return False;
-         end if;
-      end loop;
-      return True;
-   end Valid_Iface;
+     (If_Boundary.Valid_Name (S));
 
    function Valid_Unbound_File_Name (S : String) return Boolean is
    begin
@@ -159,12 +152,7 @@ package body Omnid.Privsep is
    end Valid_Regfile;
 
    function Valid_Addr (S : String) return Boolean is
-   begin
-      if S'Length > Max_Core_Input then
-         return False;
-      end if;
-      return Omnid.Net.Parse_Ipv4 (Core_Msg (S)).Ok;
-   end Valid_Addr;
+     (If_Boundary.Valid_Address (S));
 
    function Valid_Prefix (S : String) return Boolean is
    begin
@@ -271,14 +259,16 @@ package body Omnid.Privsep is
          when Rq_PfValidate | Rq_PfLoad =>
             return Valid_Regfile (U (R.Path));
 
-         when Rq_IfShow | Rq_IfCreate | Rq_IfDestroy | Rq_IfUp
+         when Rq_IfShow =>
+            return If_Boundary.Accepted (If_Boundary.Show (U (R.Iface)));
+
+         when Rq_IfCreate | Rq_IfDestroy | Rq_IfUp
             | Rq_IfDown =>
             return Valid_Iface (U (R.Iface));
 
          when Rq_IfAlias =>
-            return Valid_Iface (U (R.Iface))
-              and then Valid_Addr (U (R.Addr))
-              and then R.Prefix_Len <= 32;
+            return If_Boundary.Accepted
+              (If_Boundary.Add_Alias (U (R.Iface), U (R.Addr), R.Prefix_Len));
 
          when Rq_IfDelAddr =>
             return Valid_Iface (U (R.Iface))
@@ -667,12 +657,8 @@ package body Omnid.Privsep is
    --  dispatch (privsep.rs:524-709) + stop_service (:717-753)
    ----------------------------------------------------------------
 
-   function Run_Rsp (Cmd : String; Args : String_Vector)
-     return Rsp_T
-   is
-      Rr : Sys.Run_Result;
+   function To_Response (Rr : Sys.Run_Result) return Rsp_T is
    begin
-      Rr := Sys.Run (Cmd, Args);
       if Rr.Ok then
          return Rsp_T'
            (Kind   => Rsp_Output,
@@ -684,7 +670,22 @@ package body Omnid.Privsep is
          return Rsp_T'(Kind => Rsp_Error, Detail => Rr.Err,
                        others => <>);
       end if;
-   end Run_Rsp;
+   end To_Response;
+
+   function Run_Rsp (Cmd : String; Args : String_Vector) return Rsp_T is
+     (To_Response (Sys.Run (Cmd, Args)));
+
+   function Run_Interface (Cmd : String; Args : String_Vector) return Rsp_T is
+     (To_Response (Sys.Run_With_Limits (Cmd, Args, 30_000, 16 * 2**20, Require_Utf8 => True)));
+
+   function Rejected_Request return Rsp_T is
+   begin
+      Sys.Syslog (4, "parent: rejected request");
+      return (Kind => Rsp_Error, Detail => +"rejected (parent-side validation)",
+              others => <>);
+   end Rejected_Request;
+
+   function Run_Checked is new Omnid.Ifconfig_Submit (Rsp_T, Run_Interface, Rejected_Request);
 
    function Stage_Error (S : Sys.Stage_Result) return Rsp_T is
    begin
@@ -776,12 +777,10 @@ package body Omnid.Privsep is
       St   : Csys.Stat_T;
       Rd   : Sys.Read_Result;
    begin
-      if not Validate (R) then
-         Sys.Syslog (4, "parent: rejected request");
-         return Rsp_T'
-           (Kind   => Rsp_Error,
-            Detail => +"rejected (parent-side validation)",
-            others => <>);
+      --  The migrated arms below admit and consume the SAME plan. All other
+      --  arms still use the legacy gate. Never manufacture argv after a Bool.
+      if R.Kind not in Rq_IfShow | Rq_IfAlias and then not Validate (R) then
+         return Rejected_Request;
       end if;
       case R.Kind is
          when Rq_Bootstrap =>
@@ -848,8 +847,7 @@ package body Omnid.Privsep is
             return Run_Rsp (PFCTL, Args);
 
          when Rq_IfShow =>
-            Args.Append (U (R.Iface));
-            return Run_Rsp (IFCONFIG, Args);
+            return Run_Checked (If_Boundary.Show (U (R.Iface)));
          when Rq_IfCreate =>
             Args.Append (U (R.Iface));
             Args.Append ("create");
@@ -867,11 +865,8 @@ package body Omnid.Privsep is
             Args.Append ("down");
             return Run_Rsp (IFCONFIG, Args);
          when Rq_IfAlias =>
-            Args.Append (U (R.Iface));
-            Args.Append ("inet");
-            Args.Append (U (R.Addr) & "/" & Dec (R.Prefix_Len));
-            Args.Append ("alias");
-            return Run_Rsp (IFCONFIG, Args);
+            return Run_Checked (If_Boundary.Add_Alias
+              (U (R.Iface), U (R.Addr), R.Prefix_Len));
          when Rq_IfDelAddr =>
             Args.Append (U (R.Iface));
             Args.Append ("inet");

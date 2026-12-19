@@ -78,7 +78,8 @@ package Omnid.Sys is
    function Run (Cmd : String; Args : String_Vector) return Run_Result;
    function Run_With_Limits
      (Cmd : String; Args : String_Vector;
-      Timeout_Ms, Output_Cap : Interfaces.Unsigned_64) return Run_Result;
+      Timeout_Ms, Output_Cap : Interfaces.Unsigned_64;
+      Require_Utf8 : Boolean := False) return Run_Result;
 
    ----------------------------------------------------------------
    --  hashing (sys.rs:41 sha256_hex) — PROVED core underneath

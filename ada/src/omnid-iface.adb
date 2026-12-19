@@ -16,6 +16,8 @@ with Omnid.Valid;
 
 package body Omnid.Iface is
 
+   use type Replies.Observation_Kind;
+   use type Replies.Row_Kind;
    package Sys   renames Omnid.Sys;
    package Net   renames Omnid.Net;
    package Apv   renames Ap_Vector;
@@ -585,14 +587,15 @@ package body Omnid.Iface is
       end if;
    end Parse_Inet;
 
-   function Parse_Ifconfig_Output (Out_Text : String)
+   function Parse_Lines (Out_Text : String; Start : Integer;
+                         Initial : Iface_State_T; Checked : Boolean)
      return Iface_State_T
    is
-      St : Iface_State_T;
+      St : Iface_State_T := Initial;
       Media_Mode   : US.Unbounded_String := US.Null_Unbounded_String;
       Media_Mode_Ok : Boolean := False;
       Media_Hostap : Boolean := False;
-      Pos : Integer := Out_Text'First;
+      Pos : Integer := Start;
       Idx : Natural := 0;
    begin
       while Pos <= Out_Text'Last loop
@@ -613,7 +616,7 @@ package body Omnid.Iface is
                   else Raw);
                L : constant String := Trim_Start (Core);
             begin
-               if Idx = 0 then
+               if not Checked and then Idx = 0 then
                   Parse_Header_Line (L, St);
                end if;
                if Starts_With (L, "description: ") then
@@ -624,6 +627,18 @@ package body Omnid.Iface is
                elsif Starts_With (L, "media:") then
                   Parse_Media (L, Media_Mode, Media_Mode_Ok,
                                Media_Hostap);
+               elsif Checked then
+                  declare
+                     Row : constant Replies.Inet_Row := Replies.Decode_Inet (L);
+                  begin
+                     case Replies.Row_Status (Row) is
+                        when Replies.Inet =>
+                           Apv.Append (St.Addrs, Addr_Prefix_T'
+                             (Addr => +Replies.Address (Row), Prefix => Interfaces.Unsigned_8 (Replies.Prefix (Row))));
+                        when Replies.Malformed => raise Program_Error with "inconsistent checked inet row";
+                        when Replies.Other => null;
+                     end case;
+                  end;
                elsif Starts_With (L, "inet ") then
                   Parse_Inet (L, St);
                end if;
@@ -646,7 +661,11 @@ package body Omnid.Iface is
          end if;
       end if;
       return St;
-   end Parse_Ifconfig_Output;
+   end Parse_Lines;
+
+   --  Legacy diagnostic/parser corpus only. State never consumes an unchecked header.
+   function Parse_Ifconfig_Output (Out_Text : String) return Iface_State_T is
+     (Parse_Lines (Out_Text, Out_Text'First, (others => <>), False));
 
    ----------------------------------------------------------------
    --  Debug_Image / Hash_Line (iface.rs Debug + :262)
@@ -684,18 +703,22 @@ package body Omnid.Iface is
      return State_Result
    is
       R : constant Run_R := If_Show (Name);
+      Data : constant String := US.To_String (R.Outp);
+      E : constant Replies.Evidence := Replies.Inspect
+        (Name, R.Ok, R.Code, Data, US.To_String (R.Err));
    begin
-      if not R.Ok then
-         return (Ok => False, St => (others => <>),
-                 Err => R.Err);
+      if Replies.Kind (E) /= Replies.Present then
+         return (Status => Replies.Kind (E), St => (others => <>),
+                 Err => (if Replies.Kind (E) = Replies.Absent then
+                   +("ifconfig " & Name & ": ifconfig: device not found")
+                   elsif not R.Ok then R.Err elsif R.Code /= 0 then
+                   +("ifconfig " & Name & ": " & Trim (US.To_String (R.Err)))
+                   else +("ifconfig " & Name & ": incomplete or mismatched output")));
       end if;
-      if R.Code /= 0 then
-         return (Ok => False, St => (others => <>),
-                 Err => +"ifconfig " & Name & ": "
-                        & Trim (US.To_String (R.Err)));
-      end if;
-      return (Ok => True,
-              St => Parse_Ifconfig_Output (US.To_String (R.Outp)),
+      return (Status => Replies.Present,
+              St => Parse_Lines (Data, Replies.Body_First (E),
+                       (Up => Replies.Is_Up (E), Autoconf => Replies.Is_Autoconf (E),
+                        Mtu_Present => Replies.Has_Mtu (E), Mtu => Replies.Mtu (E), others => <>), True),
               Err => US.Null_Unbounded_String);
    end State;
 
@@ -707,15 +730,17 @@ package body Omnid.Iface is
      (Name      : String;
       Artifacts : String;
       If_Show   : access function (N : String) return Run_R)
-     return String
+     return Str_Result
    is
       St   : constant State_Result := State (Name, If_Show);
       Line : US.Unbounded_String;
    begin
-      if St.Ok then
+      if St.Status = Replies.Present then
          Line := +Hash_Line (St.St);
-      else
+      elsif St.Status = Replies.Absent then
          Line := +"<missing>";
+      else
+         return (Ok => False, Err => St.Err);
       end if;
       declare
          Hp : constant String :=
@@ -729,11 +754,15 @@ package body Omnid.Iface is
             begin
                if H.Ok then
                   US.Append (Line, ",hostname-if:" & H.Hex);
+               else
+                  return Err ("hostname artifact exceeds hash limit");
                end if;
             end;
+         elsif Rr.Kind /= Sys.Read_Absent then
+            return Err ("cannot read hostname artifact: " & Sys.Read_Kind'Image (Rr.Kind));
          end if;
       end;
-      return US.To_String (Line);
+      return (Ok => True, Err => Line);
    end State_Line;
 
    ----------------------------------------------------------------
@@ -1091,7 +1120,7 @@ package body Omnid.Iface is
             I    : constant Cfg.Iface_T := Element (Csr);
             St   : constant State_Result := State (Name, If_Show);
          begin
-            if not St.Ok and then not I.Create then
+            if St.Status = Replies.Unknown or else (St.Status = Replies.Absent and then not I.Create) then
                return (Ok => False, Err => St.Err);
             end if;
          end;
@@ -1144,7 +1173,7 @@ package body Omnid.Iface is
                Icfg : constant Cfg.Iface_T := Element (Csr);
                Cur  : State_Result := State (Name, If_Show);
             begin
-               if not Cur.Ok and then Icfg.Create then
+               if Cur.Status = Replies.Absent and then Icfg.Create then
                   declare
                      R : constant Run_R := If_Create (Name);
                   begin
@@ -1159,7 +1188,7 @@ package body Omnid.Iface is
                   end;
                   Cur := State (Name, If_Show);
                end if;
-               if not Cur.Ok then
+               if Cur.Status /= Replies.Present then
                   return (Ok => False, Err => Cur.Err);
                end if;
 
@@ -1369,7 +1398,9 @@ package body Omnid.Iface is
                            S2   : Iface_State_T;
                            Need_Live : Boolean;
                         begin
-                           if Cur2.Ok then
+                           if Cur2.Status = Replies.Unknown then
+                              return (Ok => False, Err => Cur2.Err);
+                           elsif Cur2.Status = Replies.Present then
                               S2 := Cur2.St;
                            else
                               S2 := (others => <>);
@@ -1459,7 +1490,9 @@ package body Omnid.Iface is
                      St : constant State_Result :=
                        State (Name, If_Show);
                   begin
-                     if St.Ok then
+                     if St.Status = Replies.Unknown then
+                        return (Ok => False, Err => St.Err);
+                     elsif St.Status = Replies.Present then
                         if Ocfg.Create then
                            declare
                               R : constant Run_R :=
@@ -1557,7 +1590,7 @@ package body Omnid.Iface is
             Icfg : constant Cfg.Iface_T := Element (Csr);
             Cur  : constant State_Result := State (Name, If_Show);
          begin
-            if not Cur.Ok then
+            if Cur.Status /= Replies.Present then
                return (Ok => False, Err => Cur.Err);
             end if;
             declare
@@ -1751,7 +1784,7 @@ package body Omnid.Iface is
                St   : constant State_Result :=
                  State (Name, If_Show);
             begin
-               if not St.Ok then
+               if St.Status /= Replies.Present then
                   Push (Obj_Error_Iface
                     (Name, US.To_String (St.Err)));
                else
@@ -1841,7 +1874,7 @@ package body Omnid.Iface is
                St   : constant State_Result :=
                  State (Name, If_Show);
             begin
-               if not St.Ok then
+               if St.Status /= Replies.Present then
                   Push (Obj_Error_Iface
                     (Name, US.To_String (St.Err)));
                else

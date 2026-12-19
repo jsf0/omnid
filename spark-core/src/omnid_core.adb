@@ -12,6 +12,8 @@ with Ada.Text_IO;
 with Interfaces;
 with Omnid.Abi;
 with Omnid.Auth;
+with Omnid.Boundary.Ifconfig;
+with Omnid.Boundary.Ifconfig.Replies;
 with Omnid.Control;
 with Omnid.History;
 with Omnid.Ladder;
@@ -30,6 +32,12 @@ procedure Omnid_Core is
    --  Closure anchors: gnatprove analyzes the main's closure, so every
    --  core package is anchored here (each anchor doubles as a
    --  compile-time smoke check of its contract).
+   Ifconfig_Anchor : constant Boolean := Omnid.Boundary.Ifconfig.Accepted
+     (Omnid.Boundary.Ifconfig.Show ("lo0"));
+   pragma Unreferenced (Ifconfig_Anchor);
+   Reply_Anchor : constant Omnid.Boundary.Ifconfig.Replies.Evidence :=
+     Omnid.Boundary.Ifconfig.Replies.Inspect ("lo0", False, 1, "", "");
+   pragma Unreferenced (Reply_Anchor);
    Abi_Anchor    : constant Boolean :=
                      Omnid.Abi.Read_Count (0, 0).Ok;
    Auth_Anchor   : constant Boolean :=

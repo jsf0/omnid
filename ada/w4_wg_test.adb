@@ -225,7 +225,7 @@ procedure W4_Wg_Test is
          return W.Run_R'
            (Ok   => True, Code => 1,
             Outp => US.Null_Unbounded_String,
-            Err  => +"ifconfig: device not found",
+            Err  => +(Name & ": no such interface" & ASCII.LF),
             Rpc  => US.Null_Unbounded_String);
       end if;
       return W.Run_R'
@@ -579,9 +579,9 @@ begin
 
    --  sl.* : state_line ---------------------------------------
    Copy_Live ("clean");
-   P ("sl.present=" & W.State_Line ("wg0", H_If_Show'Access));
+   P ("sl.present=" & US.To_String (W.State_Line ("wg0", H_If_Show'Access).Err));
    Quiet_Delete (Ifd & "/wg0.txt");
-   P ("sl.missing=" & W.State_Line ("wg0", H_If_Show'Access));
+   P ("sl.missing=" & US.To_String (W.State_Line ("wg0", H_If_Show'Access).Err));
 
    --  v.* : the X25519 derivation (KAT-pinned by the driver) --
    declare
@@ -683,7 +683,12 @@ begin
 
    --  a.twoiface: sorted-map iteration order (wg0 then wg1)
    Copy_Live ("keydiff");
-   Seed (Ifd & "/wg1.txt", Read (Root & "/live/noport.txt"));
+   declare
+      Text : constant String := Read (Root & "/live/noport.txt");
+   begin
+      if not Starts_With (Text, "wg0:") then raise Program_Error with "bad WG fixture header"; end if;
+      Seed (Ifd & "/wg1.txt", "wg1" & Text (Text'First + 3 .. Text'Last));
+   end;
    Report ("a.twoiface",
      W.Apply (Two_Iface_Cfg, Cfg.Empty_Config, Tmp,
               H_If_Show'Access, H_Wg_Key'Access, H_Wg_Port'Access,

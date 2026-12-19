@@ -13,6 +13,7 @@ with Omnid.Valid;
 with Omnid.Wgcrypt;
 
 package body Omnid.Wg is
+   use type Replies.Observation_Kind;
 
    package Sv    renames Cfg.Str_Vector;
    package Pv    renames Cfg.Wg_Peer_Vector;
@@ -719,32 +720,35 @@ package body Omnid.Wg is
      return State_Result
    is
       R : constant Run_R := If_Show (Name);
+      Data : constant String := US.To_String (R.Outp);
+      E : constant Replies.Evidence := Replies.Inspect (Name, R.Ok, R.Code, Data, US.To_String (R.Err));
    begin
-      if not R.Ok then
-         return (Ok => False, St => Wg_Iface_State_T'(others => <>),
-                 Err => R.Rpc);
+      if Replies.Kind (E) /= Replies.Present then
+         return (Status => Replies.Kind (E), St => (others => <>),
+                 Err => (if Replies.Kind (E) = Replies.Absent then
+                   +("ifconfig " & Name & ": ifconfig: device not found")
+                   elsif not R.Ok then R.Rpc elsif R.Code /= 0 then
+                   +("ifconfig " & Name & ": " & Trim_Ws (US.To_String (R.Err)))
+                   else +("ifconfig " & Name & ": incomplete or mismatched output")));
       end if;
-      if R.Code /= 0 then
-         return (Ok => False, St => Wg_Iface_State_T'(others => <>),
-                 Err => +"ifconfig " & Name & ": "
-                 & Trim_Ws (US.To_String (R.Err)));
-      end if;
-      return (Ok => True,
-              St => Parse_Wg_Output (US.To_String (R.Outp)),
+      return (Status => Replies.Present,
+              St => Parse_Wg_Output (Data (Replies.Body_First (E) .. Data'Last)),
               Err => US.Null_Unbounded_String);
    end State;
 
    function State_Line
      (Name    : String;
       If_Show : access function (N : String) return Run_R)
-     return String
+     return Str_Result
    is
       R : constant State_Result := State (Name, If_Show);
    begin
-      if not R.Ok then
-         return "<missing>";
+      if R.Status = Replies.Unknown then
+         return (Ok => False, Err => R.Err);
+      elsif R.Status = Replies.Absent then
+         return (Ok => True, Err => +"<missing>");
       end if;
-      return Debug_Image (R.St);
+      return (Ok => True, Err => +Debug_Image (R.St));
    end State_Line;
 
    ----------------------------------------------------------------
@@ -961,7 +965,7 @@ package body Omnid.Wg is
    is
       Live : constant State_Result := State (Name, If_Show);
    begin
-      if not Live.Ok then
+      if Live.Status /= Replies.Present then
          return Err (US.To_String (Live.Err));
       end if;
       Sweep_Secrets (Tmp);
@@ -1311,7 +1315,9 @@ package body Omnid.Wg is
                      R : constant State_Result :=
                        State (Name, If_Show);
                   begin
-                     if R.Ok then
+                     if R.Status = Replies.Unknown then
+                        return (Ok => False, Err => R.Err);
+                     elsif R.Status = Replies.Present then
                         for I in 1 .. Natural
                           (Pv.Length (Element (Ocur).Peers))
                         loop
@@ -1371,7 +1377,7 @@ package body Omnid.Wg is
             Live : constant State_Result := State (Name, If_Show);
             Want_Pub : Str_Result;
          begin
-            if not Live.Ok then
+            if Live.Status /= Replies.Present then
                return Err (US.To_String (Live.Err));
             end if;
             Want_Pub := Expected_Pubkey (W);
@@ -1534,7 +1540,7 @@ package body Omnid.Wg is
                Live : constant State_Result :=
                  State (Name, If_Show);
             begin
-               if not Live.Ok then
+               if Live.Status /= Replies.Present then
                   Emit ("{"
                     & Omnid.Jsonx.Jstr ("error") & ":"
                     & Omnid.Jsonx.Jstr (US.To_String (Live.Err))

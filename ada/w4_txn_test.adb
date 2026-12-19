@@ -400,12 +400,12 @@ procedure W4_Txn_Test is
       if Exists (Root & "/ifaces/" & N & ".HIDDEN") then
          return (Ok => True, Code => 1,
                  Outp => US.Null_Unbounded_String,
-                 Err => +"ifconfig: device not found");
+                 Err => +(N & ": no such interface" & ASCII.LF));
       end if;
       if not Exists (Root & "/ifaces/" & N & ".txt") then
          return (Ok => True, Code => 1,
                  Outp => US.Null_Unbounded_String,
-                 Err => +"ifconfig: device not found");
+                 Err => +(N & ": no such interface" & ASCII.LF));
       end if;
       return (Ok => True, Code => 0,
               Outp => +Read_File (Root & "/ifaces/" & N & ".txt"),
@@ -526,13 +526,13 @@ procedure W4_Txn_Test is
       if Exists (Root & "/ifaces/" & N & ".HIDDEN") then
          return (Ok => True, Code => 1,
                  Outp => US.Null_Unbounded_String,
-                 Err => +"ifconfig: device not found",
+                 Err => +(N & ": no such interface" & ASCII.LF),
                  Rpc => US.Null_Unbounded_String);
       end if;
       if not Exists (Root & "/ifaces/" & N & ".txt") then
          return (Ok => True, Code => 1,
                  Outp => US.Null_Unbounded_String,
-                 Err => +"ifconfig: device not found",
+                 Err => +(N & ": no such interface" & ASCII.LF),
                  Rpc => US.Null_Unbounded_String);
       end if;
       return (Ok => True, Code => 0,

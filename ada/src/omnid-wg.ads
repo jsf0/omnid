@@ -39,6 +39,7 @@
 with Ada.Containers.Indefinite_Ordered_Maps;
 with Ada.Strings.Unbounded;
 with Interfaces;
+with Omnid.Boundary.Ifconfig.Replies;
 with Omnid.Cfg;
 
 package Omnid.Wg is
@@ -92,8 +93,9 @@ package Omnid.Wg is
       Peers         : Wg_Peer_Maps.Map;   --  BTreeMap: sorted keys
    end record;
 
+   package Replies renames Omnid.Boundary.Ifconfig.Replies;
    type State_Result is record
-      Ok  : Boolean;
+      Status : Replies.Observation_Kind;
       St  : Wg_Iface_State_T;
       Err : US.Unbounded_String;
    end record;
@@ -126,12 +128,12 @@ package Omnid.Wg is
 
    ----------------------------------------------------------------
    --  state_line (wg.rs:148): the Rust Debug form, or
-   --  "<missing>" when the read fails.
+   --  "<missing>" only for named absence; Unknown is an error.
    ----------------------------------------------------------------
    function State_Line
      (Name    : String;
       If_Show : access function (N : String) return Run_R)
-     return String;
+     return Str_Result;
 
    --  the Rust `{:?}` of WgIfaceState (public: the harness
    --  prints it for the parser cases)

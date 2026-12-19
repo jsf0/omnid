@@ -16,6 +16,7 @@ with Omnid.Unbound;
 with Omnid.Wg;
 
 package body Omnid.Privops is
+   use type Iface.Replies.Observation_Kind;
    package P   renames Omnid.Privsep;
    package R   renames Omnid.Rpc;
    package Reg renames Omnid.Registry;
@@ -281,7 +282,7 @@ package body Omnid.Privops is
       V : Cfg.Ipv4_Vector.Vector;
       C : Iface.Ap_Vector.Cursor := Iface.Ap_Vector.First (S.St.Addrs);
    begin
-      if not S.Ok then
+      if S.Status /= Iface.Replies.Present then
          return (Ok => False, Addrs => V, Err => S.Err);
       end if;
       while Iface.Ap_Vector.Has_Element (C) loop
@@ -345,7 +346,7 @@ package body Omnid.Privops is
       V : Cfg.Str_Vector.Vector;
       C : Iface.Ap_Vector.Cursor := Iface.Ap_Vector.First (S.St.Addrs);
    begin
-      if not S.Ok then
+      if S.Status /= Iface.Replies.Present then
          return (Ok => False, Addrs => V, Err => S.Err);
       end if;
       while Iface.Ap_Vector.Has_Element (C) loop

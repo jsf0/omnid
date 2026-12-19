@@ -592,6 +592,7 @@ M1–M4 findings with their original and final probe evidence.
 N1–N8 are remediated with permanent regressions, while N9 is explicitly
 retracted as an invalid Ada `String` fixture.
 
+- [SPARK I/O boundary](docs/IO-BOUNDARY.md) — exact interface command plans, checked observations, and the release dependency gate. Run `sh tests/run_io_boundary.sh` without installing a daemon.
 - `tests/integration.sh` — root integration suite on a live pf system
   (399 assertions); independently verifies via `pfctl`, `ifconfig`,
   `route`, `sysctl` and `pgrep` that every claim holds — including

@@ -483,19 +483,25 @@ package body Omnid.Registry is
       end;
       C := First (Ifaces);
       while Has_Element (C) loop
-         US.Append (S, "if:" & Element (C) & "="
-                    & Iface.State_Line (Element (C),
+         declare
+            Line : constant Iface.Str_Result := Iface.State_Line (Element (C),
                                         Txt (Paths.Artifacts),
-                                        Ops.Iface_If_Show)
-                    & ASCII.LF);
+                                        Ops.Iface_If_Show);
+         begin
+            if not Line.Ok then return (Ok => False, Err => Line.Err); end if;
+            US.Append (S, "if:" & Element (C) & "=" & Txt (Line.Err) & ASCII.LF);
+         end;
          C := Next (C);
       end loop;
       C := First (Wgs);
       while Has_Element (C) loop
-         US.Append (S, "wg:" & Element (C) & "="
-                    & Wg.State_Line (Element (C),
-                                    Ops.Wg_If_Show)
-                    & ASCII.LF);
+         declare
+            Line : constant Wg.Str_Result := Wg.State_Line (Element (C),
+                                    Ops.Wg_If_Show);
+         begin
+            if not Line.Ok then return (Ok => False, Err => Line.Err); end if;
+            US.Append (S, "wg:" & Element (C) & "=" & Txt (Line.Err) & ASCII.LF);
+         end;
          C := Next (C);
       end loop;
       C := First (Prefixes);

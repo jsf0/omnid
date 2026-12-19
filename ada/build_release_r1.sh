@@ -18,4 +18,5 @@ echo "ada-release: gnatmake omnid_control"
 gnatmake -D "$A/obj" \
   -I"$A/src" -I"$A/../spark-core/src" \
   -o "$A/bin/omnid-control-ada" omnid_control.adb
+python3 "$A/../tools/check_io_boundary.py" --obj "$A/obj"
 echo "ada-release: built omnidd-ada + omnid-ada + omnid-control-ada"

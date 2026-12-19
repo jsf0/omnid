@@ -685,11 +685,22 @@ package body Omnid.Cli is
                Ada.Command_Line.Set_Exit_Status (2); return;
             end if;
          end;
-      elsif Txt (Op) in "status" | "confirm" | "check" | "diff" | "history" then
-         null;
-      elsif Txt (Op) = "debug-hash" then
-         Req := Jx.Jobjv;
-         Jx.Set (Req, "op", Jx.Jstrv ("debug_hash"));
+      elsif Txt (Op) in "status" | "confirm" | "check" | "diff" | "history"
+                       | "debug-hash"
+      then
+         if Ada.Command_Line.Argument_Count /= 1 then
+            Put_Err ("omnid: " & Txt (Op) & " takes no arguments");
+            if Txt (Op) = "check" then
+               Put_Err ("omnid: check validates the current candidate; "
+                 & "use 'omnid load FILE' to stage a file first");
+            end if;
+            Jx.Free_Json (Req);
+            Ada.Command_Line.Set_Exit_Status (2);
+            return;
+         end if;
+         if Txt (Op) = "debug-hash" then
+            Jx.Set (Req, "op", Jx.Jstrv ("debug_hash"));
+         end if;
       elsif Txt (Op) = "log" then
          declare
             Count : Interfaces.Unsigned_64 := 25;

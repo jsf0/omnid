@@ -1633,7 +1633,6 @@ package body Omnid.Txn is
               Collapse (St.Read_Committed (S), "committed");
             Committed_Norm : US.Unbounded_String := +"";
             D : Omnid.Diff.Str_Result;
-            Changed : Boolean;
             O : Jx.Json_Value := Jx.Jobjv;
          begin
             if Committed.Ok then
@@ -1658,8 +1657,14 @@ package body Omnid.Txn is
                  ("diff",
                   "input exceeds the Max_Lines bound");
             end if;
-            Changed :=
-              Find_Sub (Txt (D.Text), "(no changes)") = 0;
+            --  status compares stored bytes, while diff compares the
+            --  normalized configuration (e.g. a UTF-8 BOM is ignored).
+            if not D.Changed and then Committed.Ok
+              and then Cand.Text /= Committed.Text
+            then
+               D.Text := +("  (no changes: candidate text differs, "
+                 & "but the normalized configuration matches)" & ASCII.LF);
+            end if;
             declare
                R : constant Redact_Result :=
                  Redact_Secrets_Checked (Txt (D.Text));
@@ -1669,7 +1674,7 @@ package body Omnid.Txn is
                   return Errv_Json ("redact", Txt (R.Err));
                end if;
                Set_Bool (O, "ok", True);
-               Set_Bool (O, "changed", Changed);
+               Set_Bool (O, "changed", D.Changed);
                Set_Str (O, "detail", Txt (R.Text));
                return O;
             end;

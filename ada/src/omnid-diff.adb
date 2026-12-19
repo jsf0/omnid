@@ -83,7 +83,8 @@ package body Omnid.Diff is
       M : constant Natural := Lines_Count (B);
    begin
       if N > Max_Lines or else M > Max_Lines then
-         return (Ok => False, Text => +"input exceeds Max_Lines");
+         return (Ok => False, Changed => False,
+                 Text => +"input exceeds Max_Lines");
       end if;
       declare
          Al : array (1 .. N) of US.Unbounded_String;
@@ -148,7 +149,8 @@ package body Omnid.Diff is
          if Dels = 0 and then Adds = 0 then
             US.Append (Acc, "  (no changes)" & ASCII.LF);
          end if;
-         return (Ok => True, Text => Acc);
+         return (Ok => True, Changed => Dels /= 0 or else Adds /= 0,
+                 Text => Acc);
       end;
    end Unified;
 

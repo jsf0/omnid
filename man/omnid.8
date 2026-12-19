@@ -80,13 +80,20 @@ rule for the management ports/nets is always injected first).
 .Bl -tag -width Ds
 .It Cm status
 Show committed/candidate/live state: pf enabled, the committed
-configuration hash and comment, whether the candidate differs,
+configuration hash and comment, whether the stored candidate text differs,
 whether live state matches committed, history length, and any
 pending commit-confirm countdown.
 .It Cm check
-Validate the candidate without applying it.
+Validate the currently loaded candidate without applying it.
+This command takes no arguments.
+Use
+.Cm load Ar file
+first to validate a file as the candidate.
 .It Cm diff
-Show the candidate vs committed difference.
+Compare the normalized candidate and committed configurations.
+If their stored text differs but their normalized configuration matches,
+for example due to a comment or a UTF-8 byte order mark, report that
+distinction explicitly.
 .It Cm load Ar file
 Adopt
 .Ar file

@@ -17,14 +17,14 @@ server.listen(4)
 def response(req):
     op = req.get("op", "")
     if op == "status":
-        return {"ok": True, "pf_enabled": True, "committed_sha256": "0123456789abcdef9876",
+        return {"ok": True, "pf_enabled": True, "committed_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
                 "committed_comment": "fixture commit", "candidate_differs": False,
                 "state_matches_live": True, "history_len": 2,
-                "pending": {"seconds_remaining": 42, "txn_id": "tfixture"}}
+                "pending": {"seconds_remaining": 42, "txn_id": "t000000000042"}}
     if op == "history":
         return {"ok": True, "entries": [
-            {"seq": 1, "txn_id": "t1", "comment": "first"},
-            {"seq": 22, "txn_id": "t-longer", "comment": "second"}]}
+            {"seq": 1, "txn_id": "t000000000001", "comment": "first"},
+            {"seq": 22, "txn_id": "t000000000022", "comment": "second"}]}
     if op == "audit":
         return {"ok": True, "file_drift": True, "running_drift": False,
                 "iface_drift": True, "wg_drift": False, "route_drift": False,
@@ -39,7 +39,7 @@ def response(req):
     if op == "log":
         return {"ok": True, "lines": ["first event", "second \"event\""]}
     if op == "debug_hash":
-        return {"ok": True, "live_sha": "abc", "recorded_sha": "abc",
+        return {"ok": True, "live_sha": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "recorded_sha": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
                 "preimage": "pf=one\niface.em0=two\n"}
     if op == "check":
         return {"ok": False, "stage": "check", "detail": "fixture rejection",
@@ -47,7 +47,7 @@ def response(req):
     if op == "secret_ls":
         return {"ok": True, "secrets": [{"name": "alpha", "bytes": 3}]}
     if op == "commit":
-        return {"ok": True, "txn_id": "tfixture", "committed": True}
+        return {"ok": True, "txn_id": "t000000000042", "committed": True}
     if op == "rollback":
         return {"ok": True, "rolled_back": req.get("n", 0)}
     if op == "load":

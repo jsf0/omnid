@@ -1,3 +1,6 @@
+with Omnid.Boundary.Artifacts;
+with Ada.Unchecked_Deallocation;
+with Omnid.Boundary.Fields;
 --  Omnid.Bgpd body — the verbatim transcription of
 --  src/adapters/bgpd.rs (v0.10/v0.11) + model.rs's md5 resolvers.
 with Ada.Strings.Unbounded;
@@ -6,9 +9,12 @@ with Interfaces;
 with Omnid.Cfg;
 with Omnid.Jsonx;
 with Omnid.Sys;
-with Omnid.Valid;
+with Omnid.Artifact_Read;
 
 package body Omnid.Bgpd is
+   use type Omnid.Artifact_Read.Comparison;
+   use type Omnid.Artifact_Read.Status;
+   package BF renames Omnid.Boundary.Fields;
 
    package Sv  renames Cfg.Str_Vector;
    package Bv  renames Cfg.Bgpd_Neighbor_Vector;
@@ -124,13 +130,7 @@ package body Omnid.Bgpd is
       and then S (S'First .. S'First + P'Length - 1) = P);
 
    --  rebase to the 1-based core domain (the W4.2 idiom)
-   Max_Core_Input : constant := Omnid.Valid.Max_Input;
 
-   function Core_Msg (S : String) return String is
-      Msg : constant String (1 .. S'Length) := S;
-   begin
-      return Msg;
-   end Core_Msg;
 
    ----------------------------------------------------------------
    --  read_secret_file (model.rs:999), the shared guarded read
@@ -181,14 +181,9 @@ package body Omnid.Bgpd is
    end Secret_Path_Error;
 
    function Read_Secret_File (F : String) return Str_Result is
-      Path_Ok : Boolean;
+      Path_Check : constant BF.Admission := BF.Admit (BF.Secret_Path, F);
    begin
-      if F'Length <= Max_Core_Input then
-         Path_Ok := Omnid.Valid.Valid_Secret_Path (Core_Msg (F));
-      else
-         Path_Ok := False;
-      end if;
-      if not Path_Ok then
+      if not BF.Accepted (Path_Check) then
          declare
             R : Str_Result;
          begin
@@ -197,7 +192,7 @@ package body Omnid.Bgpd is
          end;
       end if;
       declare
-         RR : constant Sys.Read_Result := Sys.Read_Regfile_Capped (F, Sys.Secret_Read_Cap);
+         RR : constant Sys.Read_Result := Sys.Read_Regfile_Capped (BF.Bytes (Path_Check), Sys.Secret_Read_Cap);
       begin
          if RR.Kind = Sys.Read_Absent then
             return Err ("secret file " & F
@@ -283,15 +278,10 @@ package body Omnid.Bgpd is
       end if;
       declare
          T  : constant String := US.To_String (V.Err);
-         Ok : Boolean;
+         Vetted : constant BF.Admission := BF.Admit (BF.Bgp_Password, T);
       begin
          --  the content DECISION: the proved core
-         if T'Length <= Max_Core_Input then
-            Ok := Omnid.Valid.Valid_Md5_Password (Core_Msg (T));
-         else
-            Ok := False;
-         end if;
-         if not Ok then
+         if not BF.Accepted (Vetted) then
             --  render the reference error (valid_md5_password_
             --  rust): length first, then charset
             if T'Length = 0 or else T'Length > 80 then
@@ -300,7 +290,7 @@ package body Omnid.Bgpd is
             return Err (F & ": md5 password must be printable "
               & "ASCII without quotes or backslashes");
          end if;
-         return (Ok => True, Err => +T);
+         return (Ok => True, Err => +BF.Bytes (Vetted));
       end;
    end Resolve_Md5_Password;
 
@@ -364,23 +354,27 @@ package body Omnid.Bgpd is
       if not B.Present then
          return (Ok => True, Err => US.Null_Unbounded_String);
       end if;
-      US.Append (Acc, Cfg.Bgpd_Artifact_Banner);
       if B.Mode_Native then
          declare
-            N : constant Cfg.Check_Result_T :=
-              Cfg.Check_Bgpd_Native_Size (B.Native_Config);
+            package BA renames Omnid.Boundary.Artifacts;
+            Len : constant Natural := US.Length (B.Native_Config);
+            Size : constant Natural := BA.Bgp_Size (Len, Len > 0 and then US.Element (B.Native_Config, Len) = ASCII.LF);
+            type Buffer is access String;
+            procedure Free is new Ada.Unchecked_Deallocation (String, Buffer);
+            Buf : Buffer := null;
+            N : Natural; Ok : Boolean;
          begin
-            if not N.Ok then
-               return (Ok => False, Err => N.Err);
-            end if;
+            if Size = 0 then return Err (US.To_String (Cfg.Check_Bgpd_Native_Size (B.Native_Config).Err)); end if;
+            Buf := new String (1 .. Size);
+            BA.Render_Bgp (US.To_String (B.Native_Config), Buf.all, N, Ok);
+            if not Ok then Free (Buf); return Err ("native BGP rendering failed"); end if;
+            Acc := +Buf (1 .. N);
+            Free (Buf);
+            return (True, Acc);
+         exception when others => Free (Buf); raise;
          end;
-         US.Append (Acc, B.Native_Config);
-         if US.Element (B.Native_Config, US.Length (B.Native_Config)) /= ASCII.LF
-         then
-            US.Append (Acc, ASCII.LF);
-         end if;
-         return (Ok => True, Err => Acc);
       end if;
+      US.Append (Acc, Cfg.Bgpd_Artifact_Banner);
       --  v0.11: operator defines first (bgpd.conf(5) section
       --  order: sets/macros before filters that reference them)
       if not Sv.Is_Empty (B.Policy.Defines) then
@@ -481,21 +475,23 @@ package body Omnid.Bgpd is
    ----------------------------------------------------------------
    --  validate (bgpd.rs:166)
    ----------------------------------------------------------------
-   function Validate
+   function Prepare
      (C      : Cfg.Config_T;
       Tmpdir : String;
-      Test   : access function (Path : String) return Run_R)
-     return Str_Result
+      Test   : access function (Path, Content : String) return Run_R)
+     return Prepared
    is
+      function Bad (Msg : String) return Prepared is
+        ((Valid => False, Fault => +Msg, others => <>));
    begin
       if not C.Bgpd.Present then
-         return (Ok => True, Err => US.Null_Unbounded_String);
+         return (Valid => True, Section => C.Bgpd, others => <>);
       end if;
       declare
          G : constant Str_Result := Generate (C);
       begin
          if not G.Ok then
-            return G;
+            return Bad (US.To_String (G.Err));
          end if;
          declare
             P : constant String := Tmpdir & "/bgpd-validate.conf";
@@ -504,19 +500,19 @@ package body Omnid.Bgpd is
             R : Run_R;
          begin
             if not W.Ok then
-               return Err (US.To_String (W.Err));
+               return Bad (US.To_String (W.Err));
             end if;
-            R := Test (P);
+            R := Test (P, US.To_String (G.Err));
             if not R.Ok then
-               return Err (US.To_String (R.Rpc));
+               return Bad (US.To_String (R.Rpc));
             end if;
             if R.Code = 0 then
-               return (Ok => True, Err => US.Null_Unbounded_String);
+               return (Valid => True, Section => C.Bgpd, Data => G.Err, others => <>);
             end if;
             if C.Bgpd.Mode_Native then
                --  The parser may quote native values or included paths.
                --  Keep them out of RPC replies and transaction events.
-               return Err ("bgpd -n rejected the config (exit "
+               return Bad ("bgpd -n rejected the config (exit "
                  & Img (R.Code) & "; native diagnostics withheld)");
             end if;
             declare
@@ -526,12 +522,20 @@ package body Omnid.Bgpd is
                if US.Length (Detail) = 0 then
                   Detail := +Trim_Ws (US.To_String (R.Outp));
                end if;
-               return Err ("bgpd -n rejected the config: "
+               return Bad ("bgpd -n rejected the config: "
                  & US.To_String (Detail));
             end;
          end;
       end;
-   end Validate;
+   end Prepare;
+
+   function Outcome (A : Prepared) return Str_Result is ((A.Valid, A.Fault));
+   function Matches (A : Prepared; C : Cfg.Config_T) return Boolean is
+      use type Cfg.Bgpd_Section_T;
+   begin return A.Valid and then A.Section = C.Bgpd; end Matches;
+   function Validate (C : Cfg.Config_T; Tmpdir : String;
+                      Test : access function (Path, Content : String) return Run_R) return Str_Result is
+     (Outcome (Prepare (C, Tmpdir, Test)));
 
    ----------------------------------------------------------------
    --  the service-control helpers (bgpd.rs:194-225)
@@ -692,7 +696,7 @@ package body Omnid.Bgpd is
    --  apply (bgpd.rs:264)
    ----------------------------------------------------------------
    function Apply
-     (C               : Cfg.Config_T;
+     (Artifact        : Prepared;
       Old             : Cfg.Config_T;
       Boot_Artifact   : String;
       Running         : access function return Bool_R;
@@ -705,9 +709,10 @@ package body Omnid.Bgpd is
       Was_Managed : constant Boolean := Old.Bgpd.Present;
       Mode_Transition : constant Boolean :=
         (Old.Bgpd.Present and then Old.Bgpd.Mode_Native)
-        /= (C.Bgpd.Present and then C.Bgpd.Mode_Native);
+        /= (Artifact.Section.Present and then Artifact.Section.Mode_Native);
    begin
-      if not C.Bgpd.Present then
+      if not Artifact.Valid then return Outcome (Artifact); end if;
+      if not Artifact.Section.Present then
          --  leaving the config entirely: stop if we managed it
          if Was_Managed then
             declare
@@ -731,19 +736,19 @@ package body Omnid.Bgpd is
       end if;
       --  Some(b): write the artifact, converge the service
       declare
-         G : constant Str_Result := Generate (C);
+         G : constant Str_Result := (True, Artifact.Data);
       begin
          if not G.Ok then
             return G;
          end if;
          declare
-            Current : constant US.Unbounded_String :=
-              Sys.Read_File_Or_Default (Boot_Artifact);
-            Artifact_Changed : constant Boolean := Current /= G.Err;
-            Restart_Native : constant Boolean := C.Bgpd.Enabled and then
-              (Mode_Transition or else (C.Bgpd.Mode_Native and Artifact_Changed));
+            Current : constant Omnid.Artifact_Read.Result := Omnid.Artifact_Read.Read (Boot_Artifact);
+            Artifact_Changed : constant Boolean := Current.State = Omnid.Artifact_Read.Absent or else Current.Text /= G.Err;
+            Restart_Native : constant Boolean := Artifact.Section.Enabled and then
+              (Mode_Transition or else (Artifact.Section.Mode_Native and Artifact_Changed));
             W : Sys.Op_Status;
          begin
+            if Current.State = Omnid.Artifact_Read.Unreadable then return Err ("apply bgpd: installed artifact is unreadable"); end if;
             if Restart_Native then
                --  Stop before publishing. If stop fails and the old process
                --  is still running, the previous artifact keeps drift visible
@@ -770,7 +775,7 @@ package body Omnid.Bgpd is
                return Err (US.To_String (W.Err));
             end if;
             if Restart_Native then
-               return Do_Start (Running, Start, C.Bgpd.Mode_Native);
+               return Do_Start (Running, Start, Artifact.Section.Mode_Native);
             end if;
             declare
                R : constant Bool_R := Running.all;
@@ -778,11 +783,11 @@ package body Omnid.Bgpd is
                if not R.Ok then
                   return Err (US.To_String (R.Err));
                end if;
-               if C.Bgpd.Enabled then
+               if Artifact.Section.Enabled then
                   if not R.Value then
                      declare
                         A : constant Str_Result :=
-                          Do_Start (Running, Start, C.Bgpd.Mode_Native);
+                          Do_Start (Running, Start, Artifact.Section.Mode_Native);
                      begin
                         if not A.Ok then
                            return A;
@@ -809,9 +814,9 @@ package body Omnid.Bgpd is
                      declare
                         Peers : constant Cfg.Str_Vector.Vector :=
                           Changed_Md5_Peers
-                            (US.To_String (Current),
+                            (US.To_String (Current.Text),
                              US.To_String (G.Err),
-                             C.Bgpd);
+                             Artifact.Section);
 
                         function Restore_Failed_Rotation
                           (Detail : String) return Str_Result
@@ -819,7 +824,7 @@ package body Omnid.Bgpd is
                            W_Old : constant Sys.Op_Status :=
                              Sys.Atomic_Write
                                (Boot_Artifact,
-                                US.To_String (Current), 8#600#);
+                                US.To_String (Current.Text), 8#600#);
                            Rollback_Reset_Failed : Boolean := False;
                         begin
                            if not W_Old.Ok then
@@ -931,10 +936,12 @@ package body Omnid.Bgpd is
    function Verify
      (C             : Cfg.Config_T;
       Boot_Artifact : String;
-      Running       : access function return Bool_R)
+      Running       : access function return Bool_R;
+      Snapshot      : access constant Prepared := null)
      return Str_Result
    is
    begin
+      if Snapshot /= null and then not Matches (Snapshot.all, C) then return Err ("wrong BGP snapshot"); end if;
       if not C.Bgpd.Present then
          return (Ok => True, Err => US.Null_Unbounded_String);
       end if;
@@ -954,16 +961,18 @@ package body Omnid.Bgpd is
          end if;
       end;
       declare
-         Want : constant Str_Result := Generate (C);
+         Want : constant Str_Result := (if Snapshot /= null then (True, Snapshot.Data) else Generate (C));
       begin
          if not Want.Ok then
             return Want;
          end if;
          declare
-            Have : constant US.Unbounded_String :=
-              Sys.Read_File_Or_Default (Boot_Artifact);
+            Have : constant Sys.Read_Result := Sys.Read_Regfile_Capped (Boot_Artifact, Sys.Artifact_Read_Cap);
          begin
-            if Want.Err /= Have then
+            if Have.Kind /= Sys.Read_Ok and then Have.Kind /= Sys.Read_Absent then
+               return Err ("verify bgpd: installed artifact is unreadable");
+            end if;
+            if Want.Err /= Have.Content then
                return Err ("verify bgpd: installed artifact "
                  & "differs from the committed config");
             end if;
@@ -975,38 +984,22 @@ package body Omnid.Bgpd is
    ----------------------------------------------------------------
    --  state_line (bgpd.rs:354)
    ----------------------------------------------------------------
+   function Observe
+     (Boot_Artifact : String;
+      Running       : access function return Bool_R)
+     return Omnid.Service_Evidence.Result is
+      R : constant Bool_R := Running.all;
+      F : constant Sys.Read_Result := Sys.Read_Regfile_Capped (Boot_Artifact, Sys.Artifact_Read_Cap);
+   begin
+      return Service_Evidence.Line ("bgpd=running:", R.Ok, R.Value, F);
+   end Observe;
+
    function State_Line
      (Boot_Artifact : String;
       Running       : access function return Bool_R)
-     return String
-   is
-      R : constant Bool_R := Running.all;
-      Is_Running : constant Boolean := (R.Ok and then R.Value);
-      Artifact   : US.Unbounded_String;
-   begin
-      declare
-         F : constant Sys.Read_Result :=
-           Sys.Read_Regfile_Capped (Boot_Artifact, Sys.Artifact_Read_Cap);
-      begin
-         if F.Kind = Sys.Read_Ok then
-            declare
-               H : constant Sys.Hash_Result :=
-                 Sys.Sha256_Hex (US.To_String (F.Content));
-            begin
-               if H.Ok then
-                  Artifact := +H.Hex;
-               else
-                  Artifact := +"<none>";
-               end if;
-            end;
-         else
-            Artifact := +"<none>";
-         end if;
-      end;
-      return "bgpd=running:"
-        & (if Is_Running then "true" else "false")
-        & ",artifact:" & US.To_String (Artifact);
-   end State_Line;
+     return String is
+      R : constant Service_Evidence.Result := Observe (Boot_Artifact, Running);
+   begin return (if R.Ok then US.To_String (R.Text) else "<unknown>"); end State_Line;
 
    ----------------------------------------------------------------
    --  drift (bgpd.rs:365)
@@ -1057,10 +1050,11 @@ package body Omnid.Bgpd is
          begin
             if G.Ok then
                declare
-                  Have : constant US.Unbounded_String :=
-                    Sys.Read_File_Or_Default (Boot_Artifact);
+                  Have : constant Omnid.Artifact_Read.Comparison := Omnid.Artifact_Read.Compare (Boot_Artifact, US.To_String (G.Err));
                begin
-                  if G.Err /= Have then
+                  if Have = Omnid.Artifact_Read.Unknown then
+                     Emit ("{" & Omnid.Jsonx.Jstr ("artifact") & ":" & Omnid.Jsonx.Jstr (Artifact_Name) & "," & Omnid.Jsonx.Jstr ("observation") & ":" & Omnid.Jsonx.Jstr ("unreadable") & "}");
+                  elsif Have = Omnid.Artifact_Read.Differs then
                      Emit ("{"
                        & Omnid.Jsonx.Jstr ("artifact") & ":"
                        & Omnid.Jsonx.Jstr (Artifact_Name) & ","

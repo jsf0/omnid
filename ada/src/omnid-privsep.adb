@@ -1,3 +1,9 @@
+with Omnid.File_Bridge;
+with Omnid.Boundary.Processes;
+with Omnid.Boundary.Observations;
+with Omnid.Process_Bridge;
+with Omnid.Boundary.Paths;
+with Omnid.Boundary.Fields;
 --  Omnid.Privsep body — the privsep.rs transcription.  See the
 --  spec header for the proved-core integration and the recorded
 --  L1 liberty.
@@ -9,12 +15,14 @@ with Interfaces.C;
 with Omnid.Boundary.Ifconfig;
 with Omnid.Ifconfig_Submit;
 with Omnid.Csys;
-with Omnid.Model;
-with Omnid.Net;
 with Omnid.Sys;
-with Omnid.Valid;
 
 package body Omnid.Privsep is
+   package Files renames Omnid.File_Bridge;
+   package F renames Files.F;
+   package BP renames Omnid.Boundary.Paths;
+   package Commands renames Omnid.Boundary.Processes;
+   package BF renames Omnid.Boundary.Fields;
 
    package If_Boundary renames Omnid.Boundary.Ifconfig;
    package IC   renames Interfaces.C;
@@ -27,6 +35,7 @@ package body Omnid.Privsep is
    use type Ada.Containers.Count_Type;
    use type Interfaces.Unsigned_64;
    use type Omnid.Sys.Read_Kind;
+   use type Omnid.Boundary.Observations.Status;
 
    function "+" (S : String) return US.Unbounded_String
      renames US.To_Unbounded_String;
@@ -37,7 +46,6 @@ package body Omnid.Privsep is
    --  the proved core's recorded input bound (Net.Max_Input = 2**27;
    --  every real privsep field is tiny — oversize reads as invalid,
    --  a recorded simplification like the W1(b) wrappers)
-   Max_Core_Input : constant := Omnid.Net.Max_Input;
 
    function Dec (N : Natural) return String is
       S : constant String := Integer'Image (N);
@@ -80,11 +88,6 @@ package body Omnid.Privsep is
    --  proved-core bridges: 1-based rebase (the contracts want
    --  S'First >= 1; the length guard is the recorded bound)
    ----------------------------------------------------------------
-   function Core_Msg (S : String) return String is
-      Msg : constant String (1 .. S'Length) := S;
-   begin
-      return Msg;
-   end Core_Msg;
 
    ----------------------------------------------------------------
    --  validators (privsep.rs:211-342)
@@ -94,56 +97,21 @@ package body Omnid.Privsep is
      (If_Boundary.Valid_Name (S));
 
    function Valid_Unbound_File_Name (S : String) return Boolean is
-   begin
-      if S'Length = 0 or else S'Length > 64
-        or else not Is_Alnum (S (S'First))
-      then
-         return False;
-      end if;
-      for C of S loop
-         if not Is_Alnum (C) and then C /= '.' and then C /= '_'
-           and then C /= '-'
-         then
-            return False;
-         end if;
-      end loop;
-      return True;
-   end Valid_Unbound_File_Name;
+     (BP.Allowed (BP.Resource, S));
 
    function Valid_Path (S : String) return Boolean is
-      Head : constant String := "/var/omnid/";
-   begin
-      if S'Length < Head'Length
-        or else S (S'First .. S'First + Head'Length - 1) /= Head
-      then
-         return False;
-      end if;
-      if S'Length >= 128 then
-         return False;
-      end if;
-      if SF.Index (S, "..") /= 0 then
-         return False;
-      end if;
-      for I in S'Range loop
-         if not Is_Alnum (S (I))
-           and then S (I) /= '/' and then S (I) /= '.'
-           and then S (I) /= '_' and then S (I) /= '-'
-         then
-            return False;
-         end if;
-      end loop;
-      return True;
-   end Valid_Path;
+     (BP.Allowed (BP.Managed_File, S));
 
    function Valid_Regfile (S : String) return Boolean is
       St : Csys.Stat_T;
+      P : constant BP.Admission := BP.Admit (BP.Managed_File, S);
    begin
-      if not Valid_Path (S) then
+      if not BP.Accepted (P) then
          return False;
       end if;
       --  lstat semantics: a symlink is refused outright; ENOENT
       --  passes — the consumer errors cleanly on it
-      if Csys.C_Lstat (IC.To_C (S), St) = 0
+      if Csys.C_Lstat (IC.To_C (BP.Bytes (P)), St) = 0
         and then (St.Mode and Csys.S_Ifmt) /= Csys.S_Ifreg
       then
          return False;
@@ -156,10 +124,7 @@ package body Omnid.Privsep is
 
    function Valid_Prefix (S : String) return Boolean is
    begin
-      if S'Length > Max_Core_Input then
-         return False;
-      end if;
-      return Omnid.Net.Parse_Addr_Prefix (Core_Msg (S)).Ok;
+      return BF.Parse_Addr_Prefix (S).Ok;
    end Valid_Prefix;
 
    function Valid_Aip (S : String) return Boolean is
@@ -170,80 +135,26 @@ package body Omnid.Privsep is
 
    function Valid_Wg_B64_Key (S : String) return Boolean is
    begin
-      if S'Length > Max_Core_Input then
-         return False;
-      end if;
-      return Omnid.Model.Valid_Wg_Key (Core_Msg (S));
+      return BF.Allowed (BF.Wg_Key, S);
    end Valid_Wg_B64_Key;
 
    function Valid_Sysctl_Name (S : String) return Boolean is
-   begin
-      if S'Length = 0 or else S'Length > 64 then
-         return False;
-      end if;
-      for I in S'Range loop
-         if not Is_Lower_Or_Digit (S (I))
-           and then S (I) /= '.' and then S (I) /= '_'
-         then
-            return False;
-         end if;
-      end loop;
-      --  >= 2 non-empty dot-separated labels (at least one dot)
-      if SF.Index (S, ".") = 0
-        or else S (S'First) = '.' or else S (S'Last) = '.'
-        or else SF.Index (S, "..") /= 0
-      then
-         return False;
-      end if;
-      return True;
-   end Valid_Sysctl_Name;
+     (BP.Allowed (BP.Knob, S));
 
    function Valid_Sysctl_Value (S : String) return Boolean is
-   begin
-      if S'Length = 0 or else S'Length > 128 then
-         return False;
-      end if;
-      if S (S'First) = '-' then
-         return False;
-      end if;
-      if SF.Index (S, "=") /= 0 then
-         return False;
-      end if;
-      for I in S'Range loop
-         if not Is_Graphic (S (I)) then
-            return False;
-         end if;
-      end loop;
-      return True;
-   end Valid_Sysctl_Value;
+     (BP.Allowed (BP.Knob_Value, S));
 
    function Valid_Desc (S : String) return Boolean is
-   begin
-      if S'Length = 0 or else S'Length > 128 then
-         return False;
-      end if;
-      if S (S'First) = '-' then
-         return False;
-      end if;
-      for I in S'Range loop
-         if not Is_Graphic (S (I)) and then S (I) /= ' ' then
-            return False;
-         end if;
-      end loop;
-      return True;
-   end Valid_Desc;
+     (BP.Allowed (BP.Description, S));
 
    --  endpoint hosts (privsep.rs:402-414): IPv4 literal or a
    --  hostname — both decided by the PROVED core
    function Valid_Endpoint_Host (S : String) return Boolean is
    begin
-      if S'Length > Max_Core_Input then
-         return False;
-      end if;
-      if Omnid.Net.Parse_Ipv4 (Core_Msg (S)).Ok then
+      if BF.Parse_Ipv4 (S).Ok then
          return True;
       end if;
-      return Omnid.Valid.Valid_Hostname (Core_Msg (S));
+      return BF.Allowed (BF.Hostname, S);
    end Valid_Endpoint_Host;
 
    ----------------------------------------------------------------
@@ -369,6 +280,9 @@ package body Omnid.Privsep is
            return Valid_Unbound_File_Name (U (R.Name));
 
          when Rq_BgpdTest =>
+            if US.Length (R.Content) /= 0 then
+               return US.Length (R.Path) = 0 and then US.Length (R.Content) <= 4 * 1024 * 1024;
+            end if;
             return Valid_Regfile (U (R.Path));
 
          when Rq_BgpdRunning | Rq_BgpdStop | Rq_BgpdStart
@@ -376,10 +290,7 @@ package body Omnid.Privsep is
             return True;
 
          when Rq_BgpdNeighborReset =>
-            if U (R.Addr)'Length > Max_Core_Input then
-               return False;
-            end if;
-            return Omnid.Net.Valid_Ip46 (Core_Msg (U (R.Addr)));
+            return BF.Allowed (BF.Ip46, U (R.Addr));
 
          when Rq_IkedTest | Rq_IkedDeploy =>
             return U (R.Content)'Length <= 64 * 1024;
@@ -672,9 +583,6 @@ package body Omnid.Privsep is
       end if;
    end To_Response;
 
-   function Run_Rsp (Cmd : String; Args : String_Vector) return Rsp_T is
-     (To_Response (Sys.Run (Cmd, Args)));
-
    function Run_Interface (Cmd : String; Args : String_Vector) return Rsp_T is
      (To_Response (Sys.Run_With_Limits (Cmd, Args, 30_000, 16 * 2**20, Require_Utf8 => True)));
 
@@ -685,6 +593,13 @@ package body Omnid.Privsep is
               others => <>);
    end Rejected_Request;
 
+   function Refused_Process return Sys.Run_Result is
+     ((Ok => False, Err => +"rejected process plan", others => <>));
+   function Invoke (Program : String; Args : String_Vector) return Sys.Run_Result is
+     (Sys.Run_With_Limits (Program, Args, 30_000, 16 * 2**20, Require_Utf8 => True));
+   package Runner is new Omnid.Process_Bridge (Sys.Run_Result, Invoke, Refused_Process);
+   function Run_Rsp (K : Commands.Action; Args : String_Vector) return Rsp_T is
+     (To_Response (Runner.Submit (K, Args)));
    function Run_Checked is new Omnid.Ifconfig_Submit (Rsp_T, Run_Interface, Rejected_Request);
 
    function Stage_Error (S : Sys.Stage_Result) return Rsp_T is
@@ -695,7 +610,9 @@ package body Omnid.Privsep is
    procedure Cleanup_Stage (S : Sys.Stage_Result) is
    begin
       if S.Ok then
-         Csys.C_Unlink (IC.To_C (U (S.Path)));
+         declare R : constant Sys.Op_Status := Sys.Unlink_Durable (U (S.Path)); begin
+            if not R.Ok then null; end if;
+         end;
       end if;
    end Cleanup_Stage;
 
@@ -706,7 +623,7 @@ package body Omnid.Privsep is
       --  pkill exit 1 = "no processes matched" — the desired state
       Args.Append ("-x");
       Args.Append (Name);
-      Rr := Sys.Run (PKILL, Args);
+      Rr := Runner.Submit (Commands.Service_Term, Args);
       if not Rr.Ok or else
         (Rr.Code /= 0 and then Rr.Code /= 1)
       then
@@ -721,15 +638,17 @@ package body Omnid.Privsep is
       end if;
       --  wait up to 5s for a clean exit (20 x 250ms)
       for K in 1 .. 20 loop
-         Rr := Sys.Run (PGREP, Args);
-         if not Rr.Ok then
-            return Rsp_T'(Kind => Rsp_Error, Detail => Rr.Err,
-                          others => <>);
-         end if;
-         if Rr.Code = 1 then
-            return Rsp_T'
-              (Kind => Rsp_Output, Code => 0, others => <>);
-         end if;
+         Rr := Runner.Submit (Commands.Service_Probe, Args);
+         declare
+            Observation : constant Omnid.Boundary.Observations.Status :=
+              Omnid.Boundary.Observations.Pgrep (Rr.Ok, Rr.Code, U (Rr.Stdout), U (Rr.Stderr));
+         begin
+            if Observation = Omnid.Boundary.Observations.Absent then
+               return Rsp_T'(Kind => Rsp_Output, Code => 0, others => <>);
+            elsif Observation /= Omnid.Boundary.Observations.Present then
+               return Rsp_T'(Kind => Rsp_Error, Detail => +"service probe failed or returned malformed evidence", others => <>);
+            end if;
+         end;
          if Rr.Code /= 0 then
             return Rsp_T'
               (Kind => Rsp_Output, Code => Rr.Code,
@@ -743,23 +662,25 @@ package body Omnid.Privsep is
       Args.Append ("-9");
       Args.Append ("-x");
       Args.Append (Name);
-      Rr := Sys.Run (PKILL, Args);
+      Rr := Runner.Submit (Commands.Service_Kill, Args);
       for K in 1 .. 8 loop
          declare
             PArgs : String_Vector;
          begin
             PArgs.Append ("-x");
             PArgs.Append (Name);
-            Rr := Sys.Run (PGREP, PArgs);
+            Rr := Runner.Submit (Commands.Service_Probe, PArgs);
          end;
-         if not Rr.Ok then
-            return Rsp_T'(Kind => Rsp_Error, Detail => Rr.Err,
-                          others => <>);
-         end if;
-         if Rr.Code = 1 then
-            return Rsp_T'
-              (Kind => Rsp_Output, Code => 0, others => <>);
-         end if;
+         declare
+            Observation : constant Omnid.Boundary.Observations.Status :=
+              Omnid.Boundary.Observations.Pgrep (Rr.Ok, Rr.Code, U (Rr.Stdout), U (Rr.Stderr));
+         begin
+            if Observation = Omnid.Boundary.Observations.Absent then
+               return Rsp_T'(Kind => Rsp_Output, Code => 0, others => <>);
+            elsif Observation /= Omnid.Boundary.Observations.Present then
+               return Rsp_T'(Kind => Rsp_Error, Detail => +"service probe failed or returned malformed evidence", others => <>);
+            end if;
+         end;
          delay 0.25;
       end loop;
       return Rsp_T'
@@ -777,8 +698,8 @@ package body Omnid.Privsep is
       St   : Csys.Stat_T;
       Rd   : Sys.Read_Result;
    begin
-      --  The migrated arms below admit and consume the SAME plan. All other
-      --  arms still use the legacy gate. Never manufacture argv after a Bool.
+      --  Preserve request-level/file-metadata checks; actual subprocess and file
+      --  effects require an independent, operation-specific capability at the sink.
       if R.Kind not in Rq_IfShow | Rq_IfAlias and then not Validate (R) then
          return Rejected_Request;
       end if;
@@ -793,7 +714,7 @@ package body Omnid.Privsep is
          when Rq_PfValidate =>
             declare
                S : constant Sys.Stage_Result :=
-                 Sys.Stage_Privileged (U (R.Path), "pf.conf", 4 * 1024 * 1024);
+                 Files.Stage (F.Authorize (F.Pf_Input, U (R.Path)));
             begin
                if not S.Ok then
                   return Stage_Error (S);
@@ -802,7 +723,7 @@ package body Omnid.Privsep is
                Args.Append ("-f");
                Args.Append (U (S.Path));
                declare
-                  Result : constant Rsp_T := Run_Rsp (PFCTL, Args);
+                  Result : constant Rsp_T := Run_Rsp (Commands.Pf_Test, Args);
                begin
                   Cleanup_Stage (S);
                   return Result;
@@ -813,7 +734,7 @@ package body Omnid.Privsep is
             --  a nonzero exit and fine)
             declare
                S : constant Sys.Stage_Result :=
-                 Sys.Stage_Privileged (U (R.Path), "pf.conf", 4 * 1024 * 1024);
+                 Files.Stage (F.Authorize (F.Pf_Input, U (R.Path)));
             begin
                if not S.Ok then
                   return Stage_Error (S);
@@ -821,7 +742,7 @@ package body Omnid.Privsep is
                Args.Append ("-f");
                Args.Append (U (S.Path));
                declare
-                  First : constant Rsp_T := Run_Rsp (PFCTL, Args);
+                  First : constant Rsp_T := Run_Rsp (Commands.Pf_Load, Args);
                   Eargs : String_Vector;
                begin
                   Cleanup_Stage (S);
@@ -830,7 +751,7 @@ package body Omnid.Privsep is
                      Eargs.Append ("-e");
                      declare
                         Ign : constant Sys.Run_Result :=
-                          Sys.Run (PFCTL, Eargs);
+                          Runner.Submit (Commands.Pf_Enable, Eargs);
                         pragma Unreferenced (Ign);
                      begin
                         null;
@@ -841,29 +762,29 @@ package body Omnid.Privsep is
             end;
          when Rq_PfRules =>
             Args.Append ("-sr");
-            return Run_Rsp (PFCTL, Args);
+            return Run_Rsp (Commands.Pf_Rules, Args);
          when Rq_PfInfo =>
             Args.Append ("-si");
-            return Run_Rsp (PFCTL, Args);
+            return Run_Rsp (Commands.Pf_Info, Args);
 
          when Rq_IfShow =>
             return Run_Checked (If_Boundary.Show (U (R.Iface)));
          when Rq_IfCreate =>
             Args.Append (U (R.Iface));
             Args.Append ("create");
-            return Run_Rsp (IFCONFIG, Args);
+            return Run_Rsp (Commands.If_Create, Args);
          when Rq_IfDestroy =>
             Args.Append (U (R.Iface));
             Args.Append ("destroy");
-            return Run_Rsp (IFCONFIG, Args);
+            return Run_Rsp (Commands.If_Destroy, Args);
          when Rq_IfUp =>
             Args.Append (U (R.Iface));
             Args.Append ("up");
-            return Run_Rsp (IFCONFIG, Args);
+            return Run_Rsp (Commands.If_Up, Args);
          when Rq_IfDown =>
             Args.Append (U (R.Iface));
             Args.Append ("down");
-            return Run_Rsp (IFCONFIG, Args);
+            return Run_Rsp (Commands.If_Down, Args);
          when Rq_IfAlias =>
             return Run_Checked (If_Boundary.Add_Alias
               (U (R.Iface), U (R.Addr), R.Prefix_Len));
@@ -872,17 +793,17 @@ package body Omnid.Privsep is
             Args.Append ("inet");
             Args.Append (U (R.Addr));
             Args.Append ("delete");
-            return Run_Rsp (IFCONFIG, Args);
+            return Run_Rsp (Commands.If_Delete_Address, Args);
          when Rq_IfMtu =>
             Args.Append (U (R.Iface));
             Args.Append ("mtu");
             Args.Append (Dec (R.Mtu));
-            return Run_Rsp (IFCONFIG, Args);
+            return Run_Rsp (Commands.If_Mtu, Args);
          when Rq_IfDesc =>
             Args.Append (U (R.Iface));
             Args.Append ("description");
             Args.Append (U (R.Descr));
-            return Run_Rsp (IFCONFIG, Args);
+            return Run_Rsp (Commands.If_Description, Args);
          when Rq_IfAutoconf =>
             Args.Append (U (R.Iface));
             Args.Append ("inet");
@@ -891,26 +812,26 @@ package body Omnid.Privsep is
             else
                Args.Append ("-autoconf");
             end if;
-            return Run_Rsp (IFCONFIG, Args);
+            return Run_Rsp (Commands.If_Autoconf, Args);
 
          when Rq_RouteGet =>
             return Run_Rsp
-              (ROUTE,
+              (Commands.Route_Get,
                Route_Argv ("get", U (R.Addr), "", False, False));
          when Rq_RouteAdd =>
             return Run_Rsp
-              (ROUTE,
+              (Commands.Route_Add,
                Route_Argv ("add", U (R.Addr), U (R.Gw),
                            R.Has_Gw, R.Iface_Route));
          when Rq_RouteDelete =>
             return Run_Rsp
-              (ROUTE,
+              (Commands.Route_Delete,
                Route_Argv ("delete", U (R.Addr), "", False, False));
 
          when Rq_WgSetKey =>
             declare
                S : constant Sys.Stage_Result :=
-                 Sys.Stage_Privileged (U (R.Path), "wg-private.key", 4096);
+                 Files.Stage (F.Authorize (F.Wg_Private, U (R.Path)));
             begin
                if not S.Ok then
                   return Stage_Error (S);
@@ -920,7 +841,7 @@ package body Omnid.Privsep is
                Args.Append ("private-key");
                Args.Append (U (S.Path));
                declare
-                  Result : constant Rsp_T := Run_Rsp (Sys.WG, Args);
+                  Result : constant Rsp_T := Run_Rsp (Commands.Wg_Key, Args);
                begin
                   Cleanup_Stage (S);
                   return Result;
@@ -931,19 +852,19 @@ package body Omnid.Privsep is
             Args.Append (U (R.Iface));
             Args.Append ("listen-port");
             Args.Append (Dec (R.Port));
-            return Run_Rsp (Sys.WG, Args);
+            return Run_Rsp (Commands.Wg_Port, Args);
          when Rq_WgSetPeer =>
             if R.Has_Psk then
                declare
                   S : constant Sys.Stage_Result :=
-                    Sys.Stage_Privileged (U (R.Psk_Path), "wg-peer.psk", 4096);
+                    Files.Stage (F.Authorize (F.Wg_Psk, U (R.Psk_Path)));
                begin
                   if not S.Ok then
                      return Stage_Error (S);
                   end if;
                   declare
                      Result : constant Rsp_T := Run_Rsp
-                       (Sys.WG,
+                       (Commands.Wg_Peer,
                         Wg_Set_Peer_Argv
                           (U (R.Iface), U (R.Peer), U (S.Path),
                            R.Has_Psk, U (R.Ep_Host), R.Port, R.Has_Endpoint,
@@ -955,7 +876,7 @@ package body Omnid.Privsep is
                end;
             end if;
             return Run_Rsp
-              (Sys.WG,
+              (Commands.Wg_Peer,
                Wg_Set_Peer_Argv
                  (U (R.Iface), U (R.Peer), U (R.Psk_Path),
                   R.Has_Psk, U (R.Ep_Host), R.Port, R.Has_Endpoint,
@@ -966,19 +887,19 @@ package body Omnid.Privsep is
             Args.Append ("peer");
             Args.Append (U (R.Peer));
             Args.Append ("remove");
-            return Run_Rsp (Sys.WG, Args);
+            return Run_Rsp (Commands.Wg_Remove, Args);
          when Rq_WgSetDescr =>
             Args.Append (U (R.Iface));
             Args.Append ("wgpeer");
             Args.Append (U (R.Peer));
             Args.Append ("wgdescr");
             Args.Append (U (R.Descr));
-            return Run_Rsp (IFCONFIG, Args);
+            return Run_Rsp (Commands.Wg_Description, Args);
 
          when Rq_DhcpdTest =>
             declare
                S : constant Sys.Stage_Result :=
-                 Sys.Stage_Privileged (U (R.Path), "dhcpd.conf", 4 * 1024 * 1024);
+                 Files.Stage (F.Authorize (F.Dhcp_Input, U (R.Path)));
             begin
                if not S.Ok then
                   return Stage_Error (S);
@@ -987,7 +908,7 @@ package body Omnid.Privsep is
                Args.Append ("-c");
                Args.Append (U (S.Path));
                declare
-                  Result : constant Rsp_T := Run_Rsp (DHCPD, Args);
+                  Result : constant Rsp_T := Run_Rsp (Commands.Dhcp_Test, Args);
                begin
                   Cleanup_Stage (S);
                   return Result;
@@ -996,25 +917,25 @@ package body Omnid.Privsep is
          when Rq_DhcpdRunning =>
             Args.Append ("-x");
             Args.Append ("dhcpd");
-            return Run_Rsp (PGREP, Args);
+            return Run_Rsp (Commands.Service_Probe, Args);
          when Rq_DhcpdStop =>
             return Stop_Service ("dhcpd");
          when Rq_DhcpdStart =>
             --  dhcpd creates the lease database itself; the parent
             --  never touches the file
-            return Run_Rsp (DHCPD, R.Ifaces);
+            return Run_Rsp (Commands.Dhcp_Start, R.Ifaces);
 
          when Rq_UnboundTest =>
             declare
                S : constant Sys.Stage_Result :=
-                 Sys.Stage_Privileged (U (R.Path), "unbound.conf", 4 * 1024 * 1024);
+                 Files.Stage (F.Authorize (F.Unbound_Input, U (R.Path)));
             begin
                if not S.Ok then
                   return Stage_Error (S);
                end if;
                Args.Append (U (S.Path));
                declare
-                  Result : constant Rsp_T := Run_Rsp (UNBOUNDCHECKCONF, Args);
+                  Result : constant Rsp_T := Run_Rsp (Commands.Unbound_Test, Args);
                begin
                   Cleanup_Stage (S);
                   return Result;
@@ -1023,20 +944,17 @@ package body Omnid.Privsep is
          when Rq_UnboundRunning =>
             Args.Append ("-x");
             Args.Append ("unbound");
-            return Run_Rsp (PGREP, Args);
+            return Run_Rsp (Commands.Service_Probe, Args);
          when Rq_UnboundStop =>
             return Stop_Service ("unbound");
          when Rq_UnboundStart =>
             Args.Append ("-c");
             Args.Append ("/var/unbound/etc/unbound.conf");
-            return Run_Rsp (UNBOUND, Args);
+            return Run_Rsp (Commands.Unbound_Start, Args);
          when Rq_UnboundFilePublish =>
             declare
-               Name : constant String := U (R.Name);
-               Rd : constant Sys.Read_Result :=
-                 Sys.Read_Privileged_Capped
-                   ("/var/omnid/artifacts/unbound-file-" & Name,
-                    Sys.Artifact_Read_Cap, False);
+               File : constant F.Plan := F.Authorize (F.Unbound_Publish, U (R.Name));
+               Rd : constant Sys.Read_Result := Files.Read_Source (File);
             begin
                if Rd.Kind /= Sys.Read_Ok then
                   return Rsp_T'
@@ -1045,9 +963,7 @@ package body Omnid.Privsep is
                      others => <>);
                end if;
                declare
-                  W : constant Sys.Op_Status := Sys.Atomic_Write
-                    ("/var/unbound/etc/unbound-file-" & Name,
-                     US.To_String (Rd.Content), 8#644#);
+                  W : constant Sys.Op_Status := Files.Write (File, Rd.Content);
                begin
                   if not W.Ok then
                      return Rsp_T'
@@ -1061,8 +977,7 @@ package body Omnid.Privsep is
             end;
          when Rq_UnboundFileDelete =>
             declare
-               W : constant Sys.Op_Status := Sys.Unlink_Durable
-                 ("/var/unbound/etc/unbound-file-" & U (R.Name));
+               W : constant Sys.Op_Status := Files.Delete (F.Authorize (F.Unbound_Delete, U (R.Name)));
             begin
                if not W.Ok then
                   return Rsp_T'
@@ -1089,7 +1004,8 @@ package body Omnid.Privsep is
             end if;
             declare
                S : constant Sys.Stage_Result :=
-                 Sys.Stage_Privileged (U (R.Path), "bgpd.conf", 4 * 1024 * 1024);
+                 (if US.Length (R.Content) > 0 then Files.Stage_Bgp (F.Authorize (F.Bgp_Bytes, ""), R.Content)
+                  else Files.Stage (F.Authorize (F.Bgp_Input, U (R.Path))));
             begin
                if not S.Ok then
                   return Stage_Error (S);
@@ -1098,7 +1014,7 @@ package body Omnid.Privsep is
                Args.Append ("-f");
                Args.Append (U (S.Path));
                declare
-                  Result : constant Rsp_T := Run_Rsp (BGPD, Args);
+                  Result : constant Rsp_T := Run_Rsp (Commands.Bgp_Test, Args);
                begin
                   Cleanup_Stage (S);
                   return Result;
@@ -1107,33 +1023,33 @@ package body Omnid.Privsep is
          when Rq_BgpdRunning =>
             Args.Append ("-x");
             Args.Append ("bgpd");
-            return Run_Rsp (PGREP, Args);
+            return Run_Rsp (Commands.Service_Probe, Args);
          when Rq_BgpdStop =>
             return Stop_Service ("bgpd");
          when Rq_BgpdStart =>
-            return Run_Rsp (BGPD, Sys.String_Vectors.Empty_Vector);
+            return Run_Rsp (Commands.Bgp_Start, Sys.String_Vectors.Empty_Vector);
          when Rq_BgpdReload =>
             --  pkill -HUP -x bgpd: 0 = signaled, 1 = no process
             Args.Append ("-HUP");
             Args.Append ("-x");
             Args.Append ("bgpd");
-            return Run_Rsp (PKILL, Args);
+            return Run_Rsp (Commands.Bgp_Reload, Args);
          when Rq_BgpdNeighborReset =>
             Args.Append ("neighbor");
             Args.Append (U (R.Addr));
             Args.Append ("clear");
-            return Run_Rsp (BGPCTL, Args);
+            return Run_Rsp (Commands.Bgp_Reset, Args);
 
          when Rq_IkedTest =>
             declare
                W : constant Sys.Op_Status :=
-                 Sys.Iked_Validate_Write (U (R.Content));
+                 Files.Write (F.Authorize (F.Ike_Check, ""), R.Content);
             begin
                if W.Ok then
                   Args.Append ("-n");
                   Args.Append ("-f");
                   Args.Append (Sys.IKED_VALIDATE_TMP);
-                  return Run_Rsp (IKED, Args);
+                  return Run_Rsp (Commands.Ike_Test, Args);
                end if;
                return Rsp_T'(Kind => Rsp_Error, Detail => W.Err,
                              others => <>);
@@ -1141,7 +1057,7 @@ package body Omnid.Privsep is
          when Rq_IkedDeploy =>
             declare
                W : constant Sys.Op_Status :=
-                 Sys.Iked_Artifact_Write (U (R.Content));
+                 Files.Write (F.Authorize (F.Ike_Write, ""), R.Content);
             begin
                if W.Ok then
                   return Rsp_T'
@@ -1162,21 +1078,21 @@ package body Omnid.Privsep is
                      Stdout => Rd2.Content, others => <>);
                end if;
                return Rsp_T'
-                 (Kind => Rsp_Output, Code => 1,
+                 (Kind => Rsp_Output, Code => (if Rd2.Kind = Sys.Read_Absent then 1 else 2),
                   Stderr => +"iked artifact read failed",
                   others => <>);
             end;
          when Rq_IkedRunning =>
             Args.Append ("-x");
             Args.Append ("iked");
-            return Run_Rsp (PGREP, Args);
+            return Run_Rsp (Commands.Service_Probe, Args);
          when Rq_IkedStop =>
             return Stop_Service ("iked");
          when Rq_IkedStart =>
-            return Run_Rsp (IKED, Sys.String_Vectors.Empty_Vector);
+            return Run_Rsp (Commands.Ike_Start, Sys.String_Vectors.Empty_Vector);
          when Rq_IkedReload =>
             Args.Append ("reload");
-            return Run_Rsp (IKECTL, Args);
+            return Run_Rsp (Commands.Ike_Reload, Args);
 
          when Rq_SysctlSet | Rq_SysctlShow =>
             return Rsp_T'
@@ -1187,7 +1103,7 @@ package body Omnid.Privsep is
          when Rq_IfWlanApply =>
             --  audit v0.9.1 M-1: capped read — never allocate
             --  unbounded for a child-supplied file
-            Rd := Sys.Read_Privileged_Capped (U (R.Path), 64 * 1024, False);
+            Rd := Files.Read_Source (F.Authorize (F.Wlan_Input, U (R.Path)));
             if Rd.Kind /= Sys.Read_Ok then
                return Rsp_T'
                  (Kind   => Rsp_Error,
@@ -1204,17 +1120,17 @@ package body Omnid.Privsep is
                      Detail => +"wlan artifact: no ifconfig line",
                      others => <>);
                end if;
-               return Run_Rsp (IFCONFIG, W.Argv);
+               return Run_Rsp (Commands.If_Wlan, W.Argv);
             end;
 
          when Rq_DhcpLeasedRunning =>
             Args.Append ("-x");
             Args.Append ("dhcpleased");
-            return Run_Rsp (PGREP, Args);
+            return Run_Rsp (Commands.Service_Probe, Args);
 
          when Rq_ResolvDeploy =>
             --  capped read, then the in-place write
-            Rd := Sys.Read_Privileged_Capped (U (R.Path), 64 * 1024, False);
+            Rd := Files.Read_Source (F.Authorize (F.Resolver_Input, U (R.Path)));
             if Rd.Kind /= Sys.Read_Ok then
                return Rsp_T'
                  (Kind   => Rsp_Error,
@@ -1223,7 +1139,7 @@ package body Omnid.Privsep is
             end if;
             declare
                W : constant Sys.Op_Status :=
-                 Sys.Resolv_Write (U (Rd.Content));
+                 Files.Write (F.Authorize (F.Resolver_Write, ""), Rd.Content);
             begin
                if W.Ok then
                   return Rsp_T'
@@ -1242,7 +1158,7 @@ package body Omnid.Privsep is
                   Stdout => Rd.Content, others => <>);
             end if;
             return Rsp_T'
-              (Kind => Rsp_Output, Code => 1,
+              (Kind => Rsp_Output, Code => (if Rd.Kind = Sys.Read_Absent then 1 else 2),
                Stderr => +"resolv read failed", others => <>);
       end case;
    end Dispatch;

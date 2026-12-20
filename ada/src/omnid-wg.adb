@@ -1,3 +1,5 @@
+with Omnid.Boundary.Fields;
+with Omnid.Boundary.Wireguard;
 --  Omnid.Wg body — the verbatim transcription of
 --  src/adapters/wg.rs (v0.7-v0.9) + model.rs's key/psk resolvers.
 with Ada.Directories;
@@ -6,13 +8,11 @@ with Ada.Containers;
 with Interfaces;
 with Omnid.Cfg;
 with Omnid.Jsonx;
-with Omnid.Model;
-with Omnid.Net;
 with Omnid.Sys;
-with Omnid.Valid;
 with Omnid.Wgcrypt;
 
 package body Omnid.Wg is
+   package BF renames Omnid.Boundary.Fields;
    use type Replies.Observation_Kind;
 
    package Sv    renames Cfg.Str_Vector;
@@ -230,13 +230,7 @@ package body Omnid.Wg is
       return S (S'First .. S'First + 7);
    end Prefix8;
 
-   Max_Core_Input : constant := Omnid.Valid.Max_Input;
 
-   function Core_Msg (S : String) return String is
-      Msg : constant String (1 .. S'Length) := S;
-   begin
-      return Msg;
-   end Core_Msg;
 
    ----------------------------------------------------------------
    --  the secret-store port (model.rs read_secret_file; local
@@ -299,14 +293,9 @@ package body Omnid.Wg is
    end Secret_Path_Error;
 
    function Read_Secret_File (F : String) return Str_Result is
-      Path_Ok : Boolean;
+      Path_Check : constant BF.Admission := BF.Admit (BF.Secret_Path, F);
    begin
-      if F'Length <= Max_Core_Input then
-         Path_Ok := Omnid.Valid.Valid_Secret_Path (Core_Msg (F));
-      else
-         Path_Ok := False;
-      end if;
-      if not Path_Ok then
+      if not BF.Accepted (Path_Check) then
          declare
             R : Str_Result;
          begin
@@ -315,7 +304,7 @@ package body Omnid.Wg is
          end;
       end if;
       declare
-         RR : constant Sys.Read_Result := Sys.Read_Regfile_Capped (F, Sys.Secret_Read_Cap);
+         RR : constant Sys.Read_Result := Sys.Read_Regfile_Capped (BF.Bytes (Path_Check), Sys.Secret_Read_Cap);
       begin
          if RR.Kind = Sys.Read_Absent then
             return Err ("secret file " & F
@@ -382,15 +371,6 @@ package body Omnid.Wg is
    ----------------------------------------------------------------
    --  the endpoint helpers: the DECISION in the PROVED core
    ----------------------------------------------------------------
-   function Last_Colon (S : String) return Natural is
-   begin
-      for I in reverse S'Range loop
-         if S (I) = ':' then
-            return I;
-         end if;
-      end loop;
-      return 0;
-   end Last_Colon;
 
    --  parse_endpoint (model.rs): the v1 semantics — host is the
    --  ORIGINAL text before the LAST ':'; accept/port from the
@@ -400,16 +380,15 @@ package body Omnid.Wg is
       Host : out US.Unbounded_String;
       Port : out Interfaces.Unsigned_16) return Boolean
    is
-      R : constant Omnid.Model.Endpoint_Result :=
-        Omnid.Model.Parse_Endpoint (Core_Msg (S));
-      C : constant Natural := Last_Colon (S);
+      R : constant BF.Endpoint_Result :=
+        BF.Parse_Endpoint (S);
    begin
       Host := US.Null_Unbounded_String;
       Port := 0;
-      if not R.Ok or else C = 0 then
+      if not R.Ok then
          return False;
       end if;
-      Host := +S (S'First .. C - 1);
+      Host := +BF.Host (R);
       Port := Interfaces.Unsigned_16 (R.Port);
       return True;
    end Parse_Endpoint_Ok;
@@ -417,10 +396,7 @@ package body Omnid.Wg is
    --  endpoint_host_is_ip: parse_ipv4 in the PROVED core
    function Endpoint_Host_Is_Ip (H : String) return Boolean is
    begin
-      if H'Length > Max_Core_Input then
-         return False;
-      end if;
-      return Omnid.Net.Parse_Ipv4 (Core_Msg (H)).Ok;
+      return BF.Parse_Ipv4 (H).Ok;
    end Endpoint_Host_Is_Ip;
 
    ----------------------------------------------------------------
@@ -522,169 +498,131 @@ package body Omnid.Wg is
    ----------------------------------------------------------------
    --  parse_wg_output (wg.rs:86)
    ----------------------------------------------------------------
-   procedure Parse_One_Detail
+   function Parse_One_Detail
      (St  : in out Wg_Iface_State_T;
       Cur : String;
-      T   : String)
-   is
+      T   : String) return Boolean is
+      package B renames Omnid.Boundary.Wireguard;
+      function Native_Endpoint
+        (S : String; H : out US.Unbounded_String; Port : out Interfaces.Unsigned_16) return Boolean is
+         V : constant String := Trim_Ws (S);
+         Tok1, Tok2 : US.Unbounded_String;
+         Pos : Natural := V'First;
+         Count : Natural := 0;
+      begin
+         while Pos <= V'Last loop
+            while Pos <= V'Last and then (V (Pos) = ' ' or else V (Pos) = ASCII.HT) loop Pos := Pos + 1; end loop;
+            exit when Pos > V'Last;
+            if Count = 2 then return False; end if;
+            declare Start : constant Natural := Pos; begin
+               while Pos <= V'Last and then V (Pos) /= ' ' and then V (Pos) /= ASCII.HT loop Pos := Pos + 1; end loop;
+               Count := Count + 1;
+               if Count = 1 then Tok1 := +V (Start .. Pos - 1); else Tok2 := +V (Start .. Pos - 1); end if;
+            end;
+         end loop;
+         if Count /= 2 then return False; end if;
+         declare Candidate : constant String := US.To_String (Tok1) & ":" & US.To_String (Tok2); begin
+            return B.Valid (B.Endpoint, Candidate) and then Parse_Endpoint_Ok (Candidate, H, Port);
+         end;
+      end Native_Endpoint;
    begin
-      if not St.Peers.Contains (Cur) then
-         return;
-      end if;
+      if not St.Peers.Contains (Cur) then return False; end if;
       declare
          P : Wg_Peer_State_T := St.Peers.Element (Cur);
+         Cpos : constant Wg_Peer_Maps.Cursor := St.Peers.Find (Cur);
       begin
+         if Starts_With (T, "tx:") or else Starts_With (T, "rx:") or else Starts_With (T, "last handshake") then
+            return True;
+         end if;
          if Starts_With (T, "wgdescr: ") then
-            P.Descr_Present := True;
-            P.Descr := +Trim_Ws
-              (T (T'First + 9 .. T'Last));
+            declare V : constant String := Trim_Ws (T (T'First + 9 .. T'Last)); begin
+               if P.Descr_Present or else not B.Valid (B.Description, V) then return False; end if;
+               P.Descr_Present := True; P.Descr := +V;
+            end;
          elsif T = "wgpsk (present)" then
+            if P.Psk then return False; end if;
             P.Psk := True;
          elsif Starts_With (T, "wgpka ") then
             declare
                Last : Natural := T'Last;
                N : Interfaces.Unsigned_32;
             begin
-               --  strip ALL trailing " (sec)" (Rust
-               --  trim_end_matches: repeated)
                loop
                   exit when Last - T'First + 1 < 6;
                   exit when T (Last - 5 .. Last) /= " (sec)";
                   Last := Last - 6;
                end loop;
-               declare
-                  V : constant String := T (T'First + 6 .. Last);
-               begin
-                  if Parse_U32 (Trim_Ws (V), N) then
-                     P.Pka_Present := True;
-                     P.Pka := N;
-                  end if;
+               declare V : constant String := Trim_Ws (T (T'First + 6 .. Last)); begin
+                  if P.Pka_Present or else not B.Valid (B.Keepalive, V) or else not Parse_U32 (V, N) then return False; end if;
+                  P.Pka := N; P.Pka_Present := True;
                end;
             end;
+         elsif Starts_With (T, "wgaip ") then
+            declare V : constant String := Trim_Ws (T (T'First + 6 .. T'Last)); begin
+               if not B.Valid (B.Allowed_Ip, V) then return False; end if;
+               Sv.Append (P.Aips, V);
+            end;
+         elsif T = "wgendpoint unable to print" then
+            if P.Endpoint.Present or else P.Endpoint_Unavailable then return False; end if;
+            P.Endpoint_Unavailable := True;
          elsif Starts_With (T, "wgendpoint ") then
             declare
-               V    : constant String := Trim_Ws
-                 (T (T'First + 11 .. T'Last));
-               Tok1 : US.Unbounded_String := US.Null_Unbounded_String;
-               Tok2 : US.Unbounded_String := US.Null_Unbounded_String;
-               N    : Interfaces.Unsigned_16;
-               Pos  : Integer := V'First;
-               Idx  : Natural := 0;
+               V : constant String := Trim_Ws (T (T'First + 11 .. T'Last));
+               H : US.Unbounded_String; Port : Interfaces.Unsigned_16;
             begin
-               --  split_whitespace: first two tokens
-               while Pos <= V'Last loop
-                  exit when Idx = 2;
-                  while Pos <= V'Last
-                    and then (V (Pos) = ' ' or else V (Pos) = ASCII.HT)
-                  loop
-                     Pos := Pos + 1;
-                  end loop;
-                  exit when Pos > V'Last;
-                  declare
-                     Start : constant Integer := Pos;
-                  begin
-                     while Pos <= V'Last
-                       and then V (Pos) /= ' '
-                       and then V (Pos) /= ASCII.HT
-                     loop
-                        Pos := Pos + 1;
-                     end loop;
-                     Idx := Idx + 1;
-                     if Idx = 1 then
-                        Tok1 := +V (Start .. Pos - 1);
-                     else
-                        Tok2 := +V (Start .. Pos - 1);
-                     end if;
-                  end;
-               end loop;
-               if Idx = 2
-                 and then Parse_U16 (US.To_String (Tok2), N)
-               then
-                  P.Endpoint.Present := True;
-                  P.Endpoint.Host := Tok1;
-                  P.Endpoint.Port := N;
-               end if;
+               if P.Endpoint.Present or else P.Endpoint_Unavailable or else not Native_Endpoint (V, H, Port) then return False; end if;
+               P.Endpoint := (Present => True, Host => H, Port => Port);
             end;
-         elsif Starts_With (T, "wgaip ") then
-            Sv.Append (P.Aips, Trim_Ws (T (T'First + 6 .. T'Last)));
+         else
+            return False;
          end if;
-         --  "tx:", "rx:", "last handshake", "wgendpoint unable
-         --  to print": ignored (non-deterministic or unparseable)
-         declare
-            Cpos : constant Wg_Peer_Maps.Cursor :=
-              St.Peers.Find (Cur);
-         begin
-            St.Peers.Replace_Element (Cpos, P);
-         end;
+         St.Peers.Replace_Element (Cpos, P); return True;
       end;
    end Parse_One_Detail;
 
-   function Parse_Wg_Output (Out_Text : String)
-     return Wg_Iface_State_T
-   is
+   function Parse_Wg_Output (Out_Text : String) return Wg_Iface_State_T is
+      package B renames Omnid.Boundary.Wireguard;
       St  : Wg_Iface_State_T;
       Cur : US.Unbounded_String := US.Null_Unbounded_String;
       Cur_Present : Boolean := False;
       Pos : Integer := Out_Text'First;
    begin
-      if Out_Text'Length = 0 then
-         return St;
-      end if;
       while Pos <= Out_Text'Last loop
          declare
             Endl : Integer := Pos;
          begin
-            while Endl <= Out_Text'Last
-              and then Out_Text (Endl) /= ASCII.LF
-            loop
-               Endl := Endl + 1;
-            end loop;
+            while Endl <= Out_Text'Last and then Out_Text (Endl) /= ASCII.LF loop Endl := Endl + 1; end loop;
             declare
                Line : constant String := Out_Text (Pos .. Endl - 1);
-               Core : constant String :=
-                 (if Line'Length > 0
-                    and then Line (Line'Last) = ASCII.CR
-                  then Line (Line'First .. Line'Last - 1)
-                  else Line);
+               Core : constant String := (if Line'Length > 0 and then Line (Line'Last) = ASCII.CR then Line (Line'First .. Line'Last - 1) else Line);
             begin
-               if Starts_With (Core, ASCII.HT & "" & ASCII.HT & "")
-               then
-                  --  peer-scoped detail lines (two tabs)
-                  if Cur_Present then
-                     Parse_One_Detail
-                       (St, US.To_String (Cur), Trim_Ws (Core));
+               if Starts_With (Core, ASCII.HT & "" & ASCII.HT & "") then
+                  if not Cur_Present or else not Parse_One_Detail (St, US.To_String (Cur), Trim_Ws (Core)) then
+                     St.Observation_Valid := False; return St;
                   end if;
                else
-                  --  interface-level lines
-                  declare
-                     T : constant String := Trim_Start (Core);
-                  begin
+                  Cur_Present := False;
+                  declare T : constant String := Trim_Start (Core); begin
                      if Starts_With (T, "wgport ") then
                         declare
+                           V : constant String := Trim_Ws (T (T'First + 7 .. T'Last));
                            N : Interfaces.Unsigned_16;
                         begin
-                           if Parse_U16 (Trim_Ws
-                               (T (T'First + 7 .. T'Last)), N)
-                           then
-                              St.Port_Present := True;
-                              St.Port := N;
+                           if St.Port_Present or else not B.Valid (B.Port, V) or else not Parse_U16 (V, N) then
+                              St.Observation_Valid := False; return St;
                            end if;
+                           St.Port_Present := True; St.Port := N;
                         end;
                      elsif Starts_With (T, "wgpubkey ") then
-                        St.Pubkey_Present := True;
-                        St.Pubkey := +Trim_Ws
-                          (T (T'First + 9 .. T'Last));
+                        declare V : constant String := Trim_Ws (T (T'First + 9 .. T'Last)); begin
+                           if St.Pubkey_Present or else not B.Valid (B.Public_Key, V) then St.Observation_Valid := False; return St; end if;
+                           St.Pubkey_Present := True; St.Pubkey := +V;
+                        end;
                      elsif Starts_With (T, "wgpeer ") then
-                        declare
-                           K : constant String := Trim_Ws
-                             (T (T'First + 7 .. T'Last));
-                        begin
-                           if not St.Peers.Contains (K) then
-                              St.Peers.Insert
-                                (K, Wg_Peer_State_T'(others => <>));
-                           end if;
-                           Cur := +K;
-                           Cur_Present := True;
+                        declare K : constant String := Trim_Ws (T (T'First + 7 .. T'Last)); begin
+                           if not B.Valid (B.Peer_Key, K) or else St.Peers.Contains (K) then St.Observation_Valid := False; return St; end if;
+                           St.Peers.Insert (K, Wg_Peer_State_T'(others => <>));
+                           Cur := +K; Cur_Present := True;
                         end;
                      end if;
                   end;
@@ -693,17 +631,10 @@ package body Omnid.Wg is
             Pos := Endl + 1;
          end;
       end loop;
-      --  deterministic aips (sorted; handshake/tx excluded)
-      declare
-         Cur : Wg_Peer_Maps.Cursor := St.Peers.First;
-      begin
+      declare Cur : Wg_Peer_Maps.Cursor := St.Peers.First; begin
          while Wg_Peer_Maps.Has_Element (Cur) loop
-            declare
-               P : Wg_Peer_State_T :=
-                 St.Peers.Element (Wg_Peer_Maps.Key (Cur));
-            begin
-               Sort_Aips (P.Aips);
-               St.Peers.Replace_Element (Cur, P);
+            declare P : Wg_Peer_State_T := St.Peers.Element (Wg_Peer_Maps.Key (Cur)); begin
+               Sort_Aips (P.Aips); St.Peers.Replace_Element (Cur, P);
             end;
             Wg_Peer_Maps.Next (Cur);
          end loop;
@@ -731,9 +662,15 @@ package body Omnid.Wg is
                    +("ifconfig " & Name & ": " & Trim_Ws (US.To_String (R.Err)))
                    else +("ifconfig " & Name & ": incomplete or mismatched output")));
       end if;
-      return (Status => Replies.Present,
-              St => Parse_Wg_Output (Data (Replies.Body_First (E) .. Data'Last)),
-              Err => US.Null_Unbounded_String);
+      declare
+         Parsed : constant Wg_Iface_State_T := Parse_Wg_Output (Data (Replies.Body_First (E) .. Data'Last));
+      begin
+         if not Parsed.Observation_Valid then
+            return (Status => Replies.Unknown, St => (others => <>),
+                    Err => +("ifconfig " & Name & ": incomplete or malformed WireGuard observation"));
+         end if;
+         return (Status => Replies.Present, St => Parsed, Err => US.Null_Unbounded_String);
+      end;
    end State;
 
    function State_Line
@@ -782,66 +719,14 @@ package body Omnid.Wg is
    end Write_Secret;
 
    procedure Quiet_Delete (Path : String) is
-   begin
-      begin
-         Ada.Directories.Delete_File (Path);
-      exception
-         when others => null;
-      end;
-   end Quiet_Delete;
+      R : constant Sys.Op_Status := Sys.Unlink_Durable (Path);
+      pragma Unreferenced (R);
+   begin null; end Quiet_Delete;
 
    procedure Sweep_Secrets (Tmp : String) is
-   begin
-      if not Ada.Directories.Exists (Tmp) then
-         return;
-      end if;
-      declare
-         Search : Ada.Directories.Search_Type;
-      begin
-         Ada.Directories.Start_Search
-           (Search, Tmp, "wg-key-*");
-         while Ada.Directories.More_Entries (Search) loop
-            declare
-               Ent : Ada.Directories.Directory_Entry_Type;
-            begin
-               Ada.Directories.Get_Next_Entry (Search, Ent);
-               Quiet_Delete (Tmp & "/"
-                 & Ada.Directories.Simple_Name (Ent));
-            end;
-         end loop;
-         Ada.Directories.End_Search (Search);
-      exception
-         when others =>
-            begin
-               Ada.Directories.End_Search (Search);
-            exception
-               when others => null;
-            end;
-      end;
-      declare
-         Search : Ada.Directories.Search_Type;
-      begin
-         Ada.Directories.Start_Search
-           (Search, Tmp, "wg-psk-*");
-         while Ada.Directories.More_Entries (Search) loop
-            declare
-               Ent : Ada.Directories.Directory_Entry_Type;
-            begin
-               Ada.Directories.Get_Next_Entry (Search, Ent);
-               Quiet_Delete (Tmp & "/"
-                 & Ada.Directories.Simple_Name (Ent));
-            end;
-         end loop;
-         Ada.Directories.End_Search (Search);
-      exception
-         when others =>
-            begin
-               Ada.Directories.End_Search (Search);
-            exception
-               when others => null;
-            end;
-      end;
-   end Sweep_Secrets;
+      R : constant Sys.Op_Status := Sys.Cleanup_Managed (Tmp, Wireguard_Only => True);
+      pragma Unreferenced (R);
+   begin null; end Sweep_Secrets;
 
    ----------------------------------------------------------------
    --  peer_plan / peer_matches / endpoints_match (wg.rs:165-214)

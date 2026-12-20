@@ -1,3 +1,6 @@
+with Omnid.Boundary.Directory_Entries;
+with Omnid.Public_Wire;
+with Omnid.Operator_Wire;
 with Ada.Containers;
 with Ada.Containers.Indefinite_Ordered_Maps;
 with Ada.Containers.Indefinite_Vectors;
@@ -10,6 +13,7 @@ with Interfaces.C;
 with System;
 with Omnid.Abiio;
 with Omnid.Cfg;
+with Omnid.Chown_Exec;
 with Omnid.Csys;
 with Omnid.Event;
 with Omnid.Privops;
@@ -108,15 +112,6 @@ package body Omnid.Daemon is
    package Crash_Vectors is new Ada.Containers.Indefinite_Vectors
      (Positive, Interfaces.Unsigned_64);
 
-   function File_Size (Path : String) return Interfaces.Unsigned_64 is
-      Stt : Csys.Stat_T;
-   begin
-      if Csys.C_Lstat (IC.To_C (Path), Stt) /= 0 or else Stt.Size < 0 then
-         return 0;
-      end if;
-      return Interfaces.Unsigned_64 (Stt.Size);
-   end File_Size;
-
    function Copy_Names (Src : Sys.String_Vector)
      return Cfg.Str_Vector.Vector is
       Dest : Cfg.Str_Vector.Vector;
@@ -151,44 +146,23 @@ package body Omnid.Daemon is
    ----------------------------------------------------------------
    --  Client request dispatch (omnidd.rs:679)
    ----------------------------------------------------------------
-   function Dispatch
-     (Req : Jx.Json_Value; S : St.Store_T) return Jx.Json_Value is
-      Op_F : constant Proto.String_Field := Proto.Get_String (Req, "op");
-      Op   : constant String :=
-        (if Op_F.Kind = Proto.Field_Ok then Txt (Op_F.Value) else "");
+   function Dispatch_Checked
+     (Q : Omnid.Operator_Wire.Command; S : St.Store_T) return Jx.Json_Value is
+      package W renames Omnid.Operator_Wire;
+      package B renames W.B;
+      use type B.Verb;
+      Plan : constant B.Plan := W.Plan (Q);
+      Op : constant B.Verb := B.Action (Plan);
       Ops  : constant Reg.Ops_Bundle := Privops.Ops_Bundle;
    begin
-      if Op = "commit" then
-         declare
-            N : constant Proto.U64_Field := Proto.Get_U64 (Req, "confirm_secs");
-            C : constant Proto.String_Field := Proto.Get_String (Req, "comment");
-         begin
-            if N.Kind = Proto.Field_Wrong then
-               return Errv ("confirm",
-                 "confirm_secs must be a non-negative integer (seconds)");
-            end if;
-            return Txn.Commit
-              (S, Ops, N.Kind = Proto.Field_Ok,
-               (if N.Kind = Proto.Field_Ok then N.Value else 0),
-               (if C.Kind = Proto.Field_Ok then Txt (C.Value) else ""));
-         end;
-      elsif Op = "confirm" then
-         return Txn.Confirm (S);
-      elsif Op = "rollback" then
-         declare
-            N : constant Proto.U64_Field := Proto.Get_U64 (Req, "n");
-         begin
-            if N.Kind = Proto.Field_Wrong then
-               return Errv ("rollback",
-                 "n must be a non-negative integer (commits to revert)");
-            end if;
-            return Txn.Rollback
-              (S, Ops, N.Kind = Proto.Field_Ok,
-               (if N.Kind = Proto.Field_Ok then N.Value else 0));
-         end;
-      elsif Op = "check" then
+      if not W.Accepted (Q) then return W.Failure (Q); end if;
+      if Op = B.V_Commit then
+         return Txn.Commit (S, Ops, B.Has_Number (Plan), B.Number (Plan), W.Comment (Q));
+      elsif Op = B.V_Confirm then return Txn.Confirm (S);
+      elsif Op = B.V_Rollback then return Txn.Rollback (S, Ops, B.Has_Number (Plan), B.Number (Plan));
+      elsif Op = B.V_Check then
          return Txn.Check (S, Ops);
-      elsif Op = "config" then
+      elsif Op = B.V_Config then
          declare
             Committed : constant Sys.Read_Result := St.Read_Committed (S);
             Candidate : constant Sys.Read_Result := St.Read_Candidate (S);
@@ -221,29 +195,19 @@ package body Omnid.Daemon is
                end;
             end;
          end;
-      elsif Op = "diff" then
+      elsif Op = B.V_Diff then
          return Txn.Diff (S);
-      elsif Op = "status" then
+      elsif Op = B.V_Status then
          return Txn.Status (S, Ops);
-      elsif Op = "history" then
+      elsif Op = B.V_History then
          return Txn.History (S);
-      elsif Op = "audit" then
-         return Txn.Audit (S, Ops, Bool_Field (Req, "fix"));
-      elsif Op = "load" then
+      elsif Op = B.V_Audit then
+         return Txn.Audit (S, Ops, B.Repair (Plan));
+      elsif Op = B.V_Load then return Txn.Load (S, W.Content (Q));
+      elsif Op = B.V_Secret_Set then
          declare
-            C : constant Proto.String_Field := Proto.Get_String (Req, "content");
-         begin
-            return Txn.Load
-              (S, (if C.Kind = Proto.Field_Ok then Txt (C.Value) else ""));
-         end;
-      elsif Op = "secret_set" then
-         declare
-            N : constant Proto.String_Field := Proto.Get_String (Req, "name");
-            C : constant Proto.String_Field := Proto.Get_String (Req, "content");
-            Name : constant String :=
-              (if N.Kind = Proto.Field_Ok then Txt (N.Value) else "");
-            Content : constant String :=
-              (if C.Kind = Proto.Field_Ok then Txt (C.Value) else "");
+            Name : constant String := W.Name (Q);
+            Content : constant String := W.Content (Q);
             Path : constant St.Path_Result := St.Secret_Path (S, Name);
          begin
             if not Path.Ok then
@@ -291,34 +255,18 @@ package body Omnid.Daemon is
                return Res;
             end;
          end;
-      elsif Op = "secret_ls" then
+      elsif Op = B.V_Secret_Ls then
          declare
             Names : Secret_Maps.Map;
             V     : Jx.Json_Value := Jx.Jobjv;
             A     : Jx.Json_Value := Jx.Jarrv;
          begin
-            if Ada.Directories.Exists (Txt (S.Secrets)) then
-               declare
-                  Search : Ada.Directories.Search_Type;
-                  Ent    : Ada.Directories.Directory_Entry_Type;
-               begin
-                  Ada.Directories.Start_Search
-                    (Search, Txt (S.Secrets), "");
-                  while Ada.Directories.More_Entries (Search) loop
-                     Ada.Directories.Get_Next_Entry (Search, Ent);
-                     declare
-                        Name : constant String := Ada.Directories.Simple_Name (Ent);
-                     begin
-                        if Name /= "." and then Name /= ".." then
-                           Secret_Maps.Include
-                             (Names, Name,
-                              File_Size (Ada.Directories.Full_Name (Ent)));
-                        end if;
-                     end;
-                  end loop;
-                  Ada.Directories.End_Search (Search);
-               end;
-            end if;
+            declare Listing : constant Sys.Directory_Result := Sys.List_Managed (Txt (S.Secrets), Omnid.Boundary.Directory_Entries.Secret_Listing); begin
+               if not Listing.Ok then return Errv ("store", "secret listing rejected: " & Txt (Listing.Err)); end if;
+               for It in Listing.Entries.Iterate loop
+                  Secret_Maps.Include (Names, Sys.Name_Size_Maps.Key (It), Sys.Name_Size_Maps.Element (It));
+               end loop;
+            end;
             declare
                C : Secret_Maps.Cursor := Secret_Maps.First (Names);
             begin
@@ -337,11 +285,9 @@ package body Omnid.Daemon is
             Jx.Set (V, "secrets", A);
             return V;
          end;
-      elsif Op = "secret_rm" then
+      elsif Op = B.V_Secret_Rm then
          declare
-            N : constant Proto.String_Field := Proto.Get_String (Req, "name");
-            Name : constant String :=
-              (if N.Kind = Proto.Field_Ok then Txt (N.Value) else "");
+            Name : constant String := W.Name (Q);
             Path : constant St.Path_Result := St.Secret_Path (S, Name);
          begin
             if not Path.Ok then
@@ -349,9 +295,12 @@ package body Omnid.Daemon is
             end if;
             begin
                declare
+                  Op : Sys.Op_Status;
                   procedure Locked is
                   begin
-                     Ada.Directories.Delete_File (Txt (Path.Path));
+                     if Sys.Managed_Size (Txt (Path.Path)) < 0 then raise Program_Error with "secret file absent or not regular"; end if;
+                     Op := Sys.Unlink_Durable (Txt (Path.Path));
+                     if not Op.Ok then raise Program_Error with Txt (Op.Err); end if;
                   end Locked;
                   R : constant Sys.Op_Status := St.With_Lock (S, Locked'Access);
                begin
@@ -377,72 +326,68 @@ package body Omnid.Daemon is
                return V;
             end;
          end;
-      elsif Op = "debug_hash" then
+      elsif Op = B.V_Debug_Hash then
          declare
             State : constant St.State_Result := St.Read_State (S);
-            Committed : constant US.Unbounded_String :=
-              Sys.Read_File_Or_Default (Txt (S.Committed));
-            Parsed : constant Toml.Parse_Result_T := Toml.Parse (Txt (Committed));
-            New_Cfg : constant Cfg.Config_T :=
-              (if Parsed.Ok then Parsed.Conf else Cfg.Empty_Config);
-            Old_Cfg : constant Cfg.Config_T := New_Cfg;
-            Computed : constant Reg.Universe_T := Reg.Universe (New_Cfg, Old_Cfg);
-            U : Reg.Universe_T := Computed;
+            Committed : constant Sys.Read_Result := St.Read_Committed (S);
          begin
-            if State.Ok and then State.Present
-              and then (not Sys.String_Vectors.Is_Empty (State.St.Universe_Ifaces)
-                        or else not Sys.String_Vectors.Is_Empty (State.St.Universe_Wg)
-                        or else not Sys.String_Vectors.Is_Empty (State.St.Universe_Prefixes))
-            then
-               U.Ifaces := Copy_Names (State.St.Universe_Ifaces);
-               U.Wgs := Copy_Names (State.St.Universe_Wg);
-               U.Prefixes := Copy_Names (State.St.Universe_Prefixes);
+            if not State.Ok then return Errv ("store", "recorded state is unreadable"); end if;
+            if Committed.Kind /= Sys.Read_Ok and then Committed.Kind /= Sys.Read_Absent then
+               return Errv ("store", "committed configuration is unreadable");
             end if;
             declare
-               Pre : constant Reg.Str_Result := Reg.Hash_Universe_Preimage
-                 (New_Cfg, U.Ifaces, U.Wgs, U.Prefixes,
-                  Txn.Store_Paths (S), Ops);
+               Parsed : constant Toml.Parse_Result_T := Toml.Parse (Txt (Committed.Content));
             begin
-               if not Pre.Ok then
-                  return Errv ("debug_hash", Txt (Pre.Err));
-               end if;
+               if not Parsed.Ok then return Errv ("parse", "committed configuration is invalid"); end if;
                declare
-                  H : constant Sys.Hash_Result := Sys.Sha256_Hex (Txt (Pre.Err));
-                  V : Jx.Json_Value := Jx.Jobjv;
+                  New_Cfg : constant Cfg.Config_T := Parsed.Conf;
+                  Old_Cfg : constant Cfg.Config_T := Parsed.Conf;
+                  Computed : constant Reg.Universe_T := Reg.Universe (New_Cfg, Old_Cfg);
+                  U : Reg.Universe_T := Computed;
                begin
-                  if not H.Ok then
-                     return Errv ("debug_hash", "hash preimage exceeds proved bound");
+                  if State.Present
+                    and then (not Sys.String_Vectors.Is_Empty (State.St.Universe_Ifaces)
+                              or else not Sys.String_Vectors.Is_Empty (State.St.Universe_Wg)
+                              or else not Sys.String_Vectors.Is_Empty (State.St.Universe_Prefixes))
+                  then
+                     U.Ifaces := Copy_Names (State.St.Universe_Ifaces);
+                     U.Wgs := Copy_Names (State.St.Universe_Wg);
+                     U.Prefixes := Copy_Names (State.St.Universe_Prefixes);
                   end if;
-                  Jx.Set (V, "ok", Jx.Jboolv (True));
-                  Jx.Set (V, "preimage", Jx.Jstrv (Txt (Pre.Err)));
-                  Jx.Set (V, "live_sha", Jx.Jstrv (H.Hex));
-                  if State.Ok and then State.Present then
-                     Jx.Set (V, "recorded_sha", Jx.Jstrv (Txt (State.St.State_Hash)));
-                  else
-                     Jx.Set (V, "recorded_sha", Jx.Jnullv);
-                  end if;
-                  return V;
+                  declare
+                     Pre : constant Reg.Str_Result := Reg.Hash_Universe_Preimage
+                       (New_Cfg, U.Ifaces, U.Wgs, U.Prefixes, Txn.Store_Paths (S), Ops);
+                  begin
+                     if not Pre.Ok then return Errv ("debug_hash", Txt (Pre.Err)); end if;
+                     declare
+                        H : constant Sys.Hash_Result := Sys.Sha256_Hex (Txt (Pre.Err));
+                        V : Jx.Json_Value := Jx.Jobjv;
+                     begin
+                        if not H.Ok then return Errv ("debug_hash", "hash preimage exceeds proved bound"); end if;
+                        Jx.Set (V, "ok", Jx.Jboolv (True));
+                        Jx.Set (V, "preimage", Jx.Jstrv (Txt (Pre.Err)));
+                        Jx.Set (V, "live_sha", Jx.Jstrv (H.Hex));
+                        if State.Present then
+                           Jx.Set (V, "recorded_sha", Jx.Jstrv (Txt (State.St.State_Hash)));
+                        else
+                           Jx.Set (V, "recorded_sha", Jx.Jnullv);
+                        end if;
+                        return V;
+                     end;
+                  end;
                end;
             end;
          end;
-      elsif Op = "log" then
+      elsif Op = B.V_Log then
          declare
-            N : constant Proto.U64_Field := Proto.Get_U64 (Req, "n");
-            Count : constant Natural :=
-              (if N.Kind /= Proto.Field_Ok then 25
-               elsif N.Value > Interfaces.Unsigned_64 (Natural'Last)
-               then Natural'Last else Natural (N.Value));
-            Sev_F : constant Proto.String_Field := Proto.Get_String (Req, "min_sev");
-            Min : Event.Sev := Event.Debug;
+            Count : constant Natural := (if not B.Has_Number (Plan) then 25
+              elsif B.Number (Plan) > Interfaces.Unsigned_64 (Natural'Last) then Natural'Last
+              else Natural (B.Number (Plan)));
+            Min : constant Event.Sev := Event.From_Name (W.Severity (Q));
          begin
-            if Sev_F.Kind = Proto.Field_Ok
-              and then Event.From_Name_Ok (Txt (Sev_F.Value))
-            then
-               Min := Event.From_Name (Txt (Sev_F.Value));
-            end if;
             declare
                T : constant Event.Tail_Result :=
-                 Event.Tail (Count, Min, Bool_Field (Req, "json"));
+                 Event.Tail (Count, Min, B.Raw_Log (Plan));
             begin
                if not T.Ok then
                   return Errv ("log", Txt (T.Err));
@@ -457,8 +402,19 @@ package body Omnid.Daemon is
             end;
          end;
       else
-         return Errv ("dispatch", "unknown op " & Jx.Jstr (Op));
+         raise Program_Error with "unhandled admitted command";
       end if;
+   end Dispatch_Checked;
+
+   function Dispatch (Req : Jx.Json_Value; S : St.Store_T) return Jx.Json_Value is
+      package W renames Omnid.Operator_Wire;
+      Q : constant W.Command := W.Decode (Req);
+      R : Jx.Json_Value := Dispatch_Checked (Q, S);
+   begin
+      if not Omnid.Public_Wire.Valid_Reply (W.B.Action (W.Plan (Q)), R) then
+         Jx.Free_Json (R); return Errv ("protocol", "invalid daemon reply for operation");
+      end if;
+      return R;
    end Dispatch;
 
    ----------------------------------------------------------------
@@ -504,7 +460,7 @@ package body Omnid.Daemon is
                                  Stderr => +("sysctl: " & Txt (Q.Req.Name)
                                    & ": no such knob (or not readable)"), others => <>);
                         else
-                           A := (Kind => P.Rsp_Output, Code => 1,
+                           A := (Kind => P.Rsp_Output, Code => 2,
                                  Stderr => +(Sys.Read_Kind'Image (V.Kind)), others => <>);
                         end if;
                      end;
@@ -876,7 +832,7 @@ package body Omnid.Daemon is
                  "another daemon is already listening; exiting", "{}", Event.Warn);
                Csys.C_Exit (1);
             end if;
-            Csys.C_Unlink (IC.To_C (Txt (S.Sock)));
+            if not Sys.Unlink_Durable (Txt (S.Sock)).Ok then null; end if;
          end;
       end if;
       if St.Migrate (S) then
@@ -1049,28 +1005,20 @@ package body Omnid.Daemon is
    end Lookup_Child_Creds;
 
    procedure Chown (Owner, Path : String) is
-      A : Sys.String_Vector;
-   begin
-      A.Append (Owner);
-      A.Append (Path);
-      declare
-         R : constant Sys.Run_Result := Sys.Run ("/usr/sbin/chown", A);
-         pragma Unreferenced (R);
-      begin null; end;
-   end Chown;
+      R : constant Sys.Run_Result :=
+        (if Owner = "root:wheel" and then Path = "/var/omnid/artifacts/iked.conf" then
+           Chown_Exec.Iked_Owner
+         elsif Owner = "root:wheel" and then Path = "/var/omnid/gnmi-token" then
+           Chown_Exec.Gnmi_Owner
+         else
+           (Ok => False, Err => +"unapproved chown request", others => <>));
+      pragma Unreferenced (R);
+   begin null; end Chown;
 
    procedure Chown_Tree is
-      A : Sys.String_Vector;
-   begin
-      A.Append ("-R");
-      A.Append (Child_User & ":" & Child_User);
-      A.Append ("/var/omnid");
-      A.Append ("/etc/omnid");
-      declare
-         R : constant Sys.Run_Result := Sys.Run ("/usr/sbin/chown", A);
-         pragma Unreferenced (R);
-      begin null; end;
-   end Chown_Tree;
+      R : constant Sys.Run_Result := Chown_Exec.Tree;
+      pragma Unreferenced (R);
+   begin null; end Chown_Tree;
 
    procedure Run is
       S : St.Store_T;

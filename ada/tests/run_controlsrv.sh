@@ -7,8 +7,8 @@ R=$(cd "$A/.." && pwd)
 OUT="$T/out/controlsrv"
 mkdir -p "$OUT"
 FAIL=0
-SOCK=/tmp/omnid-cli-fixture.sock
-CSOCK=/tmp/omnid-control-fixture.sock
+SOCK=${OMNID_TEST_FIXTURE_SOCKET:-/tmp/omnid-cli-fixture.sock}
+CSOCK=${OMNID_TEST_CONTROL_SOCKET:-/tmp/omnid-control-fixture.sock}
 TOKEN="$OUT/control-token"
 WRONG="$OUT/control-wrong"
 CPID=""
@@ -125,6 +125,11 @@ setwire 2 secret_set alpha "@$OUT/secret-valid.in" '' ''; run_case ctl-secret-se
 unset STDIN_FILE
 printf 'private_key = "fixture"\n' > "$OUT/cli-load.conf"
 setwire 1 load "@$OUT/cli-load.conf" '' '' ''; run_case ctl-load load "$OUT/cli-load.conf"
+
+if [ "${1:-}" = --finite-only ]; then
+  if [ "$FAIL" -eq 0 ]; then echo "PASS all 16 finite CLI/control request, output and exit differentials"; fi
+  exit "$FAIL"
+fi
 
 python3 "$T/control_client.py" "$CSOCK" "$WRONG" 0 status \
   > "$OUT/deny.out" 2> "$OUT/deny.err"; DR=$?

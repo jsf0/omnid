@@ -1,6 +1,10 @@
+with Omnid.Checked_Config;
+with Omnid.Boundary.Fields;
 --  Omnid.Store body — the store.rs transcription.  See the spec
 --  header for the on-disk format compatibility requirement.
 with Ada.Containers;
+with Ada.Environment_Variables;
+with Ada.Exceptions;
 with Ada.Directories;
 with Ada.Strings;
 with Ada.Strings.Fixed;
@@ -9,9 +13,12 @@ with Interfaces;
 with Interfaces.C;
 with Omnid.Csys;
 with Omnid.Sys;
-with Omnid.Valid;
+with Omnid.Boundary.Restore;
+with Omnid.Boundary.Public_Values;
+with Omnid.Boundary.Ifconfig;
 
 package body Omnid.Store is
+   package BF renames Omnid.Boundary.Fields;
 
    package IC   renames Interfaces.C;
    package SF   renames Ada.Strings.Fixed;
@@ -118,22 +125,11 @@ package body Omnid.Store is
       Chmod_Quiet (U (S.Secrets), 8#700#);
    end Ensure;
 
-   function Secret_Path (S : Store_T; Name : String)
-     return Path_Result
-   is
+   function Secret_Path (S : Store_T; Name : String) return Path_Result is
+      D : constant BF.Admission := BF.Admit (BF.Secret_Name, Name);
    begin
-      --  N1: enforce the proved 1..48-byte domain before any work. The
-      --  validator accepts an arbitrary non-zero-based slice, so no
-      --  wire-sized stack temporary is needed.
-      if Name'First < 1 or else Name'Length = 0 or else Name'Length > 48
-        or else Name'Last > Omnid.Valid.Max_Input
-      then
-         return Path_Result'(False, US.Null_Unbounded_String);
-      end if;
-      if not Omnid.Valid.Valid_Secret_Name (Name) then
-         return Path_Result'(False, US.Null_Unbounded_String);
-      end if;
-      return Path_Result'(True, +Join (U (S.Secrets), Name));
+      if not BF.Accepted (D) then return (False, US.Null_Unbounded_String); end if;
+      return (True, +Join (U (S.Secrets), BF.Bytes (D)));
    end Secret_Path;
 
    ----------------------------------------------------------------
@@ -165,25 +161,18 @@ package body Omnid.Store is
    end Publish;
 
    function Migrate (S : Store_T) return Boolean is
-      Rc : Sys.Read_Result;
-      St : Csys.Stat_T;
+      use type Sys.Read_Kind;
    begin
-      --  one-time migration from the v0.1 layout (committed lived
-      --  at the user-facing path)
-      if Csys.C_Stat (IC.To_C (U (S.Committed)), St) = 0 then
-         return False;
-      end if;
-      if Csys.C_Stat (IC.To_C (U (S.Conf)), St) /= 0 then
-         return False;
-      end if;
-      Rc := Sys.Read_Regfile_Capped (U (S.Conf), Sys.Config_Read_Cap);
-      if Rc.Kind = Sys.Read_Ok
-        and then Sys.Atomic_Write
-          (U (S.Committed), U (Rc.Content), 8#600#).Ok
-      then
-         return True;
-      end if;
-      return False;
+      --  Only genuine absence enters migration. Never turn a failed stat/read
+      --  or a readable but invalid legacy file into an authoritative baseline.
+      if Read_Committed (S).Kind /= Sys.Read_Absent then return False; end if;
+      declare R : constant Sys.Read_Result := Sys.Read_Regfile_Capped (U (S.Conf), Sys.Config_Read_Cap); begin
+         if R.Kind /= Sys.Read_Ok or else US.Length (R.Content) = 0 then return False; end if;
+         declare A : constant Checked_Config.Admission := Checked_Config.Decode (U (R.Content)); begin
+            return Checked_Config.Accepted (A) and then Write_Committed
+              (S, Checked_Config.Bytes (Checked_Config.Value (A))).Ok;
+         end;
+      end;
    end Migrate;
 
    function Write_Candidate
@@ -389,7 +378,7 @@ package body Omnid.Store is
       end loop;
    end Skip_Ws;
 
-   function Hex_Val (C : Character) return Natural is
+   function Hex_Val (C : Character) return Integer is
    begin
       case C is
          when '0' .. '9' =>
@@ -469,7 +458,7 @@ package body Omnid.Store is
                         end if;
                         declare
                            V : Natural := 0;
-                           K : Natural;
+                           K : Integer;
                         begin
                            for J in 0 .. 3 loop
                               K := Hex_Val (T (P + J));
@@ -958,8 +947,10 @@ package body Omnid.Store is
       end loop;
       P := P + 1;
       Skip_Ws (T, P);
-      Ok := Have_Txn and Have_Dl and Have_Hash and Have_Blob
-        and Have_Ts and P > T'Last;
+      Ok := Have_Txn and then Have_Dl and then Have_Hash and then Have_Blob and then Have_Ts and then P > T'Last
+        and then Omnid.Boundary.Public_Values.Txn_Id (U (Pn.Txn_Id))
+        and then Omnid.Boundary.Public_Values.Hash (U (Pn.Prev_State_Hash))
+        and then U (Pn.Prev_Blob)'Length <= Sys.Config_Read_Cap;
    end Parse_Pending_Text;
 
    procedure Parse_Str_Vec_Value
@@ -1005,8 +996,8 @@ package body Omnid.Store is
      (T : String; St : out State_File_T; Ok : out Boolean)
    is
       P : Natural := 1;
-      Have_Txn, Have_Hash, Have_Blob, Have_Ts
-        : Boolean := False;
+      Have_Txn, Have_Hash, Have_Blob, Have_Ts : Boolean := False;
+      Have_Ifaces, Have_Prefixes, Have_Wg : Boolean := False;
       Key : US.Unbounded_String;
       KOk : Boolean;
       V   : Interfaces.Unsigned_64;
@@ -1048,12 +1039,12 @@ package body Omnid.Store is
                Parse_U64 (T, P, V, Ok);
                St.Ts := V;
                Have_Ts := Ok;
-            elsif K = "universe_ifaces" then
-               Parse_Str_Vec_Value (T, P, St.Universe_Ifaces, Ok);
-            elsif K = "universe_prefixes" then
-               Parse_Str_Vec_Value (T, P, St.Universe_Prefixes, Ok);
-            elsif K = "universe_wg" then
-               Parse_Str_Vec_Value (T, P, St.Universe_Wg, Ok);
+            elsif K = "universe_ifaces" and then not Have_Ifaces then
+               Parse_Str_Vec_Value (T, P, St.Universe_Ifaces, Ok); Have_Ifaces := Ok;
+            elsif K = "universe_prefixes" and then not Have_Prefixes then
+               Parse_Str_Vec_Value (T, P, St.Universe_Prefixes, Ok); Have_Prefixes := Ok;
+            elsif K = "universe_wg" and then not Have_Wg then
+               Parse_Str_Vec_Value (T, P, St.Universe_Wg, Ok); Have_Wg := Ok;
             else
                if K = "txn_id" or K = "state_hash"
                  or K = "blob_sha" or K = "ts"
@@ -1077,8 +1068,21 @@ package body Omnid.Store is
       P := P + 1;
       Skip_Ws (T, P);
       --  the universe vecs are serde(default): absent => empty
-      Ok := Have_Txn and Have_Hash and Have_Blob and Have_Ts
-        and P > T'Last;
+      Ok := Have_Txn and then Have_Hash and then Have_Blob and then Have_Ts and then P > T'Last
+        and then Omnid.Boundary.Public_Values.Txn_Id (U (St.Txn_Id))
+        and then Omnid.Boundary.Public_Values.Hash (U (St.State_Hash))
+        and then Omnid.Boundary.Public_Values.Hash (U (St.Blob_Sha));
+      if Ok then
+         for I in 1 .. Natural (St.Universe_Ifaces.Length) loop
+            if not Omnid.Boundary.Ifconfig.Valid_Name (St.Universe_Ifaces.Element (I)) then Ok := False; return; end if;
+         end loop;
+         for I in 1 .. Natural (St.Universe_Wg.Length) loop
+            if not Omnid.Boundary.Ifconfig.Valid_Name (St.Universe_Wg.Element (I)) then Ok := False; return; end if;
+         end loop;
+         for I in 1 .. Natural (St.Universe_Prefixes.Length) loop
+            if not BF.Parse_Addr_Prefix (St.Universe_Prefixes.Element (I)).Ok then Ok := False; return; end if;
+         end loop;
+      end if;
    end Parse_State_Text;
 
    ----------------------------------------------------------------
@@ -1139,7 +1143,10 @@ package body Omnid.Store is
             --  duplicate or reusable rollback identities unrepresentable.
             if not Valid_Hist_File (U (E.File))
               or else E.Seq = 0
-              or else U (E.File) /= U64_Img (E.Seq) & ".conf"
+              or else U (E.File) /= Omnid.Boundary.Restore.Filename (E.Seq)
+              or else not Omnid.Boundary.Public_Values.Txn_Id (U (E.Txn_Id))
+              or else not Omnid.Boundary.Public_Values.Hash (U (E.Sha256))
+              or else not Omnid.Boundary.Public_Values.Comment (U (E.Comment))
               or else (I > 1
                 and then E.Seq <= V.Element (I - 1).Seq)
             then
@@ -1159,6 +1166,7 @@ package body Omnid.Store is
       H    : constant Hist_Result := History (S);
       V    : Hist_Vector := H.Entries;
       W    : Sys.Op_Status;
+      Digest : constant Sys.Hash_Result := Sys.Sha256_Hex (Blob);
    begin
       --  A missing index is legitimately empty; a corrupt or unreadable
       --  index is not.  Never reset it and never write a sequence-derived
@@ -1172,7 +1180,8 @@ package body Omnid.Store is
       --  Revalidate the new entry BEFORE opening its sequence-derived blob.
       --  Zero is reserved for exhaustion and every append must extend history.
       if Item.Seq = 0
-        or else U (Item.File) /= U64_Img (Item.Seq) & ".conf"
+        or else U (Item.File) /= Omnid.Boundary.Restore.Filename (Item.Seq)
+        or else not Digest.Ok or else Digest.Hex /= U (Item.Sha256)
         or else (V.Length > 0
           and then Item.Seq <= V.Element (Natural (V.Length)).Seq)
       then
@@ -1311,6 +1320,14 @@ package body Omnid.Store is
       Backoff  : Duration := 0.05;
       Acquired : Boolean := False;
       Errored  : Boolean := False;
+      --  Public callers always receive the generic lock error.  Isolated
+      --  tests may opt into the exception text; production must not set it.
+      function Lock_Debug return Boolean is
+      begin
+         return Ada.Environment_Variables.Value ("OMNID_TEST_DEBUG_LOCK") = "1";
+      exception
+         when others => return False;
+      end Lock_Debug;
    begin
       Fd := Csys.C_Open
         (IC.To_C (U (S.Lock)), Csys.O_Rdwr or Csys.O_Creat, 8#600#);
@@ -1355,11 +1372,14 @@ package body Omnid.Store is
          Csys.C_Close (Fd);
          return Sys.Op_Status'(True, US.Null_Unbounded_String);
       exception
-         when others =>
+         when E : others =>
             if Csys.C_Flock (Fd, Csys.Lock_Un) /= 0 then
                null;
             end if;
             Csys.C_Close (Fd);
+            if Lock_Debug then
+               return Sys.Op_Status'(False, +("lock exception: " & Ada.Exceptions.Exception_Message (E)));
+            end if;
             return Sys.Op_Status'
               (False,
                +("operation raised under the control-plane lock"

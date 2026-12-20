@@ -1,3 +1,4 @@
+with Omnid.Service_Evidence;
 --  Omnid.Bgpd — the W4.5.7 port of src/adapters/bgpd.rs
 --  (the BGP daemon adapter, v0.10/v0.11: artifact + SIGHUP reload).
 --
@@ -43,7 +44,7 @@
 --  existence check lives in the parent's dispatch; running is
 --  fixture-backed; stop/start/reload/neighbor_reset are
 --  MUTATING, recording only in the differential).  The artifact
---  itself is DIRECT file I/O (Sys.Read_File_Or_Default /
+--  itself is DIRECT file I/O (Omnid.Artifact_Read /
 --  Sys.Atomic_Write — the child may touch this one, unlike
 --  iked's parent-owned artifact).  The rotation syslog goes
 --  through the REAL Sys.Syslog on both sides (identical
@@ -97,10 +98,17 @@ package Omnid.Bgpd is
    --  validate (bgpd.rs:166): `bgpd -n` over the tmpdir copy
    --  (the chroot-dir check lives in the parent's BgpdTest).
    ----------------------------------------------------------------
+   --  Minted only after validation of these specific bytes. A default
+   --  instance is unusable. Later apply/verify never resolve secrets again.
+   type Prepared is private;
+   function Prepare (C : Cfg.Config_T; Tmpdir : String;
+                     Test : access function (Path, Content : String) return Run_R) return Prepared;
+   function Outcome (A : Prepared) return Str_Result;
+   function Matches (A : Prepared; C : Cfg.Config_T) return Boolean;
    function Validate
      (C      : Cfg.Config_T;
       Tmpdir : String;
-      Test   : access function (Path : String) return Run_R)
+      Test   : access function (Path, Content : String) return Run_R)
      return Str_Result;
 
    ----------------------------------------------------------------
@@ -108,7 +116,7 @@ package Omnid.Bgpd is
    --  service (SIGHUP reload + the per-peer md5 session resets).
    ----------------------------------------------------------------
    function Apply
-     (C               : Cfg.Config_T;
+     (Artifact        : Prepared;
       Old             : Cfg.Config_T;
       Boot_Artifact   : String;
       Running         : access function return Bool_R;
@@ -124,12 +132,18 @@ package Omnid.Bgpd is
    function Verify
      (C             : Cfg.Config_T;
       Boot_Artifact : String;
-      Running       : access function return Bool_R)
+      Running       : access function return Bool_R;
+      Snapshot      : access constant Prepared := null)
      return Str_Result;
 
    ----------------------------------------------------------------
    --  state_line (bgpd.rs:354)
    ----------------------------------------------------------------
+   function Observe
+     (Boot_Artifact : String;
+      Running       : access function return Bool_R)
+     return Omnid.Service_Evidence.Result;
+
    function State_Line
      (Boot_Artifact : String;
       Running       : access function return Bool_R)
@@ -145,4 +159,10 @@ package Omnid.Bgpd is
       Running       : access function return Bool_R)
      return String;
 
+private
+   type Prepared is record
+      Valid : Boolean := False;
+      Section : Cfg.Bgpd_Section_T;
+      Data, Fault : US.Unbounded_String;
+   end record;
 end Omnid.Bgpd;

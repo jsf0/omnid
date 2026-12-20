@@ -17,6 +17,7 @@
 --  surface) and iface_state (crate::adapters::iface::state — the
 --  real iface adapter is W4.5.9).  route_add and route_delete
 --  are MUTATING — recording only in the differential.
+with Omnid.Boundary.Routes;
 with Ada.Strings.Unbounded;
 with Ada.Containers;
 with Omnid.Cfg;
@@ -54,8 +55,9 @@ package Omnid.Route is
    --  Result<Option<(Option<String>, String, Option<String>)>, String>
    --  — route.rs:51 get's shape
    type Get_R is record
-      Ok              : Boolean;   --  the RPC/parse level
-      Present         : Boolean;   --  Ok(Some(...))?
+      Ok              : Boolean;   --  complete, admitted observation
+      Observation     : Omnid.Boundary.Routes.Evidence := Omnid.Boundary.Routes.Unknown;
+      Present         : Boolean;   --  Present rather than Absent
       Gateway_Present : Boolean;   --  the gateway: line was there
       Gateway         : US.Unbounded_String;
       Ifc             : US.Unbounded_String;

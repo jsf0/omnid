@@ -1,3 +1,7 @@
+with Omnid.Boundary.Observations;
+with Omnid.Process_Bridge;
+with Omnid.Boundary.Processes;
+with Omnid.Boundary.Text;
 --  Omnid.Sys body — the sys.rs transcription.  See the spec header for
 --  scope and the two recorded divergences.  Every function cites the
 --  sys.rs line it mirrors.
@@ -8,21 +12,22 @@ with Interfaces;
 with Interfaces.C;
 with Interfaces.C.Strings;
 with System;
-with Omnid.Abi;
+with Omnid.Boundary.Abi;
 with Omnid.Abiio;
 with Omnid.Csys;
-with Omnid.Sha256;
+with Omnid.Boundary.Digests;
 
 package body Omnid.Sys is
 
    package IC renames Interfaces.C;
    package ICS renames Interfaces.C.Strings;
    package SF renames Ada.Strings.Fixed;
-   package Abi renames Omnid.Abi;
+   package Abi renames Omnid.Boundary.Abi;
    package Abiio renames Omnid.Abiio;
    package Csys renames Omnid.Csys;
 
    use type IC.int;
+   use type US.Unbounded_String;
    use type IC.long;
    use type IC.unsigned;
    use type Csys.Open_Flags_T;
@@ -108,100 +113,10 @@ package body Omnid.Sys is
 
    --  expected sequence length for a valid start byte (0 = invalid
    --  as a start: 80..BF, C0, C1, F5..FF)
-   function Seq_Len (B : Character) return Natural is
-   begin
-      case Character'Pos (B) is
-         when 0 .. 16#7F# => return 1;
-         when 16#C2# .. 16#DF# => return 2;
-         when 16#E0# .. 16#EF# => return 3;
-         when 16#F0# .. 16#F4# => return 4;
-         when others => return 0;
-      end case;
-   end Seq_Len;
-
-   function Is_Cont (B : Character) return Boolean is
-   begin
-      return Character'Pos (B) in 16#80# .. 16#BF#;
-   end Is_Cont;
-
-   --  strict codepoint validation at I; returns length (0 = invalid)
-   function Valid_At (S : String; I : Natural) return Natural is
-      B0 : constant Character := S (I);
-      L  : constant Natural := Seq_Len (B0);
-      P0 : constant Natural := Character'Pos (B0);
-   begin
-      if L = 0 or else I + L - 1 > S'Last then
-         return 0;
-      end if;
-      if L = 1 then
-         return 1;
-      end if;
-      --  continuation bytes must exist; range fences kill overlongs
-      --  (C2.., E0+A0.., F0+90..) and surrogates/>(10FFFF (ED+80..9F
-      --  only, F4+80..8F only) exactly like Rust's decoder
-      case L is
-         when 2 =>
-            if not Is_Cont (S (I + 1)) then
-               return 0;
-            end if;
-         when 3 =>
-            if P0 = 16#E0# and then Character'Pos (S (I + 1)) not in
-              16#A0# .. 16#BF#
-            then
-               return 0;
-            elsif P0 = 16#ED# and then Character'Pos (S (I + 1)) not in
-              16#80# .. 16#9F#
-            then
-               return 0;
-            elsif P0 not in 16#E0# | 16#ED#
-              and then not Is_Cont (S (I + 1))
-            then
-               return 0;
-            end if;
-            if not Is_Cont (S (I + 2)) then
-               return 0;
-            end if;
-         when 4 =>
-            if P0 = 16#F0# and then Character'Pos (S (I + 1)) not in
-              16#90# .. 16#BF#
-            then
-               return 0;
-            elsif P0 = 16#F4# and then Character'Pos (S (I + 1)) not in
-              16#80# .. 16#8F#
-            then
-               return 0;
-            elsif P0 not in 16#F0# | 16#F4#
-              and then not Is_Cont (S (I + 1))
-            then
-               return 0;
-            end if;
-            if not Is_Cont (S (I + 2)) or else not Is_Cont (S (I + 3))
-            then
-               return 0;
-            end if;
-         when others =>
-            return 0;
-      end case;
-      return L;
-   end Valid_At;
-
-   function Is_Valid_Utf8 (S : String) return Boolean is
-      I : Natural := S'First;
-      L : Natural;
-   begin
-      if S'Length = 0 then
-         return True;
-      end if;
-      loop
-         exit when I > S'Last;
-         L := Valid_At (S, I);
-         if L = 0 then
-            return False;
-         end if;
-         I := I + L;
-      end loop;
-      return True;
-   end Is_Valid_Utf8;
+   function Seq_Len (B : Character) return Natural renames Omnid.Boundary.Text.Seq_Len;
+   function Is_Cont (B : Character) return Boolean renames Omnid.Boundary.Text.Is_Cont;
+   function Valid_At (S : String; I : Natural) return Natural renames Omnid.Boundary.Text.Valid_At;
+   function Is_Valid_Utf8 (S : String) return Boolean renames Omnid.Boundary.Text.Valid_Utf8;
 
    Fffd : constant String :=
      (Character'Val (16#EF#), Character'Val (16#BF#), Character'Val (16#BD#));
@@ -528,50 +443,10 @@ package body Omnid.Sys is
    ----------------------------------------------------------------
 
    function Sha256_Hex (Data : String) return Hash_Result is
-      H         : Omnid.Sha256.Digest_T := Omnid.Sha256.IV;
-      Final     : String (1 .. 128) := (others => ASCII.NUL);
-      Offset    : Natural := 0;
-      Remaining : Natural := Data'Length;
-      Bits      : Interfaces.Unsigned_64;
+      R : constant Omnid.Boundary.Digests.Hash_Result := Omnid.Boundary.Digests.Hash (Data);
    begin
-      --  Refuse before making any whole-document copy.  In particular,
-      --  the admitted one-MiB boundary must not exhaust a worker stack.
-      if Data'Length > Max_Hash_Input then
-         return Hash_Result'(Ok => False);
-      end if;
-      while Remaining >= 64 loop
-         H := Omnid.Sha256.Compress
-           (H, Data (Data'First + Offset .. Data'First + Offset + 63));
-         Offset := Offset + 64;
-         Remaining := Remaining - 64;
-      end loop;
-      if Remaining > 0 then
-         Final (1 .. Remaining) :=
-           Data (Data'First + Offset .. Data'Last);
-      end if;
-      Final (Remaining + 1) := Character'Val (16#80#);
-      declare
-         Final_Length : constant Natural :=
-           (if Remaining >= 56 then 128 else 64);
-      begin
-         Bits := Interfaces.Unsigned_64 (Data'Length) * 8;
-         for J in 0 .. 7 loop
-            Final (Final_Length - 7 + J) :=
-              Character'Val
-                (Natural (Bits / 2 ** (8 * (7 - J)) mod 256));
-         end loop;
-         Offset := 1;
-         while Offset <= Final_Length loop
-            H := Omnid.Sha256.Compress
-              (H, Final (Offset .. Offset + 63));
-            Offset := Offset + 64;
-         end loop;
-      end;
-      declare
-         Text : constant String := Omnid.Sha256.Image_Digest (H);
-      begin
-         return Hash_Result'(True, Text);
-      end;
+      if R.Ok then return (True, R.Hex); end if;
+      return (Ok => False);
    end Sha256_Hex;
 
    ----------------------------------------------------------------
@@ -782,6 +657,9 @@ package body Omnid.Sys is
 
    Default_Regfile_Cap : constant Interfaces.Unsigned_64 := 16 * 1024 * 1024;
 
+   function Openat_Path
+     (Path : String; Flags : Csys.Open_Flags_T; Mode : IC.int) return IC.int;
+
    function Read_Regfile_Capped
      (Path : String; Cap : Interfaces.Unsigned_64) return Read_Result
    is
@@ -797,8 +675,8 @@ package body Omnid.Sys is
       if Has_Nul (Path) then
          return Err (Read_Bad_Path);
       end if;
-      Fd := Csys.C_Open (IC.To_C (Path),
-                         Csys.O_Rdonly or Csys.O_Nonblock, 0);
+      Fd := Openat_Path
+        (Path, Csys.O_Rdonly or Csys.O_Nonblock or Csys.O_Nofollow, 0);
       if Fd < 0 then
          if Csys.C_Errno.all = Csys.E_Noent then
             return Err (Read_Absent);
@@ -881,6 +759,7 @@ package body Omnid.Sys is
       St : Csys.Stat_T;
       Start, Anchor_Length : Natural;
       Var_Omnid : constant String := "/var/omnid";
+      Etc_Omnid : constant String := "/etc/omnid";
    begin
       if Path'Length < 2 or else Path (Path'First) /= '/'
         or else not Split_Path (Path, Dir, Name)
@@ -888,10 +767,14 @@ package body Omnid.Sys is
       then
          return -1;
       end if;
-      --  The hardened parent explicitly unveils /var/omnid and
-      --  /var/omnid-priv, not /.  Start at the matching trusted anchor
-      --  instead of attempting an always-denied open of /.  Every
-      --  descendant component is still opened and fstat-validated with
+      if Path = PRIV_STAGE_DIR or else Path = Etc_Omnid or else Path = Var_Omnid then
+         return Csys.C_Open (IC.To_C (Path), Flags, Mode);
+      end if;
+      --  Exact trusted anchors were opened directly above.  Descendants
+      --  start at the matching trusted anchor (/var/omnid, /etc/omnid, or
+      --  /var/omnid-priv), never at an always-denied open of / under unveil.
+      --  Other absolute paths start at their first component for the same
+      --  reason.  Every descendant is opened and fstat-validated with
       --  openat, so parent-symlink and rename races remain fail-closed.
       if Path'Length > PRIV_STAGE_DIR'Length
         and then Path
@@ -900,6 +783,11 @@ package body Omnid.Sys is
       then
          Anchor := +PRIV_STAGE_DIR;
          Anchor_Length := PRIV_STAGE_DIR'Length;
+      elsif Path'Length > Etc_Omnid'Length
+        and then Path (Path'First .. Path'First + Etc_Omnid'Length) = Etc_Omnid & "/"
+      then
+         Anchor := +Etc_Omnid;
+         Anchor_Length := Etc_Omnid'Length;
       elsif Path'Length > Var_Omnid'Length
         and then Path (Path'First .. Path'First + Var_Omnid'Length) =
           Var_Omnid & "/"
@@ -907,8 +795,15 @@ package body Omnid.Sys is
          Anchor := +Var_Omnid;
          Anchor_Length := Var_Omnid'Length;
       else
-         Anchor := +"/";
-         Anchor_Length := 0;
+         declare
+            D : constant String := US.To_String (Dir);
+            After : Natural := D'First + 1;
+         begin
+            while After <= D'Last and then D (After) = '/' loop After := After + 1; end loop;
+            while After <= D'Last and then D (After) /= '/' loop After := After + 1; end loop;
+            Anchor := +D (D'First .. After - 1);
+            Anchor_Length := After - D'First;
+         end;
       end if;
       Current := Csys.C_Open
         (IC.To_C (US.To_String (Anchor)), Csys.O_Rdonly or Csys.O_Nofollow, 0);
@@ -962,6 +857,24 @@ package body Omnid.Sys is
       Csys.C_Close (Current);
       return Result;
    end Openat_Path;
+
+   function Open_Watched_File (Path : String) return IC.int is
+      Fd : IC.int;
+      St : Csys.Stat_T;
+   begin
+      Fd := Openat_Path
+        (Path, Csys.O_Rdonly or Csys.O_Nonblock or Csys.O_Nofollow, 0);
+      if Fd < 0 then
+         return -1;
+      end if;
+      if Csys.C_Fstat (Fd, St) /= 0
+        or else (St.Mode and Csys.S_Ifmt) /= Csys.S_Ifreg
+      then
+         Csys.C_Close (Fd);
+         return -1;
+      end if;
+      return Fd;
+   end Open_Watched_File;
 
    function Read_Privileged_Capped
      (Path : String; Cap : Interfaces.Unsigned_64;
@@ -1038,14 +951,10 @@ package body Omnid.Sys is
    function Read_File_Or_Default (Path : String)
      return US.Unbounded_String
    is
-      R : constant Read_Result :=
-        Read_Regfile_Capped (Path, Config_Read_Cap);
+      R : constant Read_Result := Read_Regfile_Capped (Path, Config_Read_Cap);
    begin
-      --  .ok().flatten().unwrap_or_default(): any Err reads as ""
-      if R.Kind = Read_Ok then
-         return R.Content;
-      end if;
-      return US.Null_Unbounded_String;
+      if R.Kind in Read_Ok | Read_Absent then return R.Content; end if;
+      raise Program_Error with "artifact read failed: " & Path;
    end Read_File_Or_Default;
 
    function Valid_Utf8 (S : String) return Boolean is
@@ -1074,35 +983,9 @@ package body Omnid.Sys is
    end Tmpnew_Lock;
 
    procedure Sweep_Tmpnew (Dir : String) is
-      use Ada.Directories;
-      Search : Search_Type;
-      Ent    : Directory_Entry_Type;
-   begin
-      begin
-         Start_Search (Search, Dir, "");
-      exception
-         when others =>
-            return;   --  read_dir failed: nothing to sweep (if let Ok)
-      end;
-      while More_Entries (Search) loop
-         Get_Next_Entry (Search, Ent);
-         if SF.Index (Simple_Name (Ent), ".tmpnew-") /= 0 then
-            begin
-               Ada.Directories.Delete_File (Full_Name (Ent));
-            exception
-               when others => null;   --  let _ = remove_file
-            end;
-         end if;
-      end loop;
-      End_Search (Search);
-   exception
-      when others =>
-         begin
-            End_Search (Search);
-         exception
-            when others => null;
-         end;
-   end Sweep_Tmpnew;
+      R : constant Op_Status := Cleanup_Managed (Dir);
+      pragma Unreferenced (R);
+   begin null; end Sweep_Tmpnew;
 
    function Write_All (Fd : IC.int; Content : String) return Boolean is
       Done : Natural := 0;
@@ -1169,110 +1052,283 @@ package body Omnid.Sys is
       return True;
    end Split_Path;
 
+   --  Root-run operator tools must work on _omnid-owned stores.  An
+   --  unprivileged child, however, may operate only on objects owned by
+   --  its effective UID; no pathname or supplementary-group substitute.
+   function Managed_Owner (Uid : IC.unsigned) return Boolean is
+     (Csys.C_Geteuid = 0 or else Uid = Csys.C_Geteuid);
+
+   function Open_Managed_Directory (Directory : String) return IC.int is
+      Fd : IC.int;
+      St : Csys.Stat_T;
+   begin
+      if Has_Nul (Directory) or else Directory'Length = 0 then return -1; end if;
+      Fd := Openat_Path (Directory, Csys.O_Rdonly or Csys.O_Nofollow, 0);
+      if Fd < 0 then return -1; end if;
+      if Csys.C_Fstat (Fd, St) /= 0
+        or else (St.Mode and Csys.S_Ifmt) /= Csys.S_Ifdir
+        or else not Managed_Owner (St.Uid) or else St.Blksize <= 0
+        or else St.Blksize > 65_536
+      then
+         Csys.C_Close (Fd); return -1;
+      end if;
+      return Fd;
+   end Open_Managed_Directory;
+
+   function Leaf_Ok (Name : String) return Boolean is
+     (Name'Length in 1 .. 64 and then Name not in "." | ".." and then not Has_Nul (Name));
+
    function Unlink_Durable (Path : String) return Op_Status is
       Dir, Name : US.Unbounded_String;
+      Dir_Fd : IC.int := -1;
    begin
-      if Has_Nul (Path) or else not Split_Path (Path, Dir, Name) then
+      if Has_Nul (Path) or else not Split_Path (Path, Dir, Name)
+        or else not Leaf_Ok (US.To_String (Name)) then
          return Op_Status'(False, +("bad path " & Path));
       end if;
-      if Csys.C_Unlink_Rc (IC.To_C (Path)) = 0 then
-         if not Fsync_Dir (US.To_String (Dir)) then
-            return Op_Status'
-              (False, +("fsync after unlink " & Path & " failed"));
+      Dir_Fd := Open_Managed_Directory (US.To_String (Dir));
+      if Dir_Fd < 0 then return Op_Status'(False, +("unapproved directory for " & Path)); end if;
+      if Csys.C_Unlinkat (Dir_Fd, IC.To_C (US.To_String (Name)), 0) = 0 then
+         if Csys.C_Fsync (Dir_Fd) /= 0 then
+            Csys.C_Close (Dir_Fd);
+            return Op_Status'(False, +("fsync after unlink " & Path & " failed"));
          end if;
-         return Op_Status'(True, US.Null_Unbounded_String);
+         Csys.C_Close (Dir_Fd); return Op_Status'(True, US.Null_Unbounded_String);
       end if;
-      if Csys.C_Errno.all = Csys.E_Noent then
-         return Op_Status'(True, US.Null_Unbounded_String);
-      end if;
-      return Op_Status'
-        (False, +("unlink " & Path & ": errno "
-                  & Integer'Image (Integer (Csys.C_Errno.all))));
+      declare Missing : constant Boolean := Csys.C_Errno.all = Csys.E_Noent; begin
+         Csys.C_Close (Dir_Fd);
+         if Missing then return Op_Status'(True, US.Null_Unbounded_String); end if;
+      end;
+      return Op_Status'(False, +("unlink " & Path & " failed"));
+   exception
+      when others => if Dir_Fd >= 0 then Csys.C_Close (Dir_Fd); end if; raise;
    end Unlink_Durable;
 
-   --  sys.rs:311 — create_new (O_EXCL) with the FINAL mode up front
-   --  (audit H3: no create->chmod window), one stale-tmp retry
-   --  (unlinked first — a planted file is refused, never truncated),
-   --  fsync BEFORE the rename
+   function Ensure_Managed_Directory (Directory : String) return Boolean is
+      Fd : IC.int := Open_Managed_Directory (Directory);
+      Parent, Leaf : US.Unbounded_String;
+   begin
+      if Fd >= 0 then Csys.C_Close (Fd); return True; end if;
+      if not Split_Path (Directory, Parent, Leaf) or else US.Length (Parent) = 0
+        or else not Leaf_Ok (US.To_String (Leaf)) or else not Ensure_Managed_Directory (US.To_String (Parent)) then return False; end if;
+      Fd := Open_Managed_Directory (US.To_String (Parent));
+      if Fd < 0 then return False; end if;
+      if Csys.C_Mkdirat (Fd, IC.To_C (US.To_String (Leaf)), 8#700#) /= 0
+        and then Csys.C_Errno.all /= Csys.E_Exist then Csys.C_Close (Fd); return False; end if;
+      Csys.C_Close (Fd);
+      declare Result : IC.int := Open_Managed_Directory (Directory); begin
+         if Result < 0 then return False; end if;
+         Csys.C_Close (Result); return True;
+      end;
+   end Ensure_Managed_Directory;
+
+   function Rename_Managed (From_Path, To_Path : String) return Op_Status is
+      From_Dir, To_Dir, From_Leaf, To_Leaf : US.Unbounded_String;
+      Fd : IC.int := -1;
+   begin
+      if not Split_Path (From_Path, From_Dir, From_Leaf) or else not Split_Path (To_Path, To_Dir, To_Leaf)
+        or else From_Dir /= To_Dir or else not Leaf_Ok (US.To_String (From_Leaf))
+        or else not Leaf_Ok (US.To_String (To_Leaf)) then return (False, +"managed rename requires one trusted directory"); end if;
+      Fd := Open_Managed_Directory (US.To_String (From_Dir));
+      if Fd < 0 then return (False, +"unapproved rename directory"); end if;
+      if Csys.C_Renameat (Fd, IC.To_C (US.To_String (From_Leaf)), Fd, IC.To_C (US.To_String (To_Leaf))) /= 0
+        or else Csys.C_Fsync (Fd) /= 0 then Csys.C_Close (Fd); return (False, +"managed rename failed"); end if;
+      Csys.C_Close (Fd); return (True, US.Null_Unbounded_String);
+   exception when others => if Fd >= 0 then Csys.C_Close (Fd); end if; raise;
+   end Rename_Managed;
+
+   function Append_Managed (Path, Content : String) return Op_Status is
+      Dir, Name : US.Unbounded_String;
+      Dir_Fd, Fd : IC.int := -1;
+      St : Csys.Stat_T;
+   begin
+      if not Split_Path (Path, Dir, Name) or else not Leaf_Ok (US.To_String (Name)) then
+         return (False, +"bad managed append path");
+      end if;
+      Dir_Fd := Open_Managed_Directory (US.To_String (Dir));
+      if Dir_Fd < 0 then return (False, +"unapproved append directory"); end if;
+      Fd := Csys.C_Openat (Dir_Fd, IC.To_C (US.To_String (Name)),
+        Csys.O_Wronly or Csys.O_Creat or Csys.O_Nofollow, 8#600#);
+      if Fd < 0 then Csys.C_Close (Dir_Fd); return (False, +"managed append open failed"); end if;
+      if Csys.C_Fstat (Fd, St) /= 0 or else (St.Mode and Csys.S_Ifmt) /= Csys.S_Ifreg
+        or else St.Nlink /= 1 or else not Managed_Owner (St.Uid)
+        or else Csys.C_Fchmod (Fd, 8#600#) /= 0 or else Csys.C_Lseek (Fd, 0, 2) < 0
+        or else not Write_All (Fd, Content) or else Csys.C_Fsync (Fd) /= 0 then
+         Csys.C_Close (Fd); Csys.C_Close (Dir_Fd); return (False, +"managed append failed");
+      end if;
+      Csys.C_Close (Fd); Csys.C_Close (Dir_Fd); return (True, US.Null_Unbounded_String);
+   exception when others =>
+      if Fd >= 0 then Csys.C_Close (Fd); end if; if Dir_Fd >= 0 then Csys.C_Close (Dir_Fd); end if; raise;
+   end Append_Managed;
+
+   function Managed_Size (Path : String) return IC.long is
+      Fd : IC.int;
+      St : Csys.Stat_T;
+   begin
+      Fd := Openat_Path (Path, Csys.O_Rdonly or Csys.O_Nofollow or Csys.O_Nonblock, 0);
+      if Fd < 0 then return -1; end if;
+      if Csys.C_Fstat (Fd, St) /= 0 or else (St.Mode and Csys.S_Ifmt) /= Csys.S_Ifreg
+        or else St.Nlink /= 1 or else not Managed_Owner (St.Uid) or else St.Size < 0 then Csys.C_Close (Fd); return -1; end if;
+      Csys.C_Close (Fd); return St.Size;
+   end Managed_Size;
+
+   function List_Managed (Directory : String; Rule : Directory_Rule) return Directory_Result is
+      package DE renames Omnid.Boundary.Directory_Entries;
+      use type DE.Decision; use type DE.Rule;
+      R : Directory_Result;
+      Dir_Fd : IC.int := -1;
+      St : Csys.Stat_T;
+      Buffer : aliased String (1 .. 65_536);
+      function Byte (Offset : Natural) return Natural is (Character'Pos (Buffer (Buffer'First + Offset)));
+      function U16 (Offset : Natural) return Natural is (Byte (Offset) + 256 * Byte (Offset + 1));
+      function Inode (Offset : Natural) return IC.unsigned_long_long is
+         V : IC.unsigned_long_long := 0;
+      begin
+         for J in 0 .. 7 loop V := V + IC.unsigned_long_long (Byte (Offset + J)) * 256 ** J; end loop;
+         return V;
+      end Inode;
+   begin
+      Dir_Fd := Open_Managed_Directory (Directory);
+      if Dir_Fd < 0 then R.Err := +"directory missing, wrong owner, or not a real directory"; return R; end if;
+      if Csys.C_Fstat (Dir_Fd, St) /= 0 then Csys.C_Close (Dir_Fd); R.Err := +"directory stat failed"; return R; end if;
+      loop
+         declare
+            N : constant IC.long := Csys.C_Getdents (Dir_Fd, Buffer (Buffer'First)'Address, IC.size_t (Buffer'Length));
+            Pos : Natural := 0;
+         begin
+            if N < 0 then R.Err := +"directory read failed"; exit; end if;
+            exit when N = 0;
+            while Pos < Natural (N) loop
+               if Natural (N) - Pos < 24 then R.Err := +"truncated directory record"; exit; end if;
+               declare
+                  Fileno : constant IC.unsigned_long_long := Inode (Pos);
+                  Reclen : constant Natural := U16 (Pos + 16);
+                  Name_Len : constant Natural := Byte (Pos + 19);
+                  D_Type : constant Natural := Byte (Pos + 18);
+               begin
+                  if Reclen < 24 or else Reclen > Natural (N) - Pos or else Name_Len > Reclen - 24 then
+                     R.Err := +"invalid directory record"; exit;
+                  end if;
+                  if Fileno /= 0 and then Name_Len > 0 then
+                     declare
+                        Name : String (1 .. Name_Len);
+                     begin
+                        for J in Name'Range loop Name (J) := Buffer (Buffer'First + Pos + 24 + (J - 1)); end loop;
+                        if Name = "." or else Name = ".." then null;
+                        else
+                           declare
+                              Obj : constant DE.Object_Kind := (if D_Type = 8 then DE.Regular elsif D_Type = 10 then DE.Symlink else DE.Other);
+                              Action : constant DE.Decision := DE.Classify (Rule, Name, Obj);
+                           begin
+                              if Action = DE.Refuse then R.Err := +("refused directory entry " & Name); exit;
+                              elsif Action in DE.Include | DE.Delete_Regular then
+                                 declare
+                                    Fd : IC.int := Csys.C_Openat (Dir_Fd, IC.To_C (Name), Csys.O_Rdonly or Csys.O_Nofollow or Csys.O_Nonblock, 0);
+                                 begin
+                                    if Fd < 0 then R.Err := +("entry cannot be opened safely " & Name); exit; end if;
+                                    if Csys.C_Fstat (Fd, St) /= 0 or else (St.Mode and Csys.S_Ifmt) /= Csys.S_Ifreg
+                                      or else St.Ino /= Fileno or else St.Nlink /= 1 or else not Managed_Owner (St.Uid)
+                                      or else St.Size < 0 or else (Rule = DE.Secret_Listing and then St.Size > IC.long (Secret_Read_Cap))
+                                      or else (Rule = DE.Wal_Recovery and then St.Size > IC.long (Config_Read_Cap)) then
+                                       Csys.C_Close (Fd); R.Err := +("entry identity or ownership changed " & Name); exit;
+                                    end if;
+                                    Csys.C_Close (Fd);
+                                    R.Entries.Include (Name, Interfaces.Unsigned_64 (St.Size));
+                                 end;
+                              elsif Action = DE.Delete_Link then R.Entries.Include (Name, 0); end if;
+                           end;
+                        end if;
+                     end;
+                  end if;
+                  Pos := Pos + Reclen;
+               end;
+            end loop;
+            exit when R.Err /= US.Null_Unbounded_String;
+         end;
+         exit when R.Err /= US.Null_Unbounded_String;
+      end loop;
+      Csys.C_Close (Dir_Fd);
+      R.Ok := R.Err = US.Null_Unbounded_String;
+      return R;
+   exception when others => if Dir_Fd >= 0 then Csys.C_Close (Dir_Fd); end if; raise;
+   end List_Managed;
+
+   function Cleanup_Managed (Directory : String; Wireguard_Only : Boolean := False) return Op_Status is
+      package DE renames Omnid.Boundary.Directory_Entries;
+      use type DE.Decision;
+      Dir_Fd : IC.int := -1;
+      Entries : Directory_Result;
+   begin
+      Dir_Fd := Open_Managed_Directory (Directory);
+      if Dir_Fd < 0 then return (False, +"unapproved cleanup directory"); end if;
+      Csys.C_Close (Dir_Fd); Dir_Fd := -1;
+      Entries := List_Managed (Directory, DE.Temporary_Cleanup);
+      if not Entries.Ok then return (False, Entries.Err); end if;
+      Dir_Fd := Open_Managed_Directory (Directory);
+      if Dir_Fd < 0 then return (False, +"cleanup directory changed"); end if;
+      for C in Entries.Entries.Iterate loop
+         declare
+            Name : constant String := Name_Size_Maps.Key (C);
+         begin
+            if (Wireguard_Only and then (DE.Sweep_Name ("wg-key-", Name) or else DE.Sweep_Name ("wg-psk-", Name)))
+              or else (not Wireguard_Only and then DE.Temp_Name (Name)) then
+               if Csys.C_Unlinkat (Dir_Fd, IC.To_C (Name), 0) /= 0 and then Csys.C_Errno.all /= Csys.E_Noent then
+                  Csys.C_Close (Dir_Fd); return (False, +("refused cleanup of " & Name));
+               end if;
+            end if;
+         end;
+      end loop;
+      if Csys.C_Fsync (Dir_Fd) /= 0 then Csys.C_Close (Dir_Fd); return (False, +"cleanup directory fsync failed"); end if;
+      Csys.C_Close (Dir_Fd); return (True, US.Null_Unbounded_String);
+   exception when others => if Dir_Fd >= 0 then Csys.C_Close (Dir_Fd); end if; raise;
+   end Cleanup_Managed;
+
    function Atomic_Write_Inner
-     (Tmp     : String;
-      Content : String;
-      Mode    : IC.int) return Boolean
-   is
+     (Dir_Fd : IC.int; Leaf : String; Content : String; Mode : IC.int) return Boolean is
       Fd : IC.int;
    begin
-      Fd := Csys.C_Open (IC.To_C (Tmp),
-                         Csys.O_Wronly or Csys.O_Creat or Csys.O_Excl,
-                         Mode);
+      Fd := Csys.C_Openat (Dir_Fd, IC.To_C (Leaf), Csys.O_Wronly or Csys.O_Creat or Csys.O_Excl, Mode);
       if Fd < 0 and then Csys.C_Errno.all = Csys.E_Exist then
-         --  stale tmp from a crashed writer; unlink and retry ONCE
-         Csys.C_Unlink (IC.To_C (Tmp));
-         Fd := Csys.C_Open (IC.To_C (Tmp),
-                            Csys.O_Wronly or Csys.O_Creat
-                              or Csys.O_Excl,
-                            Mode);
+         if Csys.C_Unlinkat (Dir_Fd, IC.To_C (Leaf), 0) /= 0 then return False; end if;
+         Fd := Csys.C_Openat (Dir_Fd, IC.To_C (Leaf), Csys.O_Wronly or Csys.O_Creat or Csys.O_Excl, Mode);
       end if;
-      if Fd < 0 then
-         return False;
+      if Fd < 0 then return False; end if;
+      if not Write_All (Fd, Content) or else Csys.C_Fsync (Fd) /= 0 or else Csys.C_Fchmod (Fd, Mode) /= 0 then
+         Csys.C_Close (Fd); return False;
       end if;
-      if not Write_All (Fd, Content) then
-         Csys.C_Close (Fd);
-         return False;
-      end if;
-      if Csys.C_Fsync (Fd) /= 0 then
-         Csys.C_Close (Fd);
-         return False;
-      end if;
-      --  the redundant chmod after fsync, exactly like the Rust
-      --  order (covers a umask masking the create mode)
-      if Csys.C_Fchmod (Fd, Mode) /= 0 then
-         Csys.C_Close (Fd);
-         return False;
-      end if;
-      Csys.C_Close (Fd);
-      return True;
+      Csys.C_Close (Fd); return True;
    end Atomic_Write_Inner;
 
    function Atomic_Write
-     (Path    : String;
-      Content : String;
-      Mode    : Interfaces.C.unsigned) return Op_Status
-   is
+     (Path : String; Content : String; Mode : Interfaces.C.unsigned) return Op_Status is
       Dir, Name : US.Unbounded_String;
-      Pid : constant IC.int := Csys.C_Getpid;
+      Dir_Fd : IC.int := -1;
    begin
-      if Has_Nul (Path) or else not Split_Path (Path, Dir, Name) then
+      if Has_Nul (Path) or else not Split_Path (Path, Dir, Name)
+        or else not Leaf_Ok (US.To_String (Name)) then
          return Op_Status'(False, +("bad path " & Path));
       end if;
-      --  fetch_add(1, Relaxed): the OLD value names this tmp file,
-      --  so the first write is <name>.tmpnew-<pid>-0 like the Rust
       declare
+         Pid : constant IC.int := Csys.C_Getpid;
          Slot : Interfaces.Unsigned_64;
       begin
          Tmpnew_Lock.Next (Slot);
          declare
-            Dir_S : constant String := US.To_String (Dir);
-            Base  : constant String :=
-              (if Dir_S = "" then ""
-               elsif Dir_S (Dir_S'Last) = '/' then Dir_S
-               else Dir_S & "/")
-              & US.To_String (Name)
-              & ".tmpnew-" & Dec (Integer (Pid)) & "-" & Dec (Slot);
-      begin
-         --  fsync of "" fails like File::open("") does — a bare
-         --  filename fails the SAME way the Rust does (recorded)
-         if not Atomic_Write_Inner (Base, Content, IC.int (Mode))
-           or else Csys.C_Rename (IC.To_C (Base), IC.To_C (Path)) /= 0
-           or else not Fsync_Dir (Dir_S)
-         then
-            Csys.C_Unlink (IC.To_C (Base));   --  crash leftovers are
-            --  covered by sweep_tmpnew at startup
-            return Op_Status'
-              (False, +("atomic write " & Path & " failed"));
-         end if;
-            return Op_Status'(True, US.Null_Unbounded_String);
+            Base : constant String := US.To_String (Name) & ".tmpnew-" & Dec (Integer (Pid)) & "-" & Dec (Slot);
+         begin
+            Dir_Fd := Open_Managed_Directory (US.To_String (Dir));
+            if Dir_Fd < 0 then return (False, +("unapproved atomic-write directory " & US.To_String (Dir))); end if;
+            if Base'Length not in 1 .. 128 or else not Atomic_Write_Inner (Dir_Fd, Base, Content, IC.int (Mode))
+              or else Csys.C_Renameat (Dir_Fd, IC.To_C (Base), Dir_Fd, IC.To_C (US.To_String (Name))) /= 0
+              or else Csys.C_Fsync (Dir_Fd) /= 0 then
+               if Csys.C_Unlinkat (Dir_Fd, IC.To_C (Base), 0) /= 0 then null; end if;
+               Csys.C_Close (Dir_Fd);
+               return (False, +("atomic write " & Path & " failed"));
+            end if;
+            Csys.C_Close (Dir_Fd); return (True, US.Null_Unbounded_String);
          end;
       end;
+   exception when others => if Dir_Fd >= 0 then Csys.C_Close (Dir_Fd); end if; raise;
    end Atomic_Write;
 
    function Valid_Leaf (S : String) return Boolean is
@@ -1337,6 +1393,20 @@ package body Omnid.Sys is
       end;
    end Stage_Privileged_At;
 
+   function Stage_Bgpd_Bytes (Content : String; Stage_Dir : String := PRIV_STAGE_DIR) return Stage_Result is
+   begin
+      if Content'Length not in 1 .. 4 * 1024 * 1024 or else not Ensure_Root_Dir (Stage_Dir) then
+         return (False, US.Null_Unbounded_String, +"invalid BGP stage");
+      end if;
+      declare
+         P : constant String := Stage_Dir & "/bgpd.conf";
+         W : constant Op_Status := Atomic_Write (P, Content, 8#600#);
+      begin
+         if W.Ok then return (True, +P, US.Null_Unbounded_String); end if;
+         return (False, US.Null_Unbounded_String, W.Err);
+      end;
+   end Stage_Bgpd_Bytes;
+
    function Stage_Privileged
      (Path, Leaf : String; Cap : Interfaces.Unsigned_64) return Stage_Result
    is
@@ -1390,22 +1460,25 @@ package body Omnid.Sys is
    --  authority: unknown names exit 0 with error text on stderr)
    ----------------------------------------------------------------
 
+   function Refused_Knob return Run_Result is ((Ok => False, Err => +"invalid sysctl plan", others => <>));
+   function Run_Knob (Program : String; Args : String_Vector) return Run_Result is
+     (Run_With_Limits (Program, Args, 30_000, 16 * 2**20, Require_Utf8 => True));
+   package Knobs is new Omnid.Process_Bridge (Run_Result, Run_Knob, Refused_Knob);
    function Sysctl_Get (Name : String) return Read_Result is
       Args : String_Vector;
       R    : Run_Result;
    begin
       Args.Append ("-n");
       Args.Append (Name);
-      R := Run (SYSCTL, Args);
+      R := Knobs.Submit (Omnid.Boundary.Processes.Knob_Get, Args);
       if not R.Ok then
          return Err (Read_Exec_Err);
       end if;
-      if Trim_Whitespace (US.To_String (R.Stderr)) /= "" then
-         return Err (Read_Absent);
-      end if;
-      if R.Code /= 0 then
-         return Err (Read_Bad_Exit);
-      end if;
+      case Omnid.Boundary.Observations.Knob_Status (Name, R.Ok, R.Code, US.To_String (R.Stdout), US.To_String (R.Stderr)) is
+         when Omnid.Boundary.Observations.Unknown => return Err (Read_Bad_Exit);
+         when Omnid.Boundary.Observations.Absent => return Err (Read_Absent);
+         when Omnid.Boundary.Observations.Present => null;
+      end case;
       return Read_Result'
         (Read_Ok, +Strip_Trailing_LF (US.To_String (R.Stdout)));
    end Sysctl_Get;
@@ -1418,7 +1491,7 @@ package body Omnid.Sys is
       --  single argv element "name=value": no flag confusion is
       --  even representable (sysctl(8) syntax)
       Args.Append (Name & "=" & Value);
-      R := Run (SYSCTL, Args);
+      R := Knobs.Submit (Omnid.Boundary.Processes.Knob_Set, Args);
       if not R.Ok then
          return Op_Status'(False, +("sysctl exec failed"));
       end if;
@@ -1459,6 +1532,7 @@ package body Omnid.Sys is
       Fd := Csys.C_Open
         (IC.To_C (Path), Csys.O_Rdonly or Csys.O_Nonblock, 0);
       if Fd < 0 then
+         if Csys.C_Errno.all = Csys.E_Noent then return Err (Read_Absent); end if;
          return Err (Read_Open_Err);
       end if;
       if Csys.C_Fstat (Fd, St) /= 0 then

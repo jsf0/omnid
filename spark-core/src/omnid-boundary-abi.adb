@@ -1,4 +1,4 @@
-package body Omnid.Abi with SPARK_Mode is
+package body Omnid.Boundary.Abi with SPARK_Mode is
    use type Interfaces.Integer_64;
    use type Interfaces.Unsigned_64;
 
@@ -51,4 +51,4 @@ package body Omnid.Abi with SPARK_Mode is
       return Interfaces.Unsigned_64 (Value) <= Capacity;
    end File_Size_Ok;
 
-end Omnid.Abi;
+end Omnid.Boundary.Abi;

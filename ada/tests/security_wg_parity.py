@@ -17,7 +17,28 @@ other_add = f'a.wg_peer_add wg0 {other} psk=- ep=- aips=10.88.0.0/16 pka=-'
 
 oracle_rows = Path(oracle_path).read_text().splitlines()
 ada_rows = Path(ada_path).read_text().splitlines()
+
+def strict_cases(rows):
+    rest, selected = [], {}
+    for row in rows:
+        key = next((k for k in ('p.dup=', 'p.badpka=') if row.startswith(k)), None)
+        if key is None:
+            rest.append(row)
+        else:
+            selected[key] = row
+    return rest, selected
+
+oracle_rows, oracle_strict = strict_cases(oracle_rows)
+ada_rows, ada_strict = strict_cases(ada_rows)
 problems = []
+if not ada_strict.get('p.dup=', '').endswith('aips: ["10.99.1.0/24"] }} }') or '10.99.2.7/32' in ada_strict.get('p.dup=', ''):
+    problems.append('duplicate-peer result is not the fail-closed first-observation case')
+if ada_strict.get('p.badpka=') != 'p.badpka=WgIfaceState { port: None, pubkey: None, peers: {} }':
+    problems.append('malformed numeric WG text did not fail closed')
+if '10.99.1.0/24", "10.99.2.7/32' not in oracle_strict.get('p.dup=', ''):
+    problems.append('legacy duplicate-peer merge evidence is missing')
+if 'pka: Some(25)' not in oracle_strict.get('p.badpka=', '') or 'pubkey: Some(' not in oracle_strict.get('p.badpka=', ''):
+    problems.append('legacy malformed-number tolerance evidence is missing')
 if 'a.clean=ok' not in ada_rows:
     problems.append('Ada clean result is missing')
 elif ada_rows[ada_rows.index('a.clean=ok') - 3:ada_rows.index('a.clean=ok')] != psk_ops:
@@ -57,4 +78,4 @@ if problems:
     Path(diff_path).write_text(diff)
     print('FAIL wg security divergence:', '; '.join(problems), f'— see {diff_path}')
     raise SystemExit(1)
-print(f'PASS intentional WireGuard PSK-reapply divergence ({ada_psk - oracle_psk} additional exact PSK operations)')
+print(f'PASS intentional WireGuard PSK-reapply and malformed-observation divergences ({ada_psk - oracle_psk} additional exact PSK operations)')

@@ -6,8 +6,11 @@ with Ada.Directories;
 with Omnid.Cfg;
 with Omnid.Jsonx;
 with Omnid.Sys;
+with Omnid.Artifact_Read;
 
 package body Omnid.Unbound is
+   use type Omnid.Artifact_Read.Comparison;
+   use type Omnid.Artifact_Read.Status;
 
    package Sv  renames Cfg.Str_Vector;
    package Sys renames Omnid.Sys;
@@ -539,6 +542,18 @@ package body Omnid.Unbound is
       return (Ok => True, Err => US.Null_Unbounded_String);
    end Sync_Files;
 
+   function Check_Final
+     (Boot_Artifact : String; Test : access function (P : String) return Run_R) return Str_Result is
+      R : constant Run_R := Test (Boot_Artifact);
+   begin
+      if not R.Ok then return Err (US.To_String (R.Rpc)); end if;
+      if R.Code = 0 then return (Ok => True, Err => US.Null_Unbounded_String); end if;
+      declare Detail : US.Unbounded_String := +Trim_Ascii (US.To_String (R.Err)); begin
+         if US.Length (Detail) = 0 then Detail := +Trim_Ascii (US.To_String (R.Outp)); end if;
+         return Err ("unbound-checkconf rejected the installed full artifact: " & US.To_String (Detail));
+      end;
+   end Check_Final;
+
    ----------------------------------------------------------------
    --  apply (unbound.rs:234)
    ----------------------------------------------------------------
@@ -550,15 +565,20 @@ package body Omnid.Unbound is
       Stop           : access function return Run_R;
       Start          : access function return Run_R;
       Publish        : access function (Name : String) return Run_R;
-      Delete         : access function (Name : String) return Run_R)
+      Delete         : access function (Name : String) return Run_R;
+      Artifact       : access constant US.Unbounded_String := null;
+      Test           : access function (P : String) return Run_R := null)
      return Str_Result
    is
+      Initial_Artifact : constant Omnid.Artifact_Read.Result := Omnid.Artifact_Read.Read (Boot_Artifact);
       Was_Managed : constant Boolean := Old.Unbound.Present;
       Files_Changed : Boolean := False;
-      Sync : constant Str_Result := Sync_Files
+      Sync : Str_Result;
+   begin
+      if Initial_Artifact.State = Omnid.Artifact_Read.Unreadable then return Err ("apply unbound: installed artifact is unreadable"); end if;
+      Sync := Sync_Files
         (C, Old, Boot_Artifact, Published_Root, Publish, Delete,
          Files_Changed);
-   begin
       if not Sync.Ok then
          return Sync;
       end if;
@@ -591,7 +611,7 @@ package body Omnid.Unbound is
       end if;
       --  Some(u): write the artifact, converge the service
       declare
-         G      : constant Str_Result := Generate_At (C, Published_Root);
+         G      : constant Str_Result := (if Artifact /= null then (Ok => True, Err => Artifact.all) else Generate_At (C, Published_Root));
          Text   : US.Unbounded_String;
       begin
          if not G.Ok then
@@ -599,16 +619,17 @@ package body Omnid.Unbound is
          end if;
          Text := G.Err;
          declare
-            Current : constant US.Unbounded_String :=
-              Sys.Read_File_Or_Default (Boot_Artifact);
-            Artifact_Changed : constant Boolean :=
-              Current /= Text or else Files_Changed;
-            W : constant Sys.Op_Status :=
-              Sys.Atomic_Write (Boot_Artifact,
-                                US.To_String (Text), 8#600#);
+            Artifact_Changed : constant Boolean := Initial_Artifact.State = Omnid.Artifact_Read.Absent or else Initial_Artifact.Text /= Text or else Files_Changed;
+            W : Sys.Op_Status;
          begin
+            W := Sys.Atomic_Write (Boot_Artifact, US.To_String (Text), 8#600#);
             if not W.Ok then
                return Err (US.To_String (W.Err));
+            end if;
+            if Test /= null then
+               declare Final_Check : constant Str_Result := Check_Final (Boot_Artifact, Test); begin
+                  if not Final_Check.Ok then return Final_Check; end if;
+               end;
             end if;
             declare
                R : constant Bool_R := Running.all;
@@ -715,7 +736,8 @@ package body Omnid.Unbound is
      (C              : Cfg.Config_T;
       Boot_Artifact  : String;
       Published_Root : String;
-      Running        : access function return Bool_R)
+      Running        : access function return Bool_R;
+      Artifact       : access constant US.Unbounded_String := null)
      return Str_Result
    is
    begin
@@ -738,16 +760,18 @@ package body Omnid.Unbound is
          end if;
       end;
       declare
-         G : constant Str_Result := Generate_At (C, Published_Root);
+         G : constant Str_Result := (if Artifact /= null then (Ok => True, Err => Artifact.all) else Generate_At (C, Published_Root));
       begin
          if not G.Ok then
             return G;
          end if;
          declare
-            Have : constant US.Unbounded_String :=
-              Sys.Read_File_Or_Default (Boot_Artifact);
+            Have : constant Sys.Read_Result := Sys.Read_Regfile_Capped (Boot_Artifact, Sys.Artifact_Read_Cap);
          begin
-            if G.Err /= Have then
+            if Have.Kind /= Sys.Read_Ok and then Have.Kind /= Sys.Read_Absent then
+               return Err ("verify unbound: installed artifact is unreadable");
+            end if;
+            if G.Err /= Have.Content then
                return Err ("verify unbound: installed artifact "
                  & "differs from the committed config");
             end if;
@@ -788,38 +812,22 @@ package body Omnid.Unbound is
         (C, Boot_Artifact, "/var/unbound/etc", Running);
    end Verify;
    ----------------------------------------------------------------
+   function Observe
+     (Boot_Artifact : String;
+      Running       : access function return Bool_R)
+     return Omnid.Service_Evidence.Result is
+      R : constant Bool_R := Running.all;
+      F : constant Sys.Read_Result := Sys.Read_Regfile_Capped (Boot_Artifact, Sys.Artifact_Read_Cap);
+   begin
+      return Service_Evidence.Line ("unbound=running:", R.Ok, R.Value, F);
+   end Observe;
+
    function State_Line
      (Boot_Artifact : String;
       Running       : access function return Bool_R)
-     return String
-   is
-      R : constant Bool_R := Running.all;
-      Running_S : constant String :=
-        (if R.Ok and then R.Value then "true" else "false");
-      Artifact : US.Unbounded_String;
-   begin
-      declare
-         F : constant Sys.Read_Result :=
-           Sys.Read_Regfile_Capped (Boot_Artifact, Sys.Artifact_Read_Cap);
-      begin
-         if F.Kind = Sys.Read_Ok then
-            declare
-               H : constant Sys.Hash_Result :=
-                 Sys.Sha256_Hex (US.To_String (F.Content));
-            begin
-               if H.Ok then
-                  Artifact := +H.Hex;
-               else
-                  Artifact := +"<none>";
-               end if;
-            end;
-         else
-            Artifact := +"<none>";
-         end if;
-      end;
-      return "unbound=running:" & Running_S
-        & ",artifact:" & US.To_String (Artifact);
-   end State_Line;
+     return String is
+      R : constant Service_Evidence.Result := Observe (Boot_Artifact, Running);
+   begin return (if R.Ok then US.To_String (R.Text) else "<unknown>"); end State_Line;
 
    function Published_File_Hash (Root, Name : String) return String is
       F : constant Sys.Read_Result := Sys.Read_Regfile_Capped
@@ -861,8 +869,8 @@ package body Omnid.Unbound is
       return State_Line (Boot_Artifact, Running) & US.To_String (Extra);
    end State_Line_Resources;
 
-   function State_File_Lines
-     (C : Cfg.Config_T; Published_Root : String) return String
+   function Observe_File_Lines
+     (C : Cfg.Config_T; Published_Root : String) return Omnid.Service_Evidence.Result
    is
       Lines : US.Unbounded_String;
       Fc    : Cfg.Rec_Maps.Cursor :=
@@ -873,13 +881,22 @@ package body Omnid.Unbound is
          declare
             Name : constant String := Cfg.Rec_Maps.Key (Fc);
          begin
-            US.Append (Lines, "unbound-file:" & Name & "="
-              & Published_File_Hash (Published_Root, Name) & ASCII.LF);
+            declare H : constant Service_Evidence.Result := Service_Evidence.Artifact
+              (Sys.Read_Regfile_Capped (Published_File_Path (Published_Root, Name), Sys.Artifact_Read_Cap)); begin
+               if not H.Ok then return H; end if;
+               US.Append (Lines, "unbound-file:" & Name & "=" & US.To_String (H.Text) & ASCII.LF);
+            end;
          end;
          Cfg.Rec_Maps.Next (Fc);
       end loop;
-      return US.To_String (Lines);
-   end State_File_Lines;
+      return (True, Lines);
+   end Observe_File_Lines;
+
+   function State_File_Lines
+     (C : Cfg.Config_T; Published_Root : String) return String
+   is
+      R : constant Service_Evidence.Result := Observe_File_Lines (C, Published_Root);
+   begin return (if R.Ok then US.To_String (R.Text) else "<unknown>"); end State_File_Lines;
 
    ----------------------------------------------------------------
    --  drift (unbound.rs:303)
@@ -933,10 +950,11 @@ package body Omnid.Unbound is
          begin
             if G.Ok then
                declare
-                  Have : constant US.Unbounded_String :=
-                    Sys.Read_File_Or_Default (Boot_Artifact);
+                  Have : constant Omnid.Artifact_Read.Comparison := Omnid.Artifact_Read.Compare (Boot_Artifact, US.To_String (G.Err));
                begin
-                  if G.Err /= Have then
+                  if Have = Omnid.Artifact_Read.Unknown then
+                     Emit ("{" & Omnid.Jsonx.Jstr ("artifact") & ":" & Omnid.Jsonx.Jstr (Artifact_Name) & "," & Omnid.Jsonx.Jstr ("observation") & ":" & Omnid.Jsonx.Jstr ("unreadable") & "}");
+                  elsif Have = Omnid.Artifact_Read.Differs then
                      Emit ("{"
                        & Omnid.Jsonx.Jstr ("artifact") & ":"
                        & Omnid.Jsonx.Jstr (Artifact_Name) & ","

@@ -46,6 +46,12 @@ if diff -u "$OUT/oracle-registry.txt" "$OUT/ada-registry.txt" \
   rm -rf "$OROOT" "$AROOT"
   exit 0
 else
+  if python3 "$T/security_registry_parity.py" "$OUT/oracle-registry.txt" "$OUT/ada-registry.txt"; then
+    L=$(wc -l < "$OUT/ada-registry.txt" | tr -d ' ')
+    echo "PASS parity [registry] ($L lines + intentional exact-PF-marker hash divergence)"
+    rm -rf "$OROOT" "$AROOT"
+    exit 0
+  fi
   echo "FAIL parity [registry] — see $OUT/diff-registry.txt"
   head -80 "$OUT/diff-registry.txt"
   exit 1

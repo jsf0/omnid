@@ -86,10 +86,10 @@ procedure Bgpd_Native_Txn_Test is
       & "[bgpd]" & LF & "enabled = true" & LF & "mode = ""native""" & LF
       & "config = '''" & LF & Doc & "'''" & LF);
 
-   function Bg_Check (Path : String) return Bg.Run_R is
+   function Bg_Check (Path, Content : String) return Bg.Run_R is
+      pragma Unreferenced (Path);
       Stage : constant Sys.Stage_Result :=
-        Sys.Stage_Privileged_At (Path, Root & "/stage", "bgpd.conf",
-                                 Sys.Max_Hash_Input);
+        Sys.Stage_Bgpd_Bytes (Content, Root & "/stage");
       Args : Sys.String_Vector;
    begin
       if not Stage.Ok then

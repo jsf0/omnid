@@ -11,7 +11,26 @@ with Ada.Direct_IO;
 with Ada.Text_IO;
 with Interfaces;
 with Omnid.Abi;
+with Omnid.Boundary.Digests;
+with Omnid.Boundary.Disclosure;
 with Omnid.Auth;
+with Omnid.Boundary.Artifacts;
+with Omnid.Boundary.Restore;
+with Omnid.Boundary.Routes;
+with Omnid.Boundary.Logs;
+with Omnid.Boundary.Directory_Entries;
+with Omnid.Boundary.Wireguard;
+with Omnid.Boundary.Pf;
+with Omnid.Boundary.Public_Values;
+with Omnid.Boundary.Rpc_Schema;
+with Omnid.Boundary.Observations;
+with Omnid.Boundary.Public_Output;
+with Omnid.Boundary.Files;
+with Omnid.Boundary.Processes;
+with Omnid.Boundary.Commands;
+with Omnid.Boundary.Control;
+with Omnid.Boundary.Fields;
+with Omnid.Boundary.Transactions;
 with Omnid.Boundary.Ifconfig;
 with Omnid.Boundary.Ifconfig.Replies;
 with Omnid.Control;
@@ -34,7 +53,37 @@ procedure Omnid_Core is
    --  compile-time smoke check of its contract).
    Ifconfig_Anchor : constant Boolean := Omnid.Boundary.Ifconfig.Accepted
      (Omnid.Boundary.Ifconfig.Show ("lo0"));
-   pragma Unreferenced (Ifconfig_Anchor);
+   Credential_Anchor : constant Omnid.Boundary.Control.Credential :=
+     Omnid.Boundary.Control.Credential_From ("");
+   pragma Unreferenced (Credential_Anchor);
+   Observation_Anchor : constant Boolean := Omnid.Boundary.Observations.Pid_List ("1");
+   pragma Unreferenced (Observation_Anchor);
+   Presentation_Anchor : constant Boolean := Omnid.Boundary.Public_Output.Printable ("ready", Omnid.Boundary.Public_Output.Field);
+   pragma Unreferenced (Presentation_Anchor);
+   File_Anchor : constant Natural := Omnid.Boundary.Files.Limit (Omnid.Boundary.Files.Wg_Private);
+   pragma Unreferenced (File_Anchor);
+   Process_Anchor : constant String := Omnid.Boundary.Processes.Executable (Omnid.Boundary.Processes.If_Up);
+   pragma Unreferenced (Process_Anchor);
+   Op_Anchor : constant Omnid.Boundary.Commands.Verb := Omnid.Boundary.Commands.Lookup ("status");
+   pragma Unreferenced (Op_Anchor);
+   Restore_Anchor : constant String := Omnid.Boundary.Restore.Filename (1);
+   Route_Anchor : constant Omnid.Boundary.Routes.Evidence := Omnid.Boundary.Routes.Unknown;
+   Log_Anchor : constant Omnid.Boundary.Logs.Verdict := Omnid.Boundary.Logs.File_Policy (Omnid.Boundary.Logs.Absent);
+   Directory_Anchor : constant Boolean := Omnid.Boundary.Directory_Entries.Wal_Name ("t0123456789ab.json");
+   Wg_Anchor : constant Boolean := Omnid.Boundary.Wireguard.Valid_Decimal ("25", 25);
+   Pf_Anchor : constant Boolean := Omnid.Boundary.Pf.Valid_Txn ("t0123456789ab");
+   Public_Value_Anchor : constant Boolean := Omnid.Boundary.Public_Values.Txn_Id ("t0123456789ab");
+   Rpc_Anchor : constant Boolean := Omnid.Boundary.Rpc_Schema.Allowed ("IfShow", "iface");
+   pragma Unreferenced (Restore_Anchor, Route_Anchor, Log_Anchor, Directory_Anchor,
+                        Wg_Anchor, Pf_Anchor, Public_Value_Anchor, Rpc_Anchor);
+   Artifact_Anchor : constant Natural := Omnid.Boundary.Artifacts.Bgp_Size (1, True);
+   pragma Unreferenced (Artifact_Anchor);
+   History_Port_Anchor : constant Boolean := Omnid.Boundary.Transactions.Index_Of (1, 0).Ok;
+   pragma Unreferenced (History_Port_Anchor);
+   Field_Anchor : constant Boolean := Omnid.Boundary.Fields.Allowed (Omnid.Boundary.Fields.Secret_Name, "peer");
+   Digest_Anchor : constant Boolean := Omnid.Boundary.Digests.Hash ("").Ok;
+   Disclose_Anchor : constant Boolean := Omnid.Boundary.Disclosure.Supported ("");
+   pragma Unreferenced (Ifconfig_Anchor, Field_Anchor, Digest_Anchor, Disclose_Anchor);
    Reply_Anchor : constant Omnid.Boundary.Ifconfig.Replies.Evidence :=
      Omnid.Boundary.Ifconfig.Replies.Inspect ("lo0", False, 1, "", "");
    pragma Unreferenced (Reply_Anchor);

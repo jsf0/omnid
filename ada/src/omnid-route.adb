@@ -1,6 +1,9 @@
 --  Omnid.Route body — the verbatim transcription of
 --  src/adapters/route.rs (v1.0.4 bd1694b).
 with Ada.Strings.Unbounded;
+with Interfaces;
+with Ada.Finalization; with Ada.Unchecked_Deallocation;
+with Omnid.Boundary.Routes; with Omnid.Boundary.Fields;
 with Ada.Containers;
 with Omnid.Cfg;
 
@@ -11,6 +14,15 @@ package body Omnid.Route is
 
    use type US.Unbounded_String;
    use type Ada.Containers.Count_Type;
+   use type Interfaces.Unsigned_32;
+   use type Omnid.Boundary.Routes.Evidence;
+
+   type Reply_Access is access Omnid.Boundary.Routes.Reply;
+   procedure Free_Reply is new Ada.Unchecked_Deallocation (Omnid.Boundary.Routes.Reply, Reply_Access);
+   type Reply_Owner is new Ada.Finalization.Limited_Controlled with record Q : Reply_Access; end record;
+   overriding procedure Finalize (Owner : in out Reply_Owner);
+   overriding procedure Finalize (Owner : in out Reply_Owner) is
+   begin Free_Reply (Owner.Q); end Finalize;
 
    function "+"
      (S : String) return US.Unbounded_String
@@ -171,105 +183,41 @@ package body Omnid.Route is
    function Get (Prefix : String;
                 Rg : access function (Q : String) return Run_R)
    return Get_R is
-      None_R : constant Get_R :=
-        (Ok => True, Present => False,
-         Gateway_Present => False, Gateway => US.Null_Unbounded_String,
-         Ifc => US.Null_Unbounded_String,
-         If_Addr_Present => False, If_Addr => US.Null_Unbounded_String,
-         Err => US.Null_Unbounded_String);
-
-      Host_Form : constant Boolean := Ends_With (Prefix, "/32");
-      Want_Addr : constant String :=
-        Trim_End_Matches (Prefix, "/32");
-
-      R    : constant Run_R := Rg (Prefix);
+      package B renames Omnid.Boundary.Routes;
+      R : constant Run_R := Rg (Prefix);
       Outp : constant String := US.To_String (R.Outp);
       Errs : constant String := US.To_String (R.Err);
-
-      Destination : US.Unbounded_String := US.Null_Unbounded_String;
-      Gateway     : US.Unbounded_String := US.Null_Unbounded_String;
-      Gateway_Seen : Boolean := False;
-      Ifc   : US.Unbounded_String := US.Null_Unbounded_String;
-      If_Addr     : US.Unbounded_String := US.Null_Unbounded_String;
-      If_Addr_Seen : Boolean := False;
-
-      Pos : Positive := Outp'First;
+      Detail : constant String := Trim_Ascii (Errs);
+      Owner : Reply_Owner;
    begin
-      if not R.Ok then
-         return (Ok => False, Present => False,
-                 Gateway_Present => False,
-                 Gateway => US.Null_Unbounded_String,
-                 Ifc => US.Null_Unbounded_String,
-                 If_Addr_Present => False,
-                 If_Addr => US.Null_Unbounded_String,
-                 Err => R.Rpc);
+      if Outp'Length > B.Max_Output then
+         return (Ok => False, Observation => B.Unknown, Present => False, Err => +"route get: output exceeds the admitted observation bound", others => <>);
       end if;
-      if R.Code /= 0 then
-         if R.Code < 0 then
-            --  helper died to a signal — parent-side pledge problem
-            return (Ok => False, Present => False,
-                    Gateway_Present => False,
-                    Gateway => US.Null_Unbounded_String,
-                    Ifc => US.Null_Unbounded_String,
-                    If_Addr_Present => False,
-                    If_Addr => US.Null_Unbounded_String,
-                    Err => +"route get " & Prefix
-                      & ": helper killed by signal");
-         end if;
-         --  route(8) prints "not in table" on STDOUT (stderr may be
-         --  empty) — check both
-         if Contains (Outp, "not in table")
-           or else Contains (Errs, "not in table")
-         then
-            return None_R;
-         end if;
-         return (Ok => False, Present => False,
-                 Gateway_Present => False,
-                 Gateway => US.Null_Unbounded_String,
-                 Ifc => US.Null_Unbounded_String,
-                 If_Addr_Present => False,
-                 If_Addr => US.Null_Unbounded_String,
-                 Err => +"route get " & Prefix & ": "
-                   & Trim_Ascii (Errs));
-      end if;
-      --  parse the get-output lines
-      while Pos <= Outp'Last + 1 loop
-         declare
-            E   : constant Natural :=
-              (if Pos > Outp'Last then Outp'Last + 1
-               else Line_End (Outp, Pos));
-            T   : constant String :=
-              Trim_Ascii (Outp (Pos .. E - 1));
-         begin
-            if Strip_Prefix_Ok (T, "destination: ") then
-               Destination :=
-                 +Trim_Ascii (Strip_Prefix (T, "destination: "));
-            elsif Strip_Prefix_Ok (T, "gateway: ") then
-               Gateway := +Trim_Ascii (Strip_Prefix (T, "gateway: "));
-               Gateway_Seen := True;
-            elsif Strip_Prefix_Ok (T, "interface: ") then
-               Ifc :=
-                 +Trim_Ascii (Strip_Prefix (T, "interface: "));
-            elsif Strip_Prefix_Ok (T, "if address: ") then
-               If_Addr :=
-                 +Trim_Ascii (Strip_Prefix (T, "if address: "));
-               If_Addr_Seen := True;
+      Owner.Q := new B.Reply (Outp'Length);
+      B.Decode (Prefix, R.Ok, R.Code, Outp, Errs, Owner.Q.all);
+      case B.Kind (Owner.Q.all) is
+         when B.Unknown | B.Malformed =>
+            if R.Code < 0 then
+               return (Ok => False, Observation => B.Kind (Owner.Q.all), Present => False,
+                       Err => +("route get " & Prefix & ": helper killed by signal"), others => <>);
+            elsif Detail'Length > 0 then
+               return (Ok => False, Observation => B.Kind (Owner.Q.all), Present => False,
+                       Err => +("route get " & Prefix & ": " & Detail), others => <>);
             end if;
-            exit when E > Outp'Last;
-            Pos := E + 1;
-         end;
-      end loop;
-      if Host_Form and then Destination /= +Want_Addr then
-         --  fell through to the default (or a covering) route
-         return None_R;
-      end if;
-      return (Ok => True, Present => True,
-              Gateway_Present => Gateway_Seen,
-              Gateway => Gateway,
-              Ifc => Ifc,
-              If_Addr_Present => If_Addr_Seen,
-              If_Addr => If_Addr,
-              Err => US.Null_Unbounded_String);
+            return (Ok => False, Observation => B.Kind (Owner.Q.all), Present => False, Err => +("route get " & Prefix & ": incomplete, failed, or mismatched route observation"), others => <>);
+         when B.Absent =>
+            return (Ok => True, Observation => B.Absent, Present => False,
+                    Gateway_Present => False, Gateway => US.Null_Unbounded_String,
+                    Ifc => US.Null_Unbounded_String, If_Addr_Present => False,
+                    If_Addr => US.Null_Unbounded_String, Err => US.Null_Unbounded_String);
+         when B.Present =>
+            return (Ok => True, Observation => B.Present, Present => True,
+                    Gateway_Present => B.Gateway (Owner.Q.all)'Length > 0,
+                    Gateway => +B.Gateway (Owner.Q.all),
+                    Ifc => +B.Iface (Owner.Q.all),
+                    If_Addr_Present => B.Has_Address (Owner.Q.all),
+                    If_Addr => +B.Address (Owner.Q.all), Err => US.Null_Unbounded_String);
+      end case;
    end Get;
 
    ----------------------------------------------------------------
@@ -367,43 +315,39 @@ package body Omnid.Route is
    function Matches
      (Live        : Get_R;
       Route       : Cfg.Static_Route_T;
-      Expected_Ifa : String) return Boolean
-   is
-      Ifn : constant String :=
-        US.To_String (Route.Ifn);
+      Expected_Ifa : String) return Boolean is
+      Ifn : constant String := US.To_String (Route.Ifn);
    begin
+      if not Live.Ok or else not Live.Present then return False; end if;
       if Route.Gateway_Present then
-         return Live.Gateway_Present
-           and then Live.Gateway = Route.Gateway;
+         declare
+            Want : constant Omnid.Boundary.Fields.Ipv4_Result := Omnid.Boundary.Fields.Parse_Ipv4 (US.To_String (Route.Gateway));
+            Have : constant Omnid.Boundary.Fields.Ipv4_Result := Omnid.Boundary.Fields.Parse_Ipv4 (US.To_String (Live.Gateway));
+         begin
+            return Live.Gateway_Present and then Want.Ok and then Have.Ok and then Want.Value = Have.Value;
+         end;
       end if;
       if Route.Interface_Present then
-         return (not Live.Gateway_Present)
-           and then US.To_String (Live.Ifc) = Ifn
-           and then (if Live.If_Addr_Present
-                     then US.To_String (Live.If_Addr) = Expected_Ifa
-                     else Expected_Ifa'Length = 0);
+         declare
+            Want : constant Omnid.Boundary.Fields.Ipv4_Result := Omnid.Boundary.Fields.Parse_Ipv4 (Expected_Ifa);
+            Have : constant Omnid.Boundary.Fields.Ipv4_Result := Omnid.Boundary.Fields.Parse_Ipv4 (US.To_String (Live.If_Addr));
+         begin
+            return not Live.Gateway_Present and then US.To_String (Live.Ifc) = Ifn
+              and then Expected_Ifa'Length > 0 and then Live.If_Addr_Present
+              and then Want.Ok and then Have.Ok and then Want.Value = Have.Value;
+         end;
       end if;
       return False;
    end Matches;
 
    function Expected_Ifa
-     (Route : Cfg.Static_Route_T;
+     (Route       : Cfg.Static_Route_T;
       Iface_State : access function (Ifn : String) return Iface_R)
-     return String
-   is
+     return Str_Result is
    begin
-      if not Route.Interface_Present then
-         return "";
-      end if;
-      declare
-         R : constant Str_Result :=
-           Primary_Addr (US.To_String (Route.Ifn), Iface_State);
-      begin
-         if R.Ok then
-            return US.To_String (R.Err);
-         end if;
-         return "";
-      end;
+      if not Route.Interface_Present then return (Ok => True, Err => US.Null_Unbounded_String); end if;
+      -- Failure is unknown, never a fabricated empty expected address.
+      return Primary_Addr (US.To_String (Route.Ifn), Iface_State);
    end Expected_Ifa;
 
    ----------------------------------------------------------------
@@ -512,15 +456,15 @@ package body Omnid.Route is
          declare
             Prefix : constant String := Key (Cur);
             Route  : constant Cfg.Static_Route_T := Element (Cur);
-            Exp_Ifa : constant String :=
-              Expected_Ifa (Route, Iface_State);
+            Exp_Ifa : constant Str_Result := Expected_Ifa (Route, Iface_State);
             Live : constant Get_R := Get (Prefix, Rg);
          begin
+            if not Exp_Ifa.Ok then return Exp_Ifa; end if;
             if not Live.Ok then
                return (Ok => False, Err => Live.Err);
             end if;
             if Live.Present
-              and then Matches (Live, Route, Exp_Ifa)
+              and then Matches (Live, Route, US.To_String (Exp_Ifa.Err))
             then
                Next (Cur);
             else
@@ -618,15 +562,15 @@ package body Omnid.Route is
          declare
             Prefix : constant String := Key (Cur);
             Route  : constant Cfg.Static_Route_T := Element (Cur);
-            Exp_Ifa : constant String :=
-              Expected_Ifa (Route, Iface_State);
+            Exp_Ifa : constant Str_Result := Expected_Ifa (Route, Iface_State);
             Live : constant Get_R := Get (Prefix, Rg);
          begin
+            if not Exp_Ifa.Ok then return Exp_Ifa; end if;
             if not Live.Ok then
                return (Ok => False, Err => Live.Err);
             end if;
             if Live.Present
-              and then Matches (Live, Route, Exp_Ifa)
+              and then Matches (Live, Route, US.To_String (Exp_Ifa.Err))
             then
                null;   --  in sync
             elsif Live.Present then
@@ -700,20 +644,13 @@ package body Omnid.Route is
       begin
          --  get(prefix).ok().flatten() — RPC errors read as absent
          declare
-            L : Get_R := (if Live.Ok then Live
-                          else (Ok => True, Present => False,
-                                Gateway_Present => False,
-                                Gateway => US.Null_Unbounded_String,
-                                Ifc => US.Null_Unbounded_String,
-                                If_Addr_Present => False,
-                                If_Addr => US.Null_Unbounded_String,
-                                Err => US.Null_Unbounded_String));
+            L : constant Get_R := Live;
+            Exp_Ifa : constant Str_Result := Expected_Ifa (Route, Iface_State);
          begin
             if Rmaps.Contains (C.Routing.Static_Routes, Prefix)
               and then L.Present
             then
-               Ok_F := Matches (L, Route,
-                                Expected_Ifa (Route, Iface_State));
+               Ok_F := Exp_Ifa.Ok and then Matches (L, Route, US.To_String (Exp_Ifa.Err));
             elsif not Rmaps.Contains (C.Routing.Static_Routes, Prefix)
               and then not L.Present
             then

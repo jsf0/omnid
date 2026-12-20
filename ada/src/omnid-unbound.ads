@@ -1,3 +1,4 @@
+with Omnid.Service_Evidence;
 --  Omnid.Unbound — the W4.5.4 port of src/adapters/unbound.rs
 --  (the DNS forwarder adapter, v0.5: artifact + service control).
 --
@@ -87,6 +88,9 @@ package Omnid.Unbound is
    ----------------------------------------------------------------
    --  File-aware production entry point. Published_Root is
    --  /var/unbound/etc in production and an isolated directory in tests.
+   function Check_Final
+     (Boot_Artifact : String; Test : access function (P : String) return Run_R) return Str_Result;
+
    function Apply_With_Files
      (C, Old         : Cfg.Config_T;
       Boot_Artifact  : String;
@@ -95,7 +99,9 @@ package Omnid.Unbound is
       Stop           : access function return Run_R;
       Start          : access function return Run_R;
       Publish        : access function (Name : String) return Run_R;
-      Delete         : access function (Name : String) return Run_R)
+      Delete         : access function (Name : String) return Run_R;
+      Artifact       : access constant US.Unbounded_String := null;
+      Test           : access function (P : String) return Run_R := null)
      return Str_Result;
 
    function Apply
@@ -114,7 +120,8 @@ package Omnid.Unbound is
      (C              : Cfg.Config_T;
       Boot_Artifact  : String;
       Published_Root : String;
-      Running        : access function return Bool_R)
+      Running        : access function return Bool_R;
+      Artifact       : access constant US.Unbounded_String := null)
      return Str_Result;
 
    function Verify
@@ -127,6 +134,11 @@ package Omnid.Unbound is
    --  state_line (unbound.rs:291): "unbound=running:<b>,
    --  artifact:<sha256|<none>>"  (always Ok — flattened.)
    ----------------------------------------------------------------
+   function Observe
+     (Boot_Artifact : String;
+      Running       : access function return Bool_R)
+     return Omnid.Service_Evidence.Result;
+
    function State_Line
      (Boot_Artifact : String;
       Running       : access function return Bool_R)
@@ -138,6 +150,8 @@ package Omnid.Unbound is
       Published_Root : String;
       Running        : access function return Bool_R) return String;
 
+   function Observe_File_Lines
+     (C : Cfg.Config_T; Published_Root : String) return Omnid.Service_Evidence.Result;
    function State_File_Lines
      (C : Cfg.Config_T; Published_Root : String) return String;
 

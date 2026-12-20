@@ -2,6 +2,7 @@
 with Ada.Strings.Unbounded;
 with Interfaces;
 with Omnid.Cfg;
+with Omnid.Boundary.Pf;
 with Omnid.Sys;
 
 package body Omnid.Pf is
@@ -236,7 +237,7 @@ package body Omnid.Pf is
                      else Raw);
                begin
                   --  .filter(|l| !l.contains("omnid_m_"))
-                  if not Has_Sub (Core, "omnid_m_") then
+                  if not Omnid.Boundary.Pf.Marker_Line (Core) then
                      US.Append (Acc, Core);
                      US.Append (Acc, (1 => ASCII.LF));
                   end if;

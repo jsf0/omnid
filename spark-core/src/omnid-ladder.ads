@@ -38,7 +38,12 @@ package Omnid.Ladder with SPARK_Mode is
        --      pre-commit phase enters the revert path
        and then
        (if Ev = Revert_Now and then S.Phase in Validate | Apply | Verify
-        then Step'Result.Phase = Revert);
+        then Step'Result.Phase = Revert)
+       and then (if S.Phase = Idle and then Ev = Go then Step'Result = (Validate, False))
+       and then (if S.Phase = Validate and then Ev = Go then Step'Result = (Apply, False))
+       and then (if S.Phase = Apply and then Ev = Pass then Step'Result = (Verify, False))
+       and then (if S.Phase = Verify and then Ev = Pass then Step'Result = (Verify, True))
+       and then (if S.Phase = Verify and then S.Verified and then Ev = Confirm then Step'Result = (Commit, True));
 
    --  The revert path is always live pre-commit: a lemma-shaped
    --  function whose whole job is to be proved, once and forever.

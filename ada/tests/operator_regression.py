@@ -173,8 +173,8 @@ with tempfile.TemporaryDirectory(prefix="omnid-ops-") as tmp:
 
     comment = "real\nlive == committed: false\rseq 9999 forged\x1b[2J\u009bHIDDEN"
     history = {"ok": True, "entries": [
-        {"seq": 1, "txn_id": "t1", "comment": comment},
-        {"seq": 2, "txn_id": "t2", "comment": "ordinary comment"},
+        {"seq": 1, "txn_id": "t000000000001", "comment": comment},
+        {"seq": 2, "txn_id": "t000000000002", "comment": "ordinary comment"},
     ]}
     _, rc, out, err = daemon_reply(["history"], history)
     check("history escapes comment line breaks and terminal controls",
@@ -184,7 +184,7 @@ with tempfile.TemporaryDirectory(prefix="omnid-ops-") as tmp:
           and "\\u001b" in out.lower() and "\\u009b" in out.lower()
           and "ordinary comment" in out and not err,
           out.encode("unicode_escape").decode())
-    status = {"ok": True, "pf_enabled": True, "committed_sha256": "abc",
+    status = {"ok": True, "pf_enabled": True, "committed_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
               "committed_comment": comment, "history_len": 1,
               "candidate_differs": False, "state_matches_live": True}
     _, rc, out, err = daemon_reply(["status"], status)

@@ -1,3 +1,6 @@
+with Omnid.Boundary.Public_Output;
+with Ada.Finalization;
+with Ada.Unchecked_Deallocation;
 with Ada.Command_Line;
 with Ada.Environment_Variables;
 with Ada.Strings.Unbounded;
@@ -21,8 +24,8 @@ package body Omnid.Controlsrv is
    use type Interfaces.Unsigned_64;
    use type Interfaces.Unsigned_32;
    use type US.Unbounded_String;
-   use type Omnid.Control.Decision_Kind;
-   use type Omnid.Control.Operation;
+   use type BC.Decision_Kind;
+   use type BC.Operation;
 
    function "+"
      (S : String) return US.Unbounded_String
@@ -51,34 +54,34 @@ package body Omnid.Controlsrv is
       return +(Img (S'Length) & ":" & S & ",");
    end Net_Field;
 
-   function Wire_Op (Op : Omnid.Control.Operation) return String is
+   function Wire_Op (Op : BC.Operation) return String is
    begin
       case Op is
-         when Omnid.Control.Op_Status     => return "status";
-         when Omnid.Control.Op_Check      => return "check";
-         when Omnid.Control.Op_Load       => return "load";
-         when Omnid.Control.Op_Rollback   => return "rollback";
-         when Omnid.Control.Op_Commit     => return "commit";
-         when Omnid.Control.Op_Confirm    => return "confirm";
-         when Omnid.Control.Op_Diff       => return "diff";
-         when Omnid.Control.Op_History    => return "history";
-         when Omnid.Control.Op_Debug_Hash => return "debug_hash";
-         when Omnid.Control.Op_Secret_Ls  => return "secret_ls";
-         when Omnid.Control.Op_Secret_Rm  => return "secret_rm";
-         when Omnid.Control.Op_Secret_Set => return "secret_set";
-         when Omnid.Control.Op_Audit      => return "audit";
-         when Omnid.Control.Op_Log        => return "log";
-         when Omnid.Control.Op_Unknown    => return "unknown";
+         when BC.Op_Status     => return "status";
+         when BC.Op_Check      => return "check";
+         when BC.Op_Load       => return "load";
+         when BC.Op_Rollback   => return "rollback";
+         when BC.Op_Commit     => return "commit";
+         when BC.Op_Confirm    => return "confirm";
+         when BC.Op_Diff       => return "diff";
+         when BC.Op_History    => return "history";
+         when BC.Op_Debug_Hash => return "debug_hash";
+         when BC.Op_Secret_Ls  => return "secret_ls";
+         when BC.Op_Secret_Rm  => return "secret_rm";
+         when BC.Op_Secret_Set => return "secret_set";
+         when BC.Op_Audit      => return "audit";
+         when BC.Op_Log        => return "log";
+         when BC.Op_Unknown    => return "unknown";
       end case;
    end Wire_Op;
 
-   function Render_Op (Op : Omnid.Control.Operation) return String is
+   function Render_Op (Op : BC.Operation) return String is
    begin
-      if Op = Omnid.Control.Op_Debug_Hash then
+      if Op = BC.Op_Debug_Hash then
          return "debug-hash";
-      elsif Op = Omnid.Control.Op_Secret_Ls
-        or else Op = Omnid.Control.Op_Secret_Rm
-        or else Op = Omnid.Control.Op_Secret_Set
+      elsif Op = BC.Op_Secret_Ls
+        or else Op = BC.Op_Secret_Rm
+        or else Op = BC.Op_Secret_Set
       then
          return "secret";
       end if;
@@ -97,42 +100,6 @@ package body Omnid.Controlsrv is
       return True;
    end Raw_Write;
 
-   function Arg (Frame : String; N : Positive) return String is
-      Span : constant Omnid.Control.Field_Span :=
-        Omnid.Control.Field (Frame, N + 2);
-   begin
-      if not Span.Ok then return ""; end if;
-      return Omnid.Control.Field_Bytes (Frame, Span);
-   end Arg;
-
-   type U64_R is record
-      Ok : Boolean := False;
-      N  : Interfaces.Unsigned_64 := 0;
-   end record;
-
-   function Parse_U64 (S : String) return U64_R is
-      V : Interfaces.Unsigned_64 := 0;
-   begin
-      if S'Length = 0 then return (Ok => False, others => <>); end if;
-      if S'Length > 1 and then S (S'First) = '0' then
-         return (Ok => False, others => <>);
-      end if;
-      for C of S loop
-         if C not in '0' .. '9' then return (Ok => False, others => <>); end if;
-         declare
-            D : constant Interfaces.Unsigned_64 := Character'Pos (C) - 48;
-         begin
-            if V > (Interfaces.Unsigned_64'Last - D) / 10 then
-               return (Ok => False, others => <>);
-            end if;
-            V := V * 10 + D;
-         end;
-      end loop;
-      return (Ok => True, N => V);
-   end Parse_U64;
-
-   function Flag (S : String) return Boolean is (S = "1");
-
    procedure Call_Render
      (Req        : in out Jx.Json_Value;
       Operation  : String;
@@ -146,206 +113,73 @@ package body Omnid.Controlsrv is
       Jx.Free_Json (CR.Value);
    end Call_Render;
 
-   function Forward
-     (Frame  : String;
-      Stored : Omnid.Auth.Token) return Forward_Result
-   is
-      E : constant Omnid.Control.Evaluation :=
-        Omnid.Control.Evaluate (Frame, Stored);
-      R : Forward_Result := (Decision => E.Decision, Op => E.Op,
-                             Render => (others => <>));
+   function Forward (Q : BC.Request) return Forward_Result is
+      Op : constant BC.Operation := BC.Verb (Q);
+      R : Forward_Result := (Decision => BC.Verdict (Q), Op => Op, Render => (others => <>));
+      Quiet : Boolean := False;
    begin
-      if E.Decision = Omnid.Control.Denied then
+      if R.Decision = BC.Denied then
          R.Render.Code := 1;
-         R.Render.Stderr :=
-           +("FAILED at stage auth: missing or invalid control token"
-             & ASCII.LF);
+         R.Render.Stderr := +("FAILED at stage auth: missing or invalid control token" & ASCII.LF);
          return R;
-      elsif E.Decision = Omnid.Control.Rejected then
+      elsif R.Decision /= BC.Accepted then
          R.Render.Code := 2;
-         R.Render.Stderr := +("omnid-control: invalid request" & ASCII.LF);
+         declare
+            Detail : constant String :=
+              (if not BC.Bad_Text (Q) then "invalid request" else
+                 (case Op is when BC.Op_Load => "load content is not UTF-8",
+                             when BC.Op_Secret_Rm => "secret name is not UTF-8",
+                             when BC.Op_Secret_Set => "secret field is not UTF-8",
+                             when others => "invalid commit fields"));
+         begin
+            R.Render.Stderr := +("omnid-control: " & Detail & ASCII.LF);
+         end;
          return R;
       end if;
-
-      if E.Op = Omnid.Control.Op_Status
-        or else E.Op = Omnid.Control.Op_Check
-        or else E.Op = Omnid.Control.Op_Diff
-        or else E.Op = Omnid.Control.Op_Confirm
-        or else E.Op = Omnid.Control.Op_History
-        or else E.Op = Omnid.Control.Op_Debug_Hash
-        or else E.Op = Omnid.Control.Op_Secret_Ls
-      then
-         declare
-            Req : Jx.Json_Value := Jx.Jobjv;
-         begin
-            Jx.Set (Req, "op", Jx.Jstrv (Wire_Op (E.Op)));
-            Call_Render (Req, Render_Op (E.Op), False, R);
-         end;
-      elsif E.Op = Omnid.Control.Op_Audit then
-         declare
-            Req : Jx.Json_Value := Jx.Jobjv;
-         begin
-            Jx.Set (Req, "op", Jx.Jstrv ("audit"));
-            if Flag (Arg (Frame, 1)) then
-               Jx.Set (Req, "fix", Jx.Jboolv (True));
-            end if;
-            Call_Render (Req, "audit", Flag (Arg (Frame, 2)), R);
-         end;
-      elsif E.Op = Omnid.Control.Op_Log then
-         if Flag (Arg (Frame, 4)) then
-            R.Decision := Omnid.Control.Rejected;
-            R.Render.Code := 2;
-            R.Render.Stderr :=
-              +("omnid-control: log follow requires a streaming client"
-                & ASCII.LF);
-         else
-            declare
-               Req : Jx.Json_Value := Jx.Jobjv;
-               N   : constant U64_R := Parse_U64 (Arg (Frame, 1));
-            begin
-               if not N.Ok then
-                  R.Decision := Omnid.Control.Rejected;
-                  R.Render.Code := 2;
-                  R.Render.Stderr := +("omnid-control: invalid log count" & ASCII.LF);
-               else
-                  Jx.Set (Req, "op", Jx.Jstrv ("log"));
-                  Jx.Set (Req, "n", Jx.Jintv (N.N));
-                  Jx.Set (Req, "json", Jx.Jboolv (Flag (Arg (Frame, 2))));
-                  if Arg (Frame, 3)'Length > 0 then
-                     Jx.Set (Req, "min_sev", Jx.Jstrv (Arg (Frame, 3)));
-                  end if;
-                  Call_Render (Req, "log", False, R);
-               end if;
-            end;
-         end if;
-      elsif E.Op = Omnid.Control.Op_Commit then
-         declare
-            Req   : Jx.Json_Value := Jx.Jobjv;
-            Valid : Boolean := True;
-         begin
-            Jx.Set (Req, "op", Jx.Jstrv ("commit"));
-            if Arg (Frame, 1)'Length > 0 then
-               declare
-                  N : constant U64_R := Parse_U64 (Arg (Frame, 1));
-               begin
-                  if N.Ok then
-                     Jx.Set (Req, "confirm_secs", Jx.Jintv (N.N));
-                  else
-                     Valid := False;
-                  end if;
-               end;
-            end if;
-            if not Sys.Valid_Utf8 (Arg (Frame, 2)) then
-               Valid := False;
-            end if;
-            if Valid then
-               if Arg (Frame, 2)'Length > 0 then
-                  Jx.Set (Req, "comment", Jx.Jstrv (Arg (Frame, 2)));
-               end if;
-               Call_Render (Req, "commit", False, R);
-            else
-               Jx.Free_Json (Req);
-               R.Decision := Omnid.Control.Rejected;
-               R.Render.Code := 2;
-               R.Render.Stderr := +("omnid-control: invalid commit fields" & ASCII.LF);
-            end if;
-         end;
-      elsif E.Op = Omnid.Control.Op_Rollback then
-         declare
-            Req   : Jx.Json_Value := Jx.Jobjv;
-            Valid : Boolean := True;
-         begin
-            Jx.Set (Req, "op", Jx.Jstrv ("rollback"));
-            if Arg (Frame, 1)'Length > 0 then
-               declare
-                  N : constant U64_R := Parse_U64 (Arg (Frame, 1));
-               begin
-                  if N.Ok then
-                     Jx.Set (Req, "n", Jx.Jintv (N.N));
-                  else
-                     Valid := False;
-                  end if;
-               end;
-            end if;
-            if Valid then
-               Call_Render (Req, "rollback", False, R);
-            else
-               Jx.Free_Json (Req);
-               R.Decision := Omnid.Control.Rejected;
-               R.Render.Code := 2;
-               R.Render.Stderr := +("omnid-control: invalid rollback count" & ASCII.LF);
-            end if;
-         end;
-      elsif E.Op = Omnid.Control.Op_Secret_Rm then
-         declare
-            Req : Jx.Json_Value := Jx.Jobjv;
-         begin
-            if not Sys.Valid_Utf8 (Arg (Frame, 1)) then
-               Jx.Free_Json (Req);
-               R.Decision := Omnid.Control.Rejected;
-               R.Render.Code := 2;
-               R.Render.Stderr := +("omnid-control: secret name is not UTF-8" & ASCII.LF);
-            else
-               Jx.Set (Req, "op", Jx.Jstrv ("secret_rm"));
-               Jx.Set (Req, "name", Jx.Jstrv (Arg (Frame, 1)));
-               Call_Render (Req, "secret", False, R);
-            end if;
-         end;
-      elsif E.Op = Omnid.Control.Op_Secret_Set then
-         declare
-            Req     : Jx.Json_Value := Jx.Jobjv;
-            Content : constant String := Arg (Frame, 2);
-         begin
-            if not Sys.Valid_Utf8 (Arg (Frame, 1))
-              or else not Sys.Valid_Utf8 (Content)
-            then
-               Jx.Free_Json (Req);
-               R.Decision := Omnid.Control.Rejected;
-               R.Render.Code := 2;
-               R.Render.Stderr := +("omnid-control: secret field is not UTF-8" & ASCII.LF);
-            else
-               Jx.Set (Req, "op", Jx.Jstrv ("secret_set"));
-               Jx.Set (Req, "name", Jx.Jstrv (Arg (Frame, 1)));
-               Jx.Set (Req, "content", Jx.Jstrv (Content));
-               Call_Render (Req, "secret", False, R);
-            end if;
-         end;
-      elsif E.Op = Omnid.Control.Op_Load then
-         declare
-            Req     : Jx.Json_Value := Jx.Jobjv;
-            Content : constant String := Arg (Frame, 1);
-         begin
-            if not Sys.Valid_Utf8 (Content) then
-               Jx.Free_Json (Req);
-               R.Decision := Omnid.Control.Rejected;
-               R.Render.Code := 2;
-               R.Render.Stderr := +("omnid-control: load content is not UTF-8" & ASCII.LF);
-            else
-               Jx.Set (Req, "op", Jx.Jstrv ("load"));
-               Jx.Set (Req, "content", Jx.Jstrv (Content));
-               Call_Render (Req, "load", False, R);
-            end if;
-         end;
-      else
-         R.Decision := Omnid.Control.Rejected;
-         R.Render.Code := 2;
-         R.Render.Stderr := +("omnid-control: operation not wired" & ASCII.LF);
+      if Op = BC.Op_Log and then BC.Flag (Q, 4) then
+         R.Decision := BC.Rejected; R.Render.Code := 2;
+         R.Render.Stderr := +("omnid-control: log follow requires a streaming client" & ASCII.LF);
+         return R;
       end if;
+      declare Req : Jx.Json_Value := Jx.Jobjv; begin
+         Jx.Set (Req, "op", Jx.Jstrv (Wire_Op (Op)));
+         case Op is
+            when BC.Op_Audit =>
+               if BC.Flag (Q, 1) then Jx.Set (Req, "fix", Jx.Jboolv (True)); end if;
+               Quiet := BC.Flag (Q, 2);
+            when BC.Op_Log =>
+               Jx.Set (Req, "n", Jx.Jintv (BC.Number (Q)));
+               Jx.Set (Req, "json", Jx.Jboolv (BC.Flag (Q, 2)));
+               if BC.Arg (Q, 3)'Length > 0 then Jx.Set (Req, "min_sev", Jx.Jstrv (BC.Arg (Q, 3))); end if;
+            when BC.Op_Commit =>
+               if BC.Has_Number (Q) then Jx.Set (Req, "confirm_secs", Jx.Jintv (BC.Number (Q))); end if;
+               if BC.Arg (Q, 2)'Length > 0 then Jx.Set (Req, "comment", Jx.Jstrv (BC.Arg (Q, 2))); end if;
+            when BC.Op_Rollback =>
+               if BC.Has_Number (Q) then Jx.Set (Req, "n", Jx.Jintv (BC.Number (Q))); end if;
+            when BC.Op_Secret_Rm | BC.Op_Secret_Set =>
+               Jx.Set (Req, "name", Jx.Jstrv (BC.Arg (Q, 1)));
+               if Op = BC.Op_Secret_Set then Jx.Set (Req, "content", Jx.Jstrv (BC.Arg (Q, 2))); end if;
+            when BC.Op_Load => Jx.Set (Req, "content", Jx.Jstrv (BC.Arg (Q, 1)));
+            when BC.Op_Status | BC.Op_Check | BC.Op_Confirm | BC.Op_Diff | BC.Op_History |
+                 BC.Op_Debug_Hash | BC.Op_Secret_Ls => null;
+            when BC.Op_Unknown => raise Program_Error with "unknown admitted operation";
+         end case;
+         Call_Render (Req, Render_Op (Op), Quiet, R);
+      end;
       return R;
    end Forward;
 
    function Encode_Response (R : Forward_Result) return String is
+      package O renames Omnid.Boundary.Public_Output;
+      Outcome : constant O.Outcome := (if R.Decision = BC.Denied then O.Deny elsif R.Decision = BC.Rejected then O.Reject
+                                      elsif R.Render.Code = 0 then O.Ok else O.Error);
       Acc : US.Unbounded_String := +("OMNID/1" & ASCII.LF);
    begin
-      if R.Decision = Omnid.Control.Denied then
-         US.Append (Acc, Net_Field ("deny"));
-      elsif R.Decision = Omnid.Control.Rejected then
-         US.Append (Acc, Net_Field ("reject"));
-      elsif R.Render.Code = 0 then
-         US.Append (Acc, Net_Field ("ok"));
-      else
-         US.Append (Acc, Net_Field ("error"));
+      if not O.Valid_Frame (Outcome, R.Render.Code, Txt (R.Render.Stdout), Txt (R.Render.Stderr)) then
+         return Txt (+("OMNID/1" & ASCII.LF) & Net_Field ("error") & Net_Field (Wire_Op (R.Op)) & Net_Field ("3")
+           & Net_Field ("") & Net_Field ("omnid-control: invalid public reply" & ASCII.LF) & "END" & ASCII.LF);
       end if;
+      US.Append (Acc, Net_Field ((case Outcome is when O.Ok => "ok", when O.Error => "error", when O.Deny => "deny", when O.Reject => "reject")));
       US.Append (Acc, Net_Field (Wire_Op (R.Op)));
       US.Append (Acc, Net_Field (Img (R.Render.Code)));
       US.Append (Acc, Net_Field (Txt (R.Render.Stdout)));
@@ -354,34 +188,17 @@ package body Omnid.Controlsrv is
       return Txt (Acc);
    end Encode_Response;
 
-   function Is_Log_Follow
-     (Frame : String; Stored : Omnid.Auth.Token) return Boolean
-   is
-      E : constant Omnid.Control.Evaluation :=
-        Omnid.Control.Evaluate (Frame, Stored);
-   begin
-      return E.Decision = Omnid.Control.Accepted
-        and then E.Op = Omnid.Control.Op_Log
-        and then Flag (Arg (Frame, 4));
-   end Is_Log_Follow;
-
-   procedure Stream_Log_Follow
-     (Fd : IC.int; Frame : String; Stored : Omnid.Auth.Token)
-   is
-      N     : constant U64_R := Parse_U64 (Arg (Frame, 1));
+   procedure Stream_Log_Follow (Fd : IC.int; Q : BC.Request) is
       State : Omnid.Cli.Log_Follow_State;
-      pragma Unreferenced (Stored);
    begin
-      if not N.Ok then return; end if;
       loop
          declare
             R : Forward_Result;
          begin
-            R.Decision := Omnid.Control.Accepted;
-            R.Op := Omnid.Control.Op_Log;
+            R.Decision := BC.Accepted;
+            R.Op := BC.Op_Log;
             R.Render := Omnid.Cli.Poll_Log_Follow
-              (State, N.N, Arg (Frame, 3)'Length > 0, Arg (Frame, 3),
-               Flag (Arg (Frame, 2)));
+              (State, BC.Number (Q), BC.Arg (Q, 3)'Length > 0, BC.Arg (Q, 3), BC.Flag (Q, 2));
             exit when not Raw_Write (Fd, Encode_Response (R));
          end;
          delay 1.0;
@@ -396,7 +213,7 @@ package body Omnid.Controlsrv is
 
    type Token_Load is record
       Ok    : Boolean := False;
-      Token : Omnid.Auth.Token;
+      Token : BC.Credential;
       Err   : US.Unbounded_String;
    end record;
 
@@ -467,19 +284,17 @@ package body Omnid.Controlsrv is
       end if;
       declare
          S : constant String := Proto.Trim (Txt (Acc));
-         T : Omnid.Auth.Token;
+         T : constant BC.Credential := BC.Credential_From (S);
       begin
-         if S'Length < 16 or else S'Length > Omnid.Auth.Max_Token_Length then
+         if S'Length < 16 or else S'Length > 256 then
             return (Ok => False,
                     Err => +("auth: " & Path & " must hold 16..256 chars"),
                     others => <>);
          end if;
-         if not Sys.Valid_Utf8 (S) then
+         if not BC.Ready (T) then
             return (Ok => False, Err => +("auth: token is not UTF-8"),
                     others => <>);
          end if;
-         T.Len := S'Length;
-         T.Bytes (1 .. S'Length) := S;
          return (Ok => True, Token => T, Err => US.Null_Unbounded_String);
       end;
    end Load_Token;
@@ -503,7 +318,7 @@ package body Omnid.Controlsrv is
                return (Kind => Request_Io_Err, Data => US.Null_Unbounded_String);
             end if;
             exit when N = 0;
-            if Total + Integer (N) > Omnid.Control.Max_Frame_Length then
+            if Total + Integer (N) > BC.Max_Frame_Length then
                return (Kind => Request_Too_Big, Data => US.Null_Unbounded_String);
             end if;
             US.Append (Acc, Buf (1 .. Integer (N)));
@@ -544,8 +359,15 @@ package body Omnid.Controlsrv is
       end Release;
    end Follow_Gate;
 
+   type Request_Access is access BC.Request;
+   procedure Release_Request is new Ada.Unchecked_Deallocation (BC.Request, Request_Access);
+   type Request_Owner is new Ada.Finalization.Limited_Controlled with record Q : Request_Access; end record;
+   overriding procedure Finalize (Owner : in out Request_Owner);
+   overriding procedure Finalize (Owner : in out Request_Owner) is
+   begin Release_Request (Owner.Q); end Finalize;
+
    procedure Handle_Client
-     (Fd : IC.int; Stored : Omnid.Auth.Token)
+     (Fd : IC.int; Stored : BC.Credential)
    is
       Follow_Acquired : Boolean := False;
    begin
@@ -556,40 +378,35 @@ package body Omnid.Controlsrv is
       end if;
       Sys.Set_Socket_Timeouts (Fd, 30);
       declare
-         Req : constant Request_Result := Read_Request (Fd);
+         Req : Request_Result := Read_Request (Fd);
          R   : Forward_Result;
+         Owner : Request_Owner;
       begin
-         if Req.Kind = Request_Ok
-           and then Is_Log_Follow (Txt (Req.Data), Stored)
-         then
-            Follow_Gate.Acquire (Follow_Acquired);
-            if Follow_Acquired then
-               Stream_Log_Follow (Fd, Txt (Req.Data), Stored);
-               Follow_Gate.Release;
-               Follow_Acquired := False;
-            else
-               R.Decision := Omnid.Control.Accepted;
-               R.Op := Omnid.Control.Op_Log;
-               R.Render.Code := 1;
-               R.Render.Stderr :=
-                 +("omnid-control: too many concurrent log follows"
-                   & " (maximum 4)" & ASCII.LF);
-               if not Raw_Write (Fd, Encode_Response (R)) then null; end if;
-            end if;
+         if Req.Kind /= Request_Ok then
+            R.Decision := BC.Rejected; R.Op := BC.Op_Unknown; R.Render.Code := 2;
+            R.Render.Stderr := (if Req.Kind = Request_Too_Big
+               then +("omnid-control: request too large" & ASCII.LF)
+               else +("omnid-control: request read failed" & ASCII.LF));
+            if not Raw_Write (Fd, Encode_Response (R)) then null; end if;
          else
-            if Req.Kind /= Request_Ok then
-               R.Decision := Omnid.Control.Rejected;
-               R.Op := Omnid.Control.Op_Unknown;
-               R.Render.Code := 2;
-               if Req.Kind = Request_Too_Big then
-                  R.Render.Stderr := +("omnid-control: request too large" & ASCII.LF);
+            Owner.Q := new BC.Request (US.Length (Req.Data));
+            BC.Decode (Txt (Req.Data), Stored, Owner.Q.all);
+            Req.Data := US.Null_Unbounded_String;
+            if BC.Verdict (Owner.Q.all) = BC.Accepted and then BC.Verb (Owner.Q.all) = BC.Op_Log
+              and then BC.Flag (Owner.Q.all, 4) then
+               Follow_Gate.Acquire (Follow_Acquired);
+               if Follow_Acquired then
+                  Stream_Log_Follow (Fd, Owner.Q.all);
+                  Follow_Gate.Release; Follow_Acquired := False;
                else
-                  R.Render.Stderr := +("omnid-control: request read failed" & ASCII.LF);
+                  R.Decision := BC.Accepted; R.Op := BC.Op_Log; R.Render.Code := 1;
+                  R.Render.Stderr := +("omnid-control: too many concurrent log follows (maximum 4)" & ASCII.LF);
+                  if not Raw_Write (Fd, Encode_Response (R)) then null; end if;
                end if;
             else
-               R := Forward (Txt (Req.Data), Stored);
+               R := Forward (Owner.Q.all);
+               if not Raw_Write (Fd, Encode_Response (R)) then null; end if;
             end if;
-            if not Raw_Write (Fd, Encode_Response (R)) then null; end if;
          end if;
       end;
       Csys.C_Close (Fd);
@@ -639,13 +456,13 @@ package body Omnid.Controlsrv is
    Job_Queue : Job_Queue_T;
 
    task type Worker_Task_T is
-      entry Start (Stored : Omnid.Auth.Token);
+      entry Start (Stored : BC.Credential);
    end Worker_Task_T;
 
    task body Worker_Task_T is
-      Stored_Copy : Omnid.Auth.Token;
+      Stored_Copy : BC.Credential;
    begin
-      accept Start (Stored : Omnid.Auth.Token) do
+      accept Start (Stored : BC.Credential) do
          Stored_Copy := Stored;
       end Start;
       loop
@@ -680,7 +497,7 @@ package body Omnid.Controlsrv is
          if not Loaded.Ok then
             Ada.Text_IO.Put_Line
               (Ada.Text_IO.Standard_Error,
-               "omnid-control: REFUSING TO SERVE: " & Txt (Loaded.Err));
+               "omnid-control: REFUSING TO SERVE: " & Omnid.Cli.Display_Text (Txt (Loaded.Err)));
             Ada.Command_Line.Set_Exit_Status (1);
             return;
          end if;
@@ -690,7 +507,7 @@ package body Omnid.Controlsrv is
             if Listener < 0 then
                Ada.Text_IO.Put_Line
                  (Ada.Text_IO.Standard_Error,
-                  "omnid-control: REFUSING TO SERVE: bind " & Listen_Path
+                  "omnid-control: REFUSING TO SERVE: bind " & Omnid.Cli.Display_Text (Listen_Path)
                   & " failed (possible impersonation or stale socket)");
                Ada.Command_Line.Set_Exit_Status (1);
                return;

@@ -1,3 +1,4 @@
+with Interfaces;
 --  Omnid.Control — W5.1 bounded fixed-text control protocol.
 --
 --  A frame is OMNID/1 LF, followed by netstring fields and END LF.
@@ -22,17 +23,28 @@ package Omnid.Control with SPARK_Mode is
       Op_Secret_Rm, Op_Secret_Set, Op_Audit, Op_Log);
    type Decision_Kind is (Accepted, Denied, Rejected);
 
-   type Evaluation is record
-      Decision : Decision_Kind := Rejected;
-      Op       : Operation := Op_Unknown;
-   end record;
-
    type Field_Span is record
       Ok    : Boolean := False;
       First : Natural := 0;
       Len   : Natural := 0;
       Next  : Natural := 0;
    end record;
+
+   Max_Operation_Args : constant := 4;
+   subtype Arg_Index is Positive range 1 .. Max_Operation_Args;
+   type Span_Array is array (Arg_Index) of Field_Span;
+   type Flag_Array is array (Arg_Index) of Boolean;
+   type Evaluation is record
+      Decision : Decision_Kind := Rejected;
+      Op : Operation := Op_Unknown;
+      Args : Span_Array := (others => (others => <>));
+      Has_Number : Boolean := False;
+      Number : Interfaces.Unsigned_64 := 0;
+      Flags : Flag_Array := (others => False);
+   end record;
+   function Within (S : Field_Span; Last : Natural) return Boolean is
+     (Last <= Max_Frame_Length and then S.Ok and then S.First >= 1
+      and then S.Len <= Last and then S.First <= Last + 1 - S.Len);
 
    --  Return the Nth syntactically present netstring without assigning
    --  operation semantics.  Evaluate remains the authorization gate;
@@ -85,6 +97,7 @@ package Omnid.Control with SPARK_Mode is
             and then Frame'Last <= Max_Frame_Length
             and then Frame'Length <= Max_Frame_Length,
      Post => (if Evaluate'Result.Decision = Accepted
-              then Evaluate'Result.Op /= Op_Unknown);
+              then Evaluate'Result.Op /= Op_Unknown and then
+                (for all A of Evaluate'Result.Args => (if A.Ok then Within (A, Frame'Length))));
 
 end Omnid.Control;

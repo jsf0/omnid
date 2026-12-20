@@ -33,6 +33,12 @@ procedure W4_Bgpd_Test is
 
    Root  : constant String := Ada.Command_Line.Argument (1);
    Tmpd  : constant String := Root & "/tmpb";
+
+   function Fixture_Validator (Path, Content : String) return Bg.Run_R is
+      pragma Unreferenced (Path, Content);
+   begin return (Ok => True, Code => 0, others => <>); end Fixture_Validator;
+   function Prepare_Fixture (C : Cfg.Config_T) return Bg.Prepared is
+     (Bg.Prepare (C, Tmpd, Fixture_Validator'Access));
    Art   : constant String := Root & "/bgpd-artifact.conf";
 
    function "+"
@@ -110,7 +116,8 @@ procedure W4_Bgpd_Test is
          Err   => US.Null_Unbounded_String);
    end H_Running;
 
-   function H_Test (Path : String) return Bg.Run_R is
+   function H_Test (Path, Content : String) return Bg.Run_R is
+      pragma Unreferenced (Content);
       pragma Unreferenced (Path);
       Text : constant String :=
         US.To_String
@@ -421,20 +428,20 @@ begin
    Seed (Art, "OLD");
    Quiet_Delete (Root & "/svc-down");
    Report ("a.changed",
-     Bg.Apply (Cfg_Full (True), Cfg.Empty_Config, Art,
+     Bg.Apply (Prepare_Fixture (Cfg_Full (True)), Cfg.Empty_Config, Art,
                H_Running'Access, H_Stop'Access, H_Start'Access,
                H_Reload'Access, H_Neighbor_Reset'Access));
 
    --  a.unchanged: artifact same + running -> nothing
    Report ("a.unchanged",
-     Bg.Apply (Cfg_Full (True), Cfg.Empty_Config, Art,
+     Bg.Apply (Prepare_Fixture (Cfg_Full (True)), Cfg.Empty_Config, Art,
                H_Running'Access, H_Stop'Access, H_Start'Access,
                H_Reload'Access, H_Neighbor_Reset'Access));
 
    --  a.not_running: stopped -> start (flips the flag) -> ok
    Seed (Root & "/svc-down", "down");
    Report ("a.not_running",
-     Bg.Apply (Cfg_Full (True), Cfg.Empty_Config, Art,
+     Bg.Apply (Prepare_Fixture (Cfg_Full (True)), Cfg.Empty_Config, Art,
                H_Running'Access, H_Stop'Access, H_Start'Access,
                H_Reload'Access, H_Neighbor_Reset'Access));
 
@@ -443,7 +450,7 @@ begin
    Seed (Art, "OLD");
    Seed (Root & "/reload-fail", "x");
    Report ("a.reload_fail",
-     Bg.Apply (Cfg_Full (True), Cfg.Empty_Config, Art,
+     Bg.Apply (Prepare_Fixture (Cfg_Full (True)), Cfg.Empty_Config, Art,
                H_Running'Access, H_Stop'Access, H_Start'Access,
                H_Reload'Access, H_Neighbor_Reset'Access));
    Quiet_Delete (Root & "/reload-fail");
@@ -453,7 +460,7 @@ begin
    Seed (Art, US.To_String
      (Bg.Generate (Cfg_Md5_N (Sec & "omnid-bgpd-key")).Err));
    Report ("a.md5_rotation",
-     Bg.Apply (Cfg_Md5_N (Sec & "omnid-bgpd-key2"), Cfg.Empty_Config,
+     Bg.Apply (Prepare_Fixture (Cfg_Md5_N (Sec & "omnid-bgpd-key2")), Cfg.Empty_Config,
                Art, H_Running'Access, H_Stop'Access, H_Start'Access,
                H_Reload'Access, H_Neighbor_Reset'Access));
 
@@ -468,14 +475,14 @@ begin
       Cfg.Bgpd_Neighbor_Vector.Replace_Element
         (C.Bgpd.Neighbors, 1, N);
       Report ("a.md5_removed",
-        Bg.Apply (C, Cfg.Empty_Config, Art,
+        Bg.Apply (Prepare_Fixture (C), Cfg.Empty_Config, Art,
                   H_Running'Access, H_Stop'Access, H_Start'Access,
                   H_Reload'Access, H_Neighbor_Reset'Access));
    end;
 
    --  a.md5_form: password form replaces the key form -> reset
    Report ("a.md5_form",
-     Bg.Apply (Cfg_Md5_P (Sec & "omnid-bgpd-pass"), Cfg.Empty_Config,
+     Bg.Apply (Prepare_Fixture (Cfg_Md5_P (Sec & "omnid-bgpd-pass")), Cfg.Empty_Config,
                Art, H_Running'Access, H_Stop'Access, H_Start'Access,
                H_Reload'Access, H_Neighbor_Reset'Access));
 
@@ -484,7 +491,7 @@ begin
      (Bg.Generate (Cfg_Md5_P (Sec & "omnid-bgpd-pass")).Err));
    Seed (Root & "/reset-fail", "x");
    Report ("a.md5_reset_fail",
-     Bg.Apply (Cfg_Md5_N (Sec & "omnid-bgpd-key"), Cfg.Empty_Config,
+     Bg.Apply (Prepare_Fixture (Cfg_Md5_N (Sec & "omnid-bgpd-key")), Cfg.Empty_Config,
                Art, H_Running'Access, H_Stop'Access, H_Start'Access,
                H_Reload'Access, H_Neighbor_Reset'Access));
    Quiet_Delete (Root & "/reset-fail");
@@ -492,7 +499,7 @@ begin
    --  a.md5_reset_err: the RPC errors -> logged, not fatal
    Seed (Root & "/reset-err", "x");
    Report ("a.md5_reset_err",
-     Bg.Apply (Cfg_Md5_N (Sec & "omnid-bgpd-key2"),
+     Bg.Apply (Prepare_Fixture (Cfg_Md5_N (Sec & "omnid-bgpd-key2")),
                Cfg.Empty_Config, Art,
                H_Running'Access, H_Stop'Access, H_Start'Access,
                H_Reload'Access, H_Neighbor_Reset'Access));
@@ -500,20 +507,20 @@ begin
 
    --  a.disabled: enabled=false + running -> stop
    Report ("a.disabled",
-     Bg.Apply (Cfg_Full (False), Cfg.Empty_Config, Art,
+     Bg.Apply (Prepare_Fixture (Cfg_Full (False)), Cfg.Empty_Config, Art,
                H_Running'Access, H_Stop'Access, H_Start'Access,
                H_Reload'Access, H_Neighbor_Reset'Access));
 
    --  a.teardown: section removed, was managed, running -> stop
    Report ("a.teardown",
-     Bg.Apply (Cfg.Empty_Config, Cfg_Full (True), Art,
+     Bg.Apply (Prepare_Fixture (Cfg.Empty_Config), Cfg_Full (True), Art,
                H_Running'Access, H_Stop'Access, H_Start'Access,
                H_Reload'Access, H_Neighbor_Reset'Access));
 
    --  a.teardown_silent: not running -> nothing
    Seed (Root & "/svc-down", "down");
    Report ("a.teardown_silent",
-     Bg.Apply (Cfg.Empty_Config, Cfg_Full (True), Art,
+     Bg.Apply (Prepare_Fixture (Cfg.Empty_Config), Cfg_Full (True), Art,
                H_Running'Access, H_Stop'Access, H_Start'Access,
                H_Reload'Access, H_Neighbor_Reset'Access));
    Quiet_Delete (Root & "/svc-down");
@@ -522,7 +529,7 @@ begin
    Seed (Root & "/svc-down", "down");
    Seed (Root & "/start-fail", "x");
    Report ("a.start_fail",
-     Bg.Apply (Cfg_Full (True), Cfg.Empty_Config, Art,
+     Bg.Apply (Prepare_Fixture (Cfg_Full (True)), Cfg.Empty_Config, Art,
                H_Running'Access, H_Stop'Access, H_Start'Access,
                H_Reload'Access, H_Neighbor_Reset'Access));
    Quiet_Delete (Root & "/start-fail");
@@ -532,7 +539,7 @@ begin
    Seed (Root & "/svc-down", "down");
    Seed (Root & "/no-come-up", "x");
    Report ("a.no_come_up",
-     Bg.Apply (Cfg_Full (True), Cfg.Empty_Config, Art,
+     Bg.Apply (Prepare_Fixture (Cfg_Full (True)), Cfg.Empty_Config, Art,
                H_Running'Access, H_Stop'Access, H_Start'Access,
                H_Reload'Access, H_Neighbor_Reset'Access));
    Quiet_Delete (Root & "/no-come-up");
@@ -541,14 +548,14 @@ begin
    --  a.stop_fail
    Seed (Root & "/stop-fail", "x");
    Report ("a.stop_fail",
-     Bg.Apply (Cfg_Full (False), Cfg.Empty_Config, Art,
+     Bg.Apply (Prepare_Fixture (Cfg_Full (False)), Cfg.Empty_Config, Art,
                H_Running'Access, H_Stop'Access, H_Start'Access,
                H_Reload'Access, H_Neighbor_Reset'Access));
    Quiet_Delete (Root & "/stop-fail");
 
    --  a.md5gen_fail: generate fails before any artifact op
    Report ("a.md5gen_fail",
-     Bg.Apply (Cfg_Md5_N (Sec & "omnid-bgpd-keymiss"),
+     Bg.Apply (Prepare_Fixture (Cfg_Md5_N (Sec & "omnid-bgpd-keymiss")),
                Cfg.Empty_Config, Art,
                H_Running'Access, H_Stop'Access, H_Start'Access,
                H_Reload'Access, H_Neighbor_Reset'Access));

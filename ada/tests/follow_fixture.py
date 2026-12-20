@@ -41,12 +41,12 @@ with open(path + ".requests", "w") as log:
             response = {
                 "ok": True,
                 "pf_enabled": True,
-                "committed_sha256": "0123456789abcdef9876",
+                "committed_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
                 "committed_comment": "fixture commit",
                 "candidate_differs": False,
                 "state_matches_live": True,
                 "history_len": 2,
-                "pending": {"seconds_remaining": 42, "txn_id": "tfixture"},
+                "pending": {"seconds_remaining": 42, "txn_id": "t000000000042"},
             }
         else:
             response = {"ok": False, "stage": "fixture", "detail": "unexpected op"}

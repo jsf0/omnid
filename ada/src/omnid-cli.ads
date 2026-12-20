@@ -13,6 +13,7 @@ package Omnid.Cli is
 
    Sock : constant String := "/var/omnid/sock";
    function Socket_Path return String;
+   function Display_Text (S : String) return String;
 
    type Call_R is record
       Ok    : Boolean := False;

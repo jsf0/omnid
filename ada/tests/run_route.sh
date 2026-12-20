@@ -48,6 +48,12 @@ if diff -u "$OUT/oracle-route.txt" "$OUT/ada-route.txt" \
   rm -rf "$OROOT" "$AROOT"
   exit 0
 else
+  if python3 "$T/security_route_parity.py" "$OUT/oracle-route.txt" "$OUT/ada-route.txt"; then
+    L=$(wc -l < "$OUT/ada-route.txt" | tr -d ' ')
+    echo "PASS parity [route] ($L lines + intentional exact-destination/incomplete-observation divergences)"
+    rm -rf "$OROOT" "$AROOT"
+    exit 0
+  fi
   echo "FAIL parity [route] — see $OUT/diff-route.txt"
   head -40 "$OUT/diff-route.txt"
   exit 1

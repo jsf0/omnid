@@ -1035,7 +1035,8 @@ procedure W4_Txn_Test is
    end H_Unbound_Start;
 
    --  bgpd
-   function H_Bgpd_Test (Path : String) return Bgpd.Run_R is
+   function H_Bgpd_Test (Path, Content : String) return Bgpd.Run_R is
+      pragma Unreferenced (Content);
       pragma Unreferenced (Path);
       Code : Integer;
       Outp, Err, Rpc : US.Unbounded_String;

@@ -1,10 +1,15 @@
+with Omnid.Public_Event;
+with Omnid.Boundary.Public_Output;
+with Omnid.Boundary.Logs;
 --  Omnid.Event body — see omnid-event.ads.
 with Ada.Directories;
+with Ada.Containers;
 with Ada.Environment_Variables;
 with Ada.Exceptions;
 with Ada.Streams.Stream_IO;
 with Ada.Strings.Unbounded;
 with Interfaces;
+with Interfaces.C;
 with Omnid.Jsonx;
 with Omnid.Sys;
 
@@ -16,6 +21,7 @@ package body Omnid.Event is
    use type Interfaces.Unsigned_64;
    use type Interfaces.Unsigned_32;
    use type Interfaces.Integer_64;
+   use type Interfaces.C.long;
 
    function "+"
      (S : String) return US.Unbounded_String
@@ -363,19 +369,7 @@ package body Omnid.Event is
 
       procedure Ensure_Dir (Dir : String) is
       begin
-         if Exists (Dir) then
-            return;
-         end if;
-         --  Create_Path walks EVERY ancestor, including /var above the
-         --  child's unveiled /var/omnid tree.  Recurse only until the
-         --  first existing ancestor, then create the missing leaf chain.
-         for I in reverse Dir'First + 1 .. Dir'Last loop
-            if Dir (I) = '/' then
-               Ensure_Dir (Dir (Dir'First .. I - 1));
-               exit;
-            end if;
-         end loop;
-         Create_Directory (Dir);
+         if not Sys.Ensure_Managed_Directory (Dir) then raise Program_Error with "unsafe event-log directory"; end if;
       end Ensure_Dir;
    begin
       --  mkdir the parent (create_dir_all)
@@ -395,8 +389,7 @@ package body Omnid.Event is
          end if;
       end loop;
 
-      if Exists (Path)
-        and then Interfaces.Unsigned_64 (Size (Path)) >= Max
+      if Sys.Managed_Size (Path) >= 0 and then Interfaces.Unsigned_64 (Sys.Managed_Size (Path)) >= Max
       then
          --  events.jsonl.(keep-1) -> .keep ... .1 -> .2, then
          --  base -> .1
@@ -415,37 +408,22 @@ package body Omnid.Event is
                   --  grows the active file forever and can also lose the
                   --  audit trail during an incident.  Propagate the error;
                   --  Event.Emit reports it without failing the commit.
-                  if Exists (From) then
-                     Ada.Directories.Rename (From, To);
+                  if Sys.Managed_Size (From) >= 0 then
+                     if not Sys.Rename_Managed (From, To).Ok then raise Program_Error with "event rotation rename failed"; end if;
                   end if;
                end;
                exit when I = 1;
                I := I - 1;
             end loop;
-            if Exists (Path) then
-               Ada.Directories.Rename (Path, Path & ".1");
+            if Sys.Managed_Size (Path) >= 0 then
+               if not Sys.Rename_Managed (Path, Path & ".1").Ok then raise Program_Error with "event rotation rename failed"; end if;
             end if;
          end;
       end if;
 
-      --  create(true).append(true): write the line + LF
-      declare
-         use Ada.Streams.Stream_IO;
-         F : File_Type;
-      begin
-         if not Ada.Directories.Exists (Path) then
-            Create (F, Out_File, Path);
-         else
-            Open (F, Append_File, Path);
-         end if;
-         declare
-            S : constant Stream_Access := Stream (F);
-         begin
-            String'Write (S, Line);
-            Character'Write (S, ASCII.LF);
-         end;
-         Close (F);
-      end;
+      if not Sys.Append_Managed (Path, Line & ASCII.LF).Ok then
+         raise Program_Error with "event log append failed";
+      end if;
    end Append_Rotated_Unlocked;
 
    procedure Append_Rotated (Path : String;
@@ -607,11 +585,11 @@ package body Omnid.Event is
    ----------------------------------------------------------------
    --  emit (event.rs:102)
    ----------------------------------------------------------------
-   procedure Emit (Ev  : String;
-                   Msg : String;
-                   Data : String;
-                   S    : Sev := Info)
-   is
+   procedure Write_Event (E : Omnid.Public_Event.Event; S : Sev) is
+      package P renames Omnid.Public_Event;
+      Ev : constant String := P.Tag (E);
+      Msg : constant String := P.Message (E);
+      Data : constant String := P.Data (E);
       Line : constant String :=
         "{""data"":" & Data
         & ",""ev"":" & Omnid.Jsonx.Jstr (Ev)
@@ -648,8 +626,19 @@ package body Omnid.Event is
          if Txt (Extra)'Length > 0 then
             US.Append (SB, " " & Txt (Extra));
          end if;
-         Sys.Syslog (Syslog_Level (S), Txt (SB));
+         if Omnid.Boundary.Public_Output.Printable (Txt (SB), Omnid.Boundary.Public_Output.Field) then
+            Sys.Syslog (Syslog_Level (S), Txt (SB));
+         else
+            Sys.Syslog (Syslog_Level (S), "EV=" & Ev & " " & Msg);
+         end if;
       end;
+   end Write_Event;
+
+   procedure Emit (Ev : String; Msg : String; Data : String; S : Sev := Info) is
+      E : constant Omnid.Public_Event.Event := Omnid.Public_Event.Prepare (Ev, Msg, Data);
+   begin
+      if Omnid.Public_Event.Accepted (E) then Write_Event (E, S);
+      else Sys.Syslog (4, "omnid: invalid public event suppressed"); end if;
    end Emit;
 
    ----------------------------------------------------------------
@@ -658,139 +647,118 @@ package body Omnid.Event is
    function Tail_Unlocked
      (N : Natural; Min : Sev; Raw : Boolean) return Tail_Result
    is
-      use type Sev;
-      Rr : constant Sys.Read_Result :=
-        Sys.Read_Regfile_Capped (Log_Path, Sys.Event_Read_Cap);
-      Text : constant String :=
-        (if Rr.Kind = Sys.Read_Ok then Txt (Rr.Content) else "");
-      --  absent or non-regular (planted FIFO) reads as EMPTY
+      package L renames Omnid.Boundary.Logs;
+      package Jx renames Omnid.Jsonx;
+      package J renames Omnid.Jsonx;
+      use type L.Verdict; use type L.Read_Status;
+      use type Jx.Json_Kind;
+      use type Ada.Containers.Count_Type;
+      Rr : constant Sys.Read_Result := Sys.Read_Regfile_Capped (Log_Path, Sys.Event_Read_Cap);
+      Read_State : constant L.Read_Status :=
+        (if Rr.Kind = Sys.Read_Absent then L.Absent elsif Rr.Kind = Sys.Read_Ok then L.Available else L.Unreadable);
+      Wanted : constant Natural := Natural'Min (N, 4096);
+      Lines_A : array (1 .. 4096) of US.Unbounded_String;
+      Stored : Natural := 0;
+      Minimum : constant L.Severity :=
+        (case Min is when Debug => L.Debug, when Info => L.Info, when Note => L.Note,
+         when Warn => L.Warn, when Err => L.Error, when Crit => L.Crit);
+      function Get_String (V : Jx.Json_Value; Name : String) return US.Unbounded_String is
+         C : constant Jx.Json_Object_Maps.Cursor := V.O.Find (Name);
+         use type Jx.Json_Object_Maps.Cursor;
+      begin
+         if C = Jx.Json_Object_Maps.No_Element or else Jx.Json_Object_Maps.Element (C).Kind /= Jx.J_Str then
+            return US.Null_Unbounded_String;
+         end if;
+         return Jx.Json_Object_Maps.Element (C).S;
+      end Get_String;
+      function Exact_Object (V : Jx.Json_Value) return Boolean is
+         use type Jx.Json_Kind;
+         use type Jx.Json_Object_Maps.Cursor;
+      begin
+         if V.Kind /= J.J_Obj or else V.O.Length /= 5 then return False; end if;
+         for It in V.O.Iterate loop
+            declare
+               Name : constant String := Jx.Json_Object_Maps.Key (It);
+               Value : constant Jx.Json_Ref := Jx.Json_Object_Maps.Element (It);
+            begin
+               if Name not in "data" | "ev" | "msg" | "sev" | "ts" then return False; end if;
+               if Name = "data" then
+                  if Value.Kind /= J.J_Obj then return False; end if;
+               elsif Value.Kind /= J.J_Str then return False; end if;
+            end;
+         end loop;
+         return True;
+      end Exact_Object;
    begin
-      if N = 0 then
-         return (Ok => True, Err => US.Null_Unbounded_String,
-                 Lines => US.Null_Unbounded_String);
+      if L.File_Policy (Read_State) = L.Empty then return (True, US.Null_Unbounded_String, US.Null_Unbounded_String); end if;
+      if L.File_Policy (Read_State) = L.Unreadable then
+         return (False, +"event log unreadable or not a bounded regular UTF-8 file", US.Null_Unbounded_String);
       end if;
-      if Rr.Kind /= Sys.Read_Ok then
-         return (Ok => True, Err => US.Null_Unbounded_String,
-                 Lines => US.Null_Unbounded_String);
-      end if;
-      --  collect the lines (the .lines() idiom), then walk in
-      --  REVERSE, pushing qualifying ones, stopping at N; the
-      --  final output is reversed to oldest..newest
       declare
-         Max_Lines_C : constant := 4096;
-         Count : Natural := 0;
-         Stored : Natural := 0;
-         --  Ring of the newest retained lines.  Slot is derived from the
-         --  absolute sequence number, so Count may exceed the ring.
-         Lines_A : array (1 .. Max_Lines_C) of US.Unbounded_String;
-         Pos : Integer := Text'First;
-         Out_Lines : array (1 .. Max_Lines_C)
-           of US.Unbounded_String;
-         Out_N : Natural := 0;
-         Wanted : constant Natural :=
-           (if N < Max_Lines_C then N else Max_Lines_C);
+         Text : constant String := Txt (Rr.Content);
+         Pos : Natural := Text'First;
+         Record_Number : Natural := 0;
       begin
          while Pos <= Text'Last loop
             declare
-               Endl : Integer := Pos;
+               Endl : Natural := Pos;
             begin
-               while Endl <= Text'Last
-                 and then Text (Endl) /= ASCII.LF
-               loop
-                  Endl := Endl + 1;
-               end loop;
+               while Endl <= Text'Last and then Text (Endl) /= ASCII.LF loop Endl := Endl + 1; end loop;
                declare
-                  Raw_L : constant String :=
-                    Text (Pos .. Endl - 1);
-                  Core : constant String :=
-                    (if Raw_L'Length > 0
-                       and then Raw_L (Raw_L'Last) = ASCII.CR
-                     then Raw_L (Raw_L'First .. Raw_L'Last - 1)
-                     else Raw_L);
+                  Line : constant String := Trim_Ws (Text (Pos .. Endl - 1));
                begin
-                  Count := Count + 1;
-                  Lines_A ((Count - 1) mod Max_Lines_C + 1) := +Core;
+                  if Line'Length /= 0 then
+                     Record_Number := Record_Number + 1;
+                     declare
+                        P : Jx.Parse_Result := Jx.Parse_Ok (Line);
+                     begin
+                        if not P.Ok or else not Exact_Object (P.Value) then
+                           Jx.Free_Json (P.Value);
+                           return (False, +("event log record" & Natural'Image (Record_Number) & " has an invalid schema"), US.Null_Unbounded_String);
+                        end if;
+                        declare
+                           Tag : constant String := Txt (Get_String (P.Value, "ev"));
+                           Msg : constant String := Txt (Get_String (P.Value, "msg"));
+                           Sev : constant String := Txt (Get_String (P.Value, "sev"));
+                           Ts : constant String := Txt (Get_String (P.Value, "ts"));
+                           Data_Text : constant String := Jx.To_Compact (P.Value.O.Element ("data").all);
+                           Admitted : constant L.Verdict := L.Admit
+                             (P.Ok and then Exact_Object (P.Value), Omnid.Public_Event.Acceptable_Data (Data_Text), Tag, Msg, Sev, Ts);
+                        begin
+                           if Admitted /= L.Accepted then
+                              Jx.Free_Json (P.Value);
+                              return (False, +("event log record" & Natural'Image (Record_Number) & " failed public-data admission"), US.Null_Unbounded_String);
+                           end if;
+                           if L.Passes (Sev, Minimum) and then Wanted > 0 then
+                              declare Out_Line : US.Unbounded_String; begin
+                                 if Raw then Out_Line := +Line;
+                                 else
+                                    Out_Line := +Ts & " " & Pad5 (Sev) & " " & Tag & " " & Msg;
+                                    declare Compact : constant String := Txt (Compact_Data (Data_Text)); begin
+                                       if Compact'Length > 0 then US.Append (Out_Line, " " & Compact); end if;
+                                    end;
+                                 end if;
+                                 if Stored = 4096 then
+                                    for K in 1 .. 4095 loop Lines_A (K) := Lines_A (K + 1); end loop;
+                                    Stored := 4095;
+                                 end if;
+                                 Stored := Stored + 1; Lines_A (Stored) := Out_Line;
+                              end;
+                           end if;
+                        end;
+                        Jx.Free_Json (P.Value);
+                     end;
+                  end if;
                end;
                Pos := Endl + 1;
             end;
          end loop;
-
-         Stored := (if Count < Max_Lines_C then Count else Max_Lines_C);
-         for K in 1 .. Stored loop
-            declare
-               Seq : constant Natural := Count - K + 1;
-               Slot : constant Positive := (Seq - 1) mod Max_Lines_C + 1;
-               L : constant String := Txt (Lines_A (Slot));
-               Trimmed : constant String := Trim_Ws (L);
-            begin
-               if Trimmed'Length = 0 then
-                  goto Continue;
-               end if;
-               --  serde_json::from_str: only {...}-shaped
-               --  lines count (torn tails skip)
-               if Trimmed'Length < 2
-                 or else Trimmed (Trimmed'First) /= '{'
-                 or else Trimmed (Trimmed'Last) /= '}'
-               then
-                  goto Continue;
-               end if;
-               declare
-                  Sev_S : constant US.Unbounded_String :=
-                    Top_Field (Trimmed, "sev");
-                  Sv : constant Sev :=
-                    From_Name (Txt (Sev_S));
-               begin
-                  if Sv < Min then
-                     goto Continue;
-                  end if;
-                  if Raw then
-                     Out_N := Out_N + 1;
-                     Out_Lines (Out_N) := +Trimmed;
-                  else
-                     declare
-                        Ts : constant US.Unbounded_String :=
-                          Top_Field (Trimmed, "ts");
-                        Ev : constant US.Unbounded_String :=
-                          Top_Field (Trimmed, "ev");
-                        Msg : constant US.Unbounded_String :=
-                          Top_Field (Trimmed, "msg");
-                        Data_Raw : constant US.Unbounded_String :=
-                          Top_Field_Obj (Trimmed, "data");
-                        Extra : constant US.Unbounded_String :=
-                          Compact_Data (Txt (Data_Raw));
-                        S : US.Unbounded_String :=
-                          +Txt (Ts) & " "
-                          & Pad5 (Txt (Top_Field (Trimmed, "sev")))
-                          & " " & Txt (Ev) & " " & Txt (Msg);
-                     begin
-                        if Txt (Extra)'Length > 0 then
-                           US.Append (S, " " & Txt (Extra));
-                        end if;
-                        Out_N := Out_N + 1;
-                        Out_Lines (Out_N) := S;
-                     end;
-                  end if;
-                  exit when Out_N >= Wanted;
-               end;
-            end;
-            <<Continue>>
-            null;
+      end;
+      declare Result_Text : US.Unbounded_String; begin
+         for K in Natural'Max (1, Stored - Wanted + 1) .. Stored loop
+            US.Append (Result_Text, Txt (Lines_A (K)) & ASCII.LF);
          end loop;
-
-         --  reverse to oldest..newest
-         declare
-            Acc : US.Unbounded_String :=
-              US.Null_Unbounded_String;
-         begin
-            for K in reverse 1 .. Out_N loop
-               if K /= Out_N then
-                  US.Append (Acc, ASCII.LF);
-               end if;
-               US.Append (Acc, Txt (Out_Lines (K)));
-            end loop;
-            return (Ok => True, Err => US.Null_Unbounded_String,
-                    Lines => Acc);
-         end;
+         return (True, US.Null_Unbounded_String, Result_Text);
       end;
    end Tail_Unlocked;
 

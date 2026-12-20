@@ -12,7 +12,7 @@ class GateTest(unittest.TestCase):
         gate = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(gate)
         core = {"omnid.net", "omnid.history", "omnid.boundary.ifconfig"}
-        self.assertFalse(gate.forbidden("omnid.privsep", "omnid.net", core))
+        self.assertTrue(gate.forbidden("omnid.privsep", "omnid.net", core))
         self.assertTrue(gate.forbidden("omnid.cli", "omnid.net", core))
         self.assertTrue(gate.forbidden("omnid.net", "omnid.sys", core))
         self.assertTrue(gate.forbidden("omnid.boundary.ifconfig", "omnid.csys", core))

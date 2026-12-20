@@ -1,3 +1,4 @@
+with Omnid.Boundary.Fields;
 --  Omnid.Iked body — the verbatim transcription of
 --  src/adapters/iked.rs (v0.12.0) + model.rs's resolve_iked_psk.
 with Ada.Strings.Unbounded;
@@ -5,9 +6,9 @@ with Ada.Containers;
 with Omnid.Cfg;
 with Omnid.Jsonx;
 with Omnid.Sys;
-with Omnid.Valid;
 
 package body Omnid.Iked is
+   package BF renames Omnid.Boundary.Fields;
 
    package Sv  renames Cfg.Str_Vector;
    package Pv  renames Cfg.Policy_Vector;
@@ -135,13 +136,7 @@ package body Omnid.Iked is
    end First_Token;
 
    --  rebase to the 1-based core domain (the W4.2 idiom)
-   Max_Core_Input : constant := Omnid.Valid.Max_Input;
 
-   function Core_Msg (S : String) return String is
-      Msg : constant String (1 .. S'Length) := S;
-   begin
-      return Msg;
-   end Core_Msg;
 
    ----------------------------------------------------------------
    --  resolve_iked_psk (model.rs:818) — IN THE BODY: the path
@@ -153,15 +148,10 @@ package body Omnid.Iked is
    Secrets_Dir : constant String := "/var/omnid/secrets";
 
    function Resolve_Iked_Psk (F : String) return Str_Result is
-      Path_Ok : Boolean;
+      Path_Check : constant BF.Admission := BF.Admit (BF.Secret_Path, F);
    begin
       --  the fence: the proved core owns the decision
-      if F'Length <= Max_Core_Input then
-         Path_Ok := Omnid.Valid.Valid_Secret_Path (Core_Msg (F));
-      else
-         Path_Ok := False;
-      end if;
-      if not Path_Ok then
+      if not BF.Accepted (Path_Check) then
          --  render the reference error (valid_secret_path_rust):
          --  prefix, then name; the arms are disjoint
          if F'Length < Secrets_Dir'Length + 1
@@ -198,7 +188,7 @@ package body Omnid.Iked is
       end if;
       --  read_secret_file (model.rs:999): the guarded read
       declare
-         R : constant Sys.Read_Result := Sys.Read_Regfile_Capped (F, Sys.Secret_Read_Cap);
+         R : constant Sys.Read_Result := Sys.Read_Regfile_Capped (BF.Bytes (Path_Check), Sys.Secret_Read_Cap);
       begin
          if R.Kind = Sys.Read_Absent then
             return Err ("secret file " & F
@@ -386,42 +376,28 @@ package body Omnid.Iked is
    ----------------------------------------------------------------
    --  validate (iked.rs:173): `iked -n` over the artifact text
    ----------------------------------------------------------------
+   function Validate_Text
+     (Present : Boolean; Text : String; Test : access function (Text : String) return Run_R) return Str_Result is
+   begin
+      if not Present then return (Ok => True, Err => US.Null_Unbounded_String); end if;
+      declare R : constant Run_R := Test (Text); begin
+         if not R.Ok then return Err (US.To_String (R.Rpc)); end if;
+         if R.Code = 0 then return (Ok => True, Err => US.Null_Unbounded_String); end if;
+         declare Detail : US.Unbounded_String := +Trim_Ws (US.To_String (R.Err)); begin
+            if US.Length (Detail) = 0 then Detail := +Trim_Ws (US.To_String (R.Outp)); end if;
+            return Err ("iked -n rejected the config: " & US.To_String (Detail));
+         end;
+      end;
+   end Validate_Text;
+
    function Validate
      (C    : Cfg.Config_T;
-      Test : access function (Text : String) return Run_R)
-     return Str_Result
-   is
+      Test : access function (Text : String) return Run_R) return Str_Result is
    begin
-      if not C.Iked.Present then
-         return (Ok => True, Err => US.Null_Unbounded_String);
-      end if;
-      declare
-         G : constant Str_Result := Generate (C);
-      begin
-         if not G.Ok then
-            return G;
-         end if;
-         declare
-            R : constant Run_R :=
-              Test (US.To_String (G.Err));
-         begin
-            if not R.Ok then
-               return Err (US.To_String (R.Rpc));
-            end if;
-            if R.Code = 0 then
-               return (Ok => True, Err => US.Null_Unbounded_String);
-            end if;
-            declare
-               Detail : US.Unbounded_String :=
-                 +Trim_Ws (US.To_String (R.Err));
-            begin
-               if US.Length (Detail) = 0 then
-                  Detail := +Trim_Ws (US.To_String (R.Outp));
-               end if;
-               return Err ("iked -n rejected the config: "
-                 & US.To_String (Detail));
-            end;
-         end;
+      if not C.Iked.Present then return (Ok => True, Err => US.Null_Unbounded_String); end if;
+      declare G : constant Str_Result := Generate (C); begin
+         if not G.Ok then return G; end if;
+         return Validate_Text (True, US.To_String (G.Err), Test);
       end;
    end Validate;
 
@@ -502,7 +478,8 @@ package body Omnid.Iked is
       Deploy        : access function (Text : String) return Run_R;
       Stop          : access function return Run_R;
       Start         : access function return Run_R;
-      Reload        : access function return Run_R) return Str_Result
+      Reload        : access function return Run_R;
+      Artifact       : access constant US.Unbounded_String := null) return Str_Result
    is
       pragma Unreferenced (Boot_Artifact);
       Was_Managed : constant Boolean := Old.Iked.Present;
@@ -532,7 +509,7 @@ package body Omnid.Iked is
       end if;
       --  Some(i): write the artifact, converge the service
       declare
-         G : constant Str_Result := Generate (C);
+         G : constant Str_Result := (if Artifact /= null then (Ok => True, Err => Artifact.all) else Generate (C));
       begin
          if not G.Ok then
             return G;
@@ -614,7 +591,8 @@ package body Omnid.Iked is
      (C             : Cfg.Config_T;
       Boot_Artifact : String;
       Running       : access function return Bool_R;
-      Show          : access function return Show_R)
+      Show          : access function return Show_R;
+      Artifact       : access constant US.Unbounded_String := null)
      return Str_Result
    is
       pragma Unreferenced (Boot_Artifact);
@@ -638,7 +616,7 @@ package body Omnid.Iked is
          end if;
       end;
       declare
-         Want : constant Str_Result := Generate (C);
+         Want : constant Str_Result := (if Artifact /= null then (Ok => True, Err => Artifact.all) else Generate (C));
       begin
          if not Want.Ok then
             return Want;
@@ -665,39 +643,26 @@ package body Omnid.Iked is
    ----------------------------------------------------------------
    --  state_line (iked.rs:304)
    ----------------------------------------------------------------
+   function Observe
+     (Boot_Artifact : String;
+      Running       : access function return Bool_R;
+      Show          : access function return Show_R)
+     return Omnid.Service_Evidence.Result is
+      R : constant Bool_R := Running.all;
+      pragma Unreferenced (Boot_Artifact);
+      S : constant Show_R := Show.all;
+      F : constant Sys.Read_Result := ((if not S.Ok then Sys.Read_Io_Err elsif S.Present then Sys.Read_Ok else Sys.Read_Absent), S.Content);
+   begin
+      return Service_Evidence.Line ("iked=running:", R.Ok, R.Value, F);
+   end Observe;
+
    function State_Line
      (Boot_Artifact : String;
       Running       : access function return Bool_R;
       Show          : access function return Show_R)
-     return String
-   is
-      pragma Unreferenced (Boot_Artifact);
-      R : constant Bool_R := Running.all;
-      Is_Running : constant Boolean := (R.Ok and then R.Value);
-      Artifact   : US.Unbounded_String;
-   begin
-      declare
-         S : constant Show_R := Show.all;
-      begin
-         if S.Ok and then S.Present then
-            declare
-               H : constant Sys.Hash_Result :=
-                 Sys.Sha256_Hex (US.To_String (S.Content));
-            begin
-               if H.Ok then
-                  Artifact := +H.Hex;
-               else
-                  Artifact := +"<none>";
-               end if;
-            end;
-         else
-            Artifact := +"<none>";
-         end if;
-      end;
-      return "iked=running:"
-        & (if Is_Running then "true" else "false")
-        & ",artifact:" & US.To_String (Artifact);
-   end State_Line;
+     return String is
+      R : constant Service_Evidence.Result := Observe (Boot_Artifact, Running, Show);
+   begin return (if R.Ok then US.To_String (R.Text) else "<unknown>"); end State_Line;
 
    ----------------------------------------------------------------
    --  drift (iked.rs:316)

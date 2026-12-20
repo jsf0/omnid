@@ -1,8 +1,8 @@
 with Interfaces;
-with Omnid.Abi;
+with Omnid.Boundary.Abi;
 
 package body Omnid.Abiio is
-   package Abi renames Omnid.Abi;
+   package Abi renames Omnid.Boundary.Abi;
    package Csys renames Omnid.Csys;
    use type IC.int;
    use type IC.long;

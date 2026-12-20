@@ -2,8 +2,11 @@
 --  src/adapters/sysctl.rs (v1.0.4 bd1694b).
 with Ada.Strings.Unbounded;
 with Omnid.Cfg;
+with Omnid.Artifact_Read;
 
 package body Omnid.Sysctl is
+   use type Omnid.Artifact_Read.Comparison;
+   use type Omnid.Artifact_Read.Status;
 
    package Cfg  renames Omnid.Cfg;
    package Maps renames Cfg.Knob_Maps;
@@ -302,12 +305,11 @@ package body Omnid.Sysctl is
       end;
       declare
          Want_Text : constant String := Generate (C);
-         Have_Text : constant US.Unbounded_String :=
-           Sys.Read_File_Or_Default (Boot_Artifact);
+         Have : constant Omnid.Artifact_Read.Comparison := Omnid.Artifact_Read.Compare (Boot_Artifact, Want_Text);
       begin
-         if +Want_Text /= Have_Text then
-            return Err ("verify sysctl: installed artifact "
-              & "differs from the committed config");
+         if Have = Omnid.Artifact_Read.Unknown then return Err ("verify sysctl: installed artifact is unreadable"); end if;
+         if Have = Omnid.Artifact_Read.Differs then
+            return Err ("verify sysctl: installed artifact differs from the committed config");
          end if;
       end;
       return (Ok => True, Err => US.Null_Unbounded_String);
@@ -321,12 +323,14 @@ package body Omnid.Sysctl is
       Show          : access function (Name : String) return Show_R)
      return Str_Result
    is
-      Text  : constant String :=
-        US.To_String (Sys.Read_File_Or_Default (Boot_Artifact));
+      use type Sys.Read_Kind;
+      Source : constant Sys.Read_Result := Sys.Read_Regfile_Capped (Boot_Artifact, Sys.Artifact_Read_Cap);
+      Text : constant String := US.To_String (Source.Content);
       Parts : US.Unbounded_String;
       First : Boolean := True;
       Pos   : Positive := Text'First;
    begin
+      if Source.Kind not in Sys.Read_Ok | Sys.Read_Absent then return Err ("cannot observe sysctl artifact"); end if;
       --  iterate .lines() over the artifact
       while Pos <= Text'Last + 1 loop
          declare
@@ -351,7 +355,7 @@ package body Omnid.Sysctl is
                         V    : US.Unbounded_String;
                      begin
                         if not R.Ok then
-                           V := +"<unmanaged>";
+                           return Err ("cannot observe sysctl " & Name);
                         elsif not R.Found then
                            V := +"<missing>";
                         else
@@ -424,10 +428,11 @@ package body Omnid.Sysctl is
       if not C.Sysctl.Is_Empty then
          declare
             Want_Text : constant String := Generate (C);
-            Have_Text : constant US.Unbounded_String :=
-              Sys.Read_File_Or_Default (Boot_Artifact);
+            Have : constant Omnid.Artifact_Read.Comparison := Omnid.Artifact_Read.Compare (Boot_Artifact, Want_Text);
          begin
-            if +Want_Text /= Have_Text then
+            if Have = Omnid.Artifact_Read.Unknown then
+               Emit ("{" & Jstr ("artifact") & ":" & Jstr (Artifact_Name) & "," & Jstr ("observation") & ":" & Jstr ("unreadable") & "}");
+            elsif Have = Omnid.Artifact_Read.Differs then
                --  json!({"artifact": ARTIFACT_NAME,
                --  "mismatch": true}) -> artifact,mismatch
                Emit ("{" & Jstr ("artifact") & ":"

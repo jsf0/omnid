@@ -41,6 +41,7 @@ package Omnid.Csys is
    O_Trunc     : constant Open_Flags_T := 16#400#;    --  0x0400
    O_Nonblock  : constant Open_Flags_T := 16#4#;     --  0x0004
    O_Nofollow  : constant Open_Flags_T := 16#100#;   --  0x0100
+   O_Append    : constant Open_Flags_T := 16#8#;     --  0x0008
 
    F_Setfd     : constant IC.int := 2;
    Fd_Cloexec  : constant IC.int := 1;
@@ -280,6 +281,19 @@ package Omnid.Csys is
    procedure C_Close (Fd : IC.int)
    with Import, Convention => C, External_Name => "close";
 
+   function C_Renameat (Old_Fd : IC.int; Old_Path : IC.char_array;
+     New_Fd : IC.int; New_Path : IC.char_array) return IC.int
+   with Import, Convention => C, External_Name => "renameat";
+   function C_Unlinkat (Dir_Fd : IC.int; Path : IC.char_array; Flags : IC.int) return IC.int
+   with Import, Convention => C, External_Name => "unlinkat";
+   function C_Mkdirat (Dir_Fd : IC.int; Path : IC.char_array; Mode : IC.int) return IC.int
+   with Import, Convention => C, External_Name => "mkdirat";
+   function C_Getdents (Fd : IC.int; Buf : System.Address; Nbyte : IC.size_t) return IC.long
+   with Import, Convention => C, External_Name => "getdents";
+   function C_Lseek (Fd : IC.int; Offset : IC.long; Whence : IC.int) return IC.long
+   with Import, Convention => C, External_Name => "lseek";
+   function C_Geteuid return IC.unsigned
+   with Import, Convention => C, External_Name => "geteuid";
    function C_Fsync (Fd : IC.int) return IC.int
    with Import, Convention => C, External_Name => "fsync";
 

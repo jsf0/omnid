@@ -46,6 +46,8 @@ package Omnid.Registry is
    package US  renames Ada.Strings.Unbounded;
    package Cfg renames Omnid.Cfg;
 
+   type Prepared_Set is private;
+
    type Str_Result is record
       Ok  : Boolean;
       Err : US.Unbounded_String;
@@ -146,7 +148,7 @@ package Omnid.Registry is
       Unbound_File_Delete : access function (Name : String)
                                            return Unbound.Run_R;
       --  bgpd
-      Bgpd_Test    : access function (Path : String) return Bgpd.Run_R;
+      Bgpd_Test    : access function (Path, Content : String) return Bgpd.Run_R;
       Bgpd_Running : access function return Bgpd.Bool_R;
       Bgpd_Stop    : access function return Bgpd.Run_R;
       Bgpd_Start   : access function return Bgpd.Run_R;
@@ -184,6 +186,14 @@ package Omnid.Registry is
       Txn_Id : String;
       Paths  : Store_Paths_T;
       Ops    : Ops_Bundle) return Str_Result;
+   function Apply
+     (C      : Cfg.Config_T;
+      Old    : Cfg.Config_T;
+      Txn_Id : String;
+      Paths  : Store_Paths_T;
+      Ops    : Ops_Bundle;
+      Bgp : Bgpd.Prepared;
+      Native : access constant Prepared_Set := null) return Str_Result;
 
    ----------------------------------------------------------------
    --  prune_txn_archives (mod.rs:66) — the audit-M10 sweep
@@ -198,6 +208,30 @@ package Omnid.Registry is
      (C       : Cfg.Config_T;
       Tmp_Dir : String;
       Ops     : Ops_Bundle) return Str_Result;
+   function Validate
+     (C       : Cfg.Config_T;
+      Tmp_Dir : String;
+      Ops     : Ops_Bundle;
+      Bgp : out Bgpd.Prepared) return Str_Result;
+   function Validate_Prepared
+     (C       : Cfg.Config_T;
+      Txn_Id  : String;
+      Tmp_Dir : String;
+      Ops     : Ops_Bundle;
+      Native  : out Prepared_Set) return Str_Result;
+   function Apply_Prepared
+     (C      : Cfg.Config_T;
+      Old    : Cfg.Config_T;
+      Txn_Id : String;
+      Paths  : Store_Paths_T;
+      Ops    : Ops_Bundle;
+      Native : access constant Prepared_Set) return Str_Result;
+   function Verify_Prepared
+     (C      : Cfg.Config_T;
+      Txn_Id : String;
+      Paths  : Store_Paths_T;
+      Ops    : Ops_Bundle;
+      Native : access constant Prepared_Set) return Str_Result;
 
    ----------------------------------------------------------------
    --  verify (mod.rs:107)
@@ -206,7 +240,9 @@ package Omnid.Registry is
      (C      : Cfg.Config_T;
       Txn_Id : String;
       Paths  : Store_Paths_T;
-      Ops    : Ops_Bundle) return Str_Result;
+      Ops    : Ops_Bundle;
+      Bgp : access constant Bgpd.Prepared := null;
+      Native : access constant Prepared_Set := null) return Str_Result;
 
    ----------------------------------------------------------------
    --  universe (mod.rs:128)
@@ -265,4 +301,11 @@ package Omnid.Registry is
       Paths : Store_Paths_T;
       Ops   : Ops_Bundle) return String;
 
+private
+   type Prepared_Set is record
+      Valid : Boolean := False;
+      Identity, Txn_Id : US.Unbounded_String;
+      Bgp_Snapshot : Bgpd.Prepared;
+      Pf_Text, Dhcpd_Text, Unbound_Text, Iked_Text : US.Unbounded_String;
+   end record;
 end Omnid.Registry;

@@ -5,8 +5,11 @@ with Ada.Strings.Unbounded;
 with Ada.Containers;
 with Omnid.Cfg;
 with Omnid.Sys;
+with Omnid.Artifact_Read;
 
 package body Omnid.Resolver is
+   use type Omnid.Artifact_Read.Comparison;
+   use type Omnid.Artifact_Read.Status;
 
    package Maps renames Cfg.Iface_Maps;
 
@@ -491,11 +494,11 @@ package body Omnid.Resolver is
       --  exists; otherwise the installer seed stays)
       if Dhcp_Iface_Count (C) > 0 then
          declare
-            Text    : constant String := Generate_Dhcpleased (C);
-            Current : constant US.Unbounded_String :=
-              Sys.Read_File_Or_Default (Dhcpleased_Artifact);
+            Text : constant String := Generate_Dhcpleased (C);
+            Current : constant Omnid.Artifact_Read.Result := Omnid.Artifact_Read.Read (Dhcpleased_Artifact);
          begin
-            if Current /= +Text then
+            if Current.State = Omnid.Artifact_Read.Unreadable then return Err ("apply resolver: dhcpleased artifact is unreadable"); end if;
+            if Current.Text /= +Text then
                declare
                   W : constant Sys.Op_Status :=
                     Sys.Atomic_Write (Dhcpleased_Artifact,
@@ -632,12 +635,11 @@ package body Omnid.Resolver is
          end;
          declare
             Want : constant String := Generate_Dhcpleased (C);
-            Have : constant US.Unbounded_String :=
-              Sys.Read_File_Or_Default (Dhcpleased_Artifact);
+            Have : constant Omnid.Artifact_Read.Comparison := Omnid.Artifact_Read.Compare (Dhcpleased_Artifact, Want);
          begin
-            if +Want /= Have then
-               return Err ("verify resolver: dhcpleased.conf "
-                 & "artifact differs from the committed config");
+            if Have = Omnid.Artifact_Read.Unknown then return Err ("verify resolver: dhcpleased artifact is unreadable"); end if;
+            if Have = Omnid.Artifact_Read.Differs then
+               return Err ("verify resolver: dhcpleased.conf artifact differs from the committed config");
             end if;
          end;
       end if;
@@ -665,38 +667,22 @@ package body Omnid.Resolver is
    ----------------------------------------------------------------
    --  state_line (the v0.13.1 artifact-hash form)
    ----------------------------------------------------------------
+   function Observe
+     (Resolv_Artifact : String;
+      Running         : access function return Bool_R)
+     return Omnid.Service_Evidence.Result is
+      R : constant Bool_R := Running.all;
+      F : constant Sys.Read_Result := Sys.Read_Regfile_Capped (Resolv_Artifact, Sys.Resolver_Read_Cap);
+   begin
+      return Service_Evidence.Line ("resolver=dhcpleased:", R.Ok, R.Value, F);
+   end Observe;
+
    function State_Line
      (Resolv_Artifact : String;
       Running         : access function return Bool_R)
-     return String
-   is
-      R : constant Bool_R := Running.all;
-      Running_S : constant String :=
-        (if R.Ok and then R.Value then "true" else "false");
-      Artifact : US.Unbounded_String;
-   begin
-      declare
-         F : constant Sys.Read_Result :=
-           Sys.Read_Regfile_Capped (Resolv_Artifact, Sys.Resolver_Read_Cap);
-      begin
-         if F.Kind = Sys.Read_Ok then
-            declare
-               H : constant Sys.Hash_Result :=
-                 Sys.Sha256_Hex (US.To_String (F.Content));
-            begin
-               if H.Ok then
-                  Artifact := +H.Hex;
-               else
-                  Artifact := +"<none>";
-               end if;
-            end;
-         else
-            Artifact := +"<none>";
-         end if;
-      end;
-      return "resolver=dhcpleased:" & Running_S
-        & ",artifact:" & US.To_String (Artifact);
-   end State_Line;
+     return String is
+      R : constant Service_Evidence.Result := Observe (Resolv_Artifact, Running);
+   begin return (if R.Ok then US.To_String (R.Text) else "<unknown>"); end State_Line;
 
    ----------------------------------------------------------------
    --  drift
@@ -736,10 +722,11 @@ package body Omnid.Resolver is
          end;
          declare
             Want : constant String := Generate_Dhcpleased (C);
-            Have : constant US.Unbounded_String :=
-              Sys.Read_File_Or_Default (Dhcpleased_Artifact);
+            Have : constant Omnid.Artifact_Read.Comparison := Omnid.Artifact_Read.Compare (Dhcpleased_Artifact, Want);
          begin
-            if +Want /= Have then
+            if Have = Omnid.Artifact_Read.Unknown then
+               Emit ("{" & Jstr ("artifact") & ":" & Jstr (Dhcpleased_Artifact_Name) & "," & Jstr ("observation") & ":" & Jstr ("unreadable") & "}");
+            elsif Have = Omnid.Artifact_Read.Differs then
                Emit ("{" & Jstr ("artifact") & ":"
                       & Jstr (Dhcpleased_Artifact_Name) & ","
                       & Jstr ("mismatch") & ":true}");

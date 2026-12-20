@@ -1,14 +1,13 @@
+with Omnid.Boundary.Fields;
 with Ada.Strings.Unbounded;
 with Interfaces;
 with Omnid.Jsonx;
-with Omnid.Model;
-with Omnid.Net;
 with Omnid.Privsep;
 with Omnid.Sys;
-with Omnid.Valid;
 with Omnid.Wgcrypt;
 
 package body Omnid.Cfg is
+   package BF renames Omnid.Boundary.Fields;
 
    package US renames Ada.Strings.Unbounded;
 
@@ -303,7 +302,7 @@ package body Omnid.Cfg is
    function Secret_Path_Err (S : String) return String is
       Dir : constant String := "/var/omnid/secrets";
    begin
-      if Valid.Valid_Secret_Path (S) then
+      if BF.Allowed (BF.Secret_Path, S) then
          return "";
       end if;
       --  render the reference's two arms: not-under-dir, then
@@ -513,14 +512,7 @@ package body Omnid.Cfg is
       end;
    end Ip_In_Prefix;
 
-   function Mac_Image (S : String) return String is
-      R : constant Model.Mac_Value_Result := Model.Parse_Mac (S);
-   begin
-      if R.Ok then
-         return Model.Image_Mac (R.Mac);
-      end if;
-      return "";
-   end Mac_Image;
+   function Mac_Image (S : String) return String renames BF.Mac_Image;
 
    function Hash_Pos (S : String) return Natural is
    begin
@@ -858,16 +850,11 @@ package body Omnid.Cfg is
    function Check_Bgpd_Native_Size
      (Document : US.Unbounded_String) return Check_Result_T
    is
-      --  State_Line must be able to hash every admitted native artifact.
-      Max_Document : constant Natural :=
-        Sys.Max_Hash_Input - Bgpd_Artifact_Banner'Length;
       Len : constant Natural := US.Length (Document);
    begin
       if Len = 0 then
          return Errv ("bgpd native mode requires config");
-      elsif Len > Max_Document
-        or else (Len = Max_Document and then US.Element (Document, Len) /= ASCII.LF)
-      then
+      elsif Omnid.Boundary.Artifacts.Bgp_Size (Len, US.Element (Document, Len) = ASCII.LF) = 0 then
          return Errv ("bgpd native artifact exceeds the 1 MiB state hash limit");
       end if;
       return Okv;
@@ -924,7 +911,7 @@ package body Omnid.Cfg is
                   Addr : constant String :=
                     Str_Vector.Element (A);
                begin
-                  if not Valid.Valid_Pf_Table_Entry (Addr) then
+                  if not BF.Allowed (BF.Pf_Entry, Addr) then
                      return Errv ("bad pf table address "
                                   & Dq (Addr));
                   end if;
@@ -958,7 +945,7 @@ package body Omnid.Cfg is
                Net_S : constant String :=
                  Str_Vector.Element (N);
             begin
-               if not Valid.Valid_Pf_Net (Net_S) then
+               if not BF.Allowed (BF.Pf_Network, Net_S) then
                   return Errv ("bad management net " & Dq (Net_S));
                end if;
             end;
@@ -1074,7 +1061,7 @@ package body Omnid.Cfg is
                      Ip : constant String :=
                        Str_Vector.Element (V);
                   begin
-                     if not Net.Parse_Addr_Prefix (Ip).Ok then
+                     if not BF.Parse_Addr_Prefix (Ip).Ok then
                         return Errv ("interfaces." & Name
                           & ": bad address " & Dq (Ip));
                      end if;
@@ -1094,7 +1081,7 @@ package body Omnid.Cfg is
             Rte    : constant Static_Route_T :=
               Route_Maps.Element (CurR);
          begin
-            if not Net.Parse_Addr_Prefix (Prefix).Ok then
+            if not BF.Parse_Addr_Prefix (Prefix).Ok then
                return Errv ("routing.static: bad prefix "
                 & Dq (Prefix));
             end if;
@@ -1105,7 +1092,7 @@ package body Omnid.Cfg is
                   G : constant String :=
                     US.To_String (Rte.Gateway);
                begin
-                  if not Net.Parse_Ipv4 (G).Ok then
+                  if not BF.Parse_Ipv4 (G).Ok then
                      return Errv ("routing.static " & Prefix
                        & ": bad gateway " & Dq (G));
                   end if;
@@ -1150,7 +1137,7 @@ package body Omnid.Cfg is
             use type Wg_Peer_Vector.Cursor;
             use type Str_Vector.Vector;
          begin
-            if not Valid.Valid_Wg_Iface_Name (Name) then
+            if not BF.Allowed (BF.Wg_Name, Name) then
                return Errv ("wireguard: bad interface name "
                 & Dq (Name) & " (expected wgN)");
             end if;
@@ -1163,7 +1150,7 @@ package body Omnid.Cfg is
             if W.Private_Key_Present
               and then not W.Private_Key_File_Present
             then
-               if not Model.Valid_Wg_Key (Pkey) then
+               if not BF.Allowed (BF.Wg_Key, Pkey) then
                   return Errv ("wireguard." & Name
                     & ": bad private key (want 44-char base64,"
                     & " 32 bytes)");
@@ -1246,7 +1233,7 @@ package body Omnid.Cfg is
                     Str_Vector.First (Peer.Allowed_Ips);
                   use type Str_Vector.Cursor;
                begin
-                  if not Model.Valid_Wg_Key (Pk) then
+                  if not BF.Allowed (BF.Wg_Key, Pk) then
                      return Errv ("wireguard." & Name
                        & ".peers[" & Idx_S & "]: bad public key");
                   end if;
@@ -1266,7 +1253,7 @@ package body Omnid.Cfg is
                         Aip : constant String :=
                           Str_Vector.Element (V);
                      begin
-                        if not Net.Parse_Addr_Prefix (Aip).Ok
+                        if not BF.Parse_Addr_Prefix (Aip).Ok
                         then
                            return Errv ("wireguard." & Name
                              & ".peers[" & Idx_S
@@ -1276,7 +1263,7 @@ package body Omnid.Cfg is
                      Str_Vector.Next (V);
                   end loop;
                   if Peer.Endpoint_Present then
-                     if not Model.Parse_Endpoint (Eps).Ok then
+                     if not BF.Parse_Endpoint (Eps).Ok then
                         return Errv ("wireguard." & Name
                           & ".peers[" & Idx_S
                           & "]: bad endpoint " & Dq (Eps)
@@ -1287,7 +1274,7 @@ package body Omnid.Cfg is
                   if Peer.Preshared_Key_Present
                     and then not Peer.Preshared_Key_File_Present
                   then
-                     if not Model.Valid_Wg_Key (Psk) then
+                     if not BF.Allowed (BF.Wg_Key, Psk) then
                         return Errv ("wireguard." & Name
                           & ".peers[" & Idx_S
                           & "]: bad preshared_key");
@@ -1374,7 +1361,7 @@ package body Omnid.Cfg is
                return Errv ("bgpd.config requires native mode");
             end if;
             if not B.Mode_Native then
-            if not Net.Parse_Ipv4 (US.To_String (B.Router_Id)).Ok
+            if not BF.Parse_Ipv4 (US.To_String (B.Router_Id)).Ok
             then
                return Errv ("bgpd: bad router_id "
                  & Dq (US.To_String (B.Router_Id))
@@ -1407,7 +1394,7 @@ package body Omnid.Cfg is
                      Ecur : Str_Vector.Cursor;
                      use type Str_Vector.Cursor;
                   begin
-                     if not Net.Valid_Ip46 (Rem_S) then
+                     if not BF.Allowed (BF.Ip46, Rem_S) then
                         return Errv ("bgpd.neighbors[" & II
                           & "]: bad remote address " & Dq (Rem_S)
                           & " (want IPv4 or IPv6)");
@@ -1480,8 +1467,7 @@ package body Omnid.Cfg is
                         end if;
                      end if;
                      if N.Local_Address_Present
-                       and then not Net.Valid_Ip46
-                         (US.To_String (N.Local_Address))
+                       and then not BF.Allowed (BF.Ip46, US.To_String (N.Local_Address))
                      then
                         return Errv ("bgpd.neighbors[" & II
                           & "]: bad local_address "
@@ -1489,7 +1475,7 @@ package body Omnid.Cfg is
                           & " (want IPv4 or IPv6)");
                      end if;
                      if N.Cluster_Id_Present then
-                        if not Net.Parse_Ipv4
+                        if not BF.Parse_Ipv4
                           (US.To_String (N.Cluster_Id)).Ok
                         then
                            return Errv ("bgpd.neighbors[" & II
@@ -1539,7 +1525,7 @@ package body Omnid.Cfg is
                      P : constant String :=
                        Str_Vector.Element (Vc);
                   begin
-                     if not Net.Parse_Addr_Prefix (P).Ok then
+                     if not BF.Parse_Addr_Prefix (P).Ok then
                         return Errv ("bgpd.networks[" & Uimg
                           (Interfaces.Unsigned_32 (I))
                           & "]: bad prefix " & Dq (P));
@@ -1836,7 +1822,7 @@ package body Omnid.Cfg is
                      Ns : constant String :=
                        Str_Vector.Element (Vc);
                   begin
-                     if not Net.Parse_Ipv4 (Ns).Ok then
+                     if not BF.Parse_Ipv4 (Ns).Ok then
                         return Errv ("dhcpd: bad dns server "
                           & Dq (Ns));
                      end if;
@@ -1870,8 +1856,8 @@ package body Omnid.Cfg is
                     Subnet_Maps.Key (CurS);
                   Sub : constant Dhcpd_Subnet_T :=
                     Subnet_Maps.Element (CurS);
-                  Ap : constant Net.Prefix_Result :=
-                    Net.Parse_Addr_Prefix (Prefix);
+                  Ap : constant BF.Prefix_Result :=
+                    BF.Parse_Addr_Prefix (Prefix);
                begin
                   if not Ap.Ok then
                      return Errv ("dhcpd.subnets: bad prefix "
@@ -1899,8 +1885,8 @@ package body Omnid.Cfg is
                      declare
                         R : constant String :=
                           US.To_String (Sub.Router);
-                        Ri : constant Net.Ipv4_Result :=
-                          Net.Parse_Ipv4 (R);
+                        Ri : constant BF.Ipv4_Result :=
+                          BF.Parse_Ipv4 (R);
                      begin
                         if not (Ri.Ok
                           and then Ip_In_Prefix
@@ -1923,7 +1909,7 @@ package body Omnid.Cfg is
                            Ns : constant String :=
                              Str_Vector.Element (Vc);
                         begin
-                           if not Net.Parse_Ipv4 (Ns).Ok then
+                           if not BF.Parse_Ipv4 (Ns).Ok then
                               return Errv ("dhcpd.subnets "
                                 & Prefix
                                 & ": bad dns server " & Dq (Ns));
@@ -1942,12 +1928,12 @@ package body Omnid.Cfg is
                           & " addresses");
                      end if;
                      declare
-                        Lo : constant Net.Ipv4_Result :=
-                          Net.Parse_Ipv4
+                        Lo : constant BF.Ipv4_Result :=
+                          BF.Parse_Ipv4
                             (Str_Vector.Element
                                (Sub.Range_Pair, 1));
-                        Hi : constant Net.Ipv4_Result :=
-                          Net.Parse_Ipv4
+                        Hi : constant BF.Ipv4_Result :=
+                          BF.Parse_Ipv4
                             (Str_Vector.Element
                                (Sub.Range_Pair, 2));
                      begin
@@ -2010,8 +1996,8 @@ package body Omnid.Cfg is
                      end if;
                      Str_Vector.Append (Seen_Addrs, Addr);
                      declare
-                        Ri : constant Net.Ipv4_Result :=
-                          Net.Parse_Ipv4 (Addr);
+                        Ri : constant BF.Ipv4_Result :=
+                          BF.Parse_Ipv4 (Addr);
                         Inside : Boolean := False;
                         Sc : Subnet_Maps.Cursor :=
                           Subnet_Maps.First (D.Subnets);
@@ -2022,8 +2008,8 @@ package body Omnid.Cfg is
                         end if;
                         while Sc /= Subnet_Maps.No_Element loop
                            declare
-                              Sp : constant Net.Prefix_Result :=
-                                Net.Parse_Addr_Prefix
+                              Sp : constant BF.Prefix_Result :=
+                                BF.Parse_Addr_Prefix
                                   (Subnet_Maps.Key (Sc));
                            begin
                               if Sp.Ok then
@@ -2121,7 +2107,7 @@ package body Omnid.Cfg is
                      Netx : constant String :=
                        Str_Vector.Element (Vc);
                   begin
-                     if not Net.Parse_Addr_Prefix (Netx).Ok then
+                     if not BF.Parse_Addr_Prefix (Netx).Ok then
                         return Errv ("unbound: bad access net "
                           & Dq (Netx));
                      end if;
@@ -2142,7 +2128,7 @@ package body Omnid.Cfg is
                        (if Hp = 0 then Fw
                         else Fw (Fw'First .. Hp - 1));
                   begin
-                     if not Net.Parse_Ipv4 (Ip).Ok then
+                     if not BF.Parse_Ipv4 (Ip).Ok then
                         return Errv ("unbound: bad forwarder "
                           & Dq (Fw));
                      end if;
@@ -2151,7 +2137,7 @@ package body Omnid.Cfg is
                            T : constant String :=
                              Fw (Hp + 1 .. Fw'Last);
                         begin
-                           if not Valid.Valid_Hostname (T) then
+                           if not BF.Allowed (BF.Hostname, T) then
                               return Errv ("unbound: bad"
                                 & " forwarder TLS name "
                                 & Dq (T) & " in " & Dq (Fw));
@@ -2185,7 +2171,7 @@ package body Omnid.Cfg is
                      return Errv ("unbound.records: bad FQDN "
                        & Dq (Name));
                   end if;
-                  if not Net.Parse_Ipv4 (Addr).Ok then
+                  if not BF.Parse_Ipv4 (Addr).Ok then
                      return Errv ("unbound.records " & Name
                        & ": bad address " & Dq (Addr));
                   end if;

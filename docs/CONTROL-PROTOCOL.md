@@ -163,6 +163,8 @@ streams indefinitely by default. Its test-only `CONTROL_MAX_FRAMES=N`
 environment bound exits cleanly after N frames so disconnect behavior is
 deterministically testable.
 
+The listener validates operation-specific reply shapes and field values before encoding a response. Transaction IDs, hashes, comments, secret names, nested rows, adapter issue objects, and terminal/report text must satisfy their public grammars. An internally invalid daemon reply is not emitted as trusted output; the listener returns the bounded `omnid-control: invalid public reply` protocol error instead. Unreadable or malformed event logs are errors, not successful empty log replies.
+
 ## 5. Listener security and CLI reuse
 
 Production defaults are:
@@ -184,6 +186,9 @@ removes that retired gateway credential and its production artifacts.
 
 `OMNID_CONTROL_SOCKET`, `OMNID_CONTROL_TOKEN`, and `OMNID_SOCKET` are
 isolated-fixture overrides; production defaults are unchanged once installed.
+Startup diagnostics project environment-selected paths and load errors through
+`Omnid.Cli.Display_Text`, so terminal control bytes cannot become listener
+control sequences.
 
 The listener:
 

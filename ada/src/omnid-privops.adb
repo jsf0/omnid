@@ -1,3 +1,4 @@
+with Omnid.Boundary.Observations;
 with Ada.Strings.Unbounded;
 with Omnid.Bgpd;
 with Omnid.Cfg;
@@ -180,8 +181,8 @@ package body Omnid.Privops is
       A : constant Exec_R := Exec
         ((Kind => P.Rq_SysctlShow, Name => +Name, others => <>));
    begin
-      if not A.Ok then
-         return (Ok => False, Err => A.Rpc, others => <>);
+      if not A.Ok or else A.Code not in 0 | 1 then
+         return (Ok => False, Err => (if A.Ok then A.Err else A.Rpc), others => <>);
       end if;
       return (Ok => True, Found => A.Code = 0,
               Value => (if A.Code = 0 then A.Outp
@@ -303,11 +304,14 @@ package body Omnid.Privops is
 
    function Dhcpd_Test (Path : String) return Dhcpd.Run_R is
      (To_Dhcpd (Exec ((Kind => P.Rq_DhcpdTest, Path => +Path, others => <>))));
+   package O renames Omnid.Boundary.Observations;
+   use type O.Status;
    function Dhcpd_Running return Dhcpd.Bool_R is
       A : constant Exec_R := Exec ((Kind => P.Rq_DhcpdRunning, others => <>));
+      State : constant O.Status := O.Pgrep (A.Ok, A.Code, Txt (A.Outp), Txt (A.Err));
    begin
-      return (Ok => A.Ok, Value => A.Ok and then A.Code = 0,
-              Err => A.Rpc);
+      return (Ok => State /= O.Unknown, Value => State = O.Present,
+              Err => (if not A.Ok then A.Rpc elsif State = O.Unknown then +"process observation unavailable" else US.Null_Unbounded_String));
    end Dhcpd_Running;
    function Dhcpd_Stop return Dhcpd.Run_R is
      (To_Dhcpd (Exec ((Kind => P.Rq_DhcpdStop, others => <>))));
@@ -327,9 +331,10 @@ package body Omnid.Privops is
      (To_Unbound (Exec ((Kind => P.Rq_UnboundTest, Path => +Path, others => <>))));
    function Unbound_Running return Unbound.Bool_R is
       A : constant Exec_R := Exec ((Kind => P.Rq_UnboundRunning, others => <>));
+      State : constant O.Status := O.Pgrep (A.Ok, A.Code, Txt (A.Outp), Txt (A.Err));
    begin
-      return (Ok => A.Ok, Value => A.Ok and then A.Code = 0,
-              Err => A.Rpc);
+      return (Ok => State /= O.Unknown, Value => State = O.Present,
+              Err => (if not A.Ok then A.Rpc elsif State = O.Unknown then +"process observation unavailable" else US.Null_Unbounded_String));
    end Unbound_Running;
    function Unbound_Stop return Unbound.Run_R is
      (To_Unbound (Exec ((Kind => P.Rq_UnboundStop, others => <>))));
@@ -356,13 +361,17 @@ package body Omnid.Privops is
       return (Ok => True, Addrs => V, Err => US.Null_Unbounded_String);
    end Unbound_Iface;
 
-   function Bgpd_Test (Path : String) return Bgpd.Run_R is
-     (To_Bgpd (Exec ((Kind => P.Rq_BgpdTest, Path => +Path, others => <>))));
+   function Bgpd_Test (Path, Content : String) return Bgpd.Run_R is
+      pragma Unreferenced (Path); -- never reopen a child-controlled name
+   begin
+      return To_Bgpd (Exec ((Kind => P.Rq_BgpdTest, Content => +Content, others => <>)));
+   end Bgpd_Test;
    function Bgpd_Running return Bgpd.Bool_R is
       A : constant Exec_R := Exec ((Kind => P.Rq_BgpdRunning, others => <>));
+      State : constant O.Status := O.Pgrep (A.Ok, A.Code, Txt (A.Outp), Txt (A.Err));
    begin
-      return (Ok => A.Ok, Value => A.Ok and then A.Code = 0,
-              Err => A.Rpc);
+      return (Ok => State /= O.Unknown, Value => State = O.Present,
+              Err => (if not A.Ok then A.Rpc elsif State = O.Unknown then +"process observation unavailable" else US.Null_Unbounded_String));
    end Bgpd_Running;
    function Bgpd_Stop return Bgpd.Run_R is
      (To_Bgpd (Exec ((Kind => P.Rq_BgpdStop, others => <>))));
@@ -378,15 +387,16 @@ package body Omnid.Privops is
      (To_Iked (Exec ((Kind => P.Rq_IkedTest, Content => +Text, others => <>))));
    function Iked_Running return Iked.Bool_R is
       A : constant Exec_R := Exec ((Kind => P.Rq_IkedRunning, others => <>));
+      State : constant O.Status := O.Pgrep (A.Ok, A.Code, Txt (A.Outp), Txt (A.Err));
    begin
-      return (Ok => A.Ok, Value => A.Ok and then A.Code = 0,
-              Err => A.Rpc);
+      return (Ok => State /= O.Unknown, Value => State = O.Present,
+              Err => (if not A.Ok then A.Rpc elsif State = O.Unknown then +"process observation unavailable" else US.Null_Unbounded_String));
    end Iked_Running;
    function Iked_Show return Iked.Show_R is
       A : constant Exec_R := Exec ((Kind => P.Rq_IkedShow, others => <>));
    begin
-      if not A.Ok then
-         return (Ok => False, Rpc => A.Rpc, others => <>);
+      if not A.Ok or else A.Code not in 0 | 1 then
+         return (Ok => False, Rpc => (if A.Ok then A.Err else A.Rpc), others => <>);
       end if;
       return (Ok => True, Present => A.Code = 0,
               Content => (if A.Code = 0 then A.Outp
@@ -406,8 +416,8 @@ package body Omnid.Privops is
    function Resolv_Show return Resolver.Show_R is
       A : constant Exec_R := Exec ((Kind => P.Rq_ResolvShow, others => <>));
    begin
-      if not A.Ok then
-         return (Ok => False, Err => A.Rpc, others => <>);
+      if not A.Ok or else A.Code not in 0 | 1 then
+         return (Ok => False, Err => (if A.Ok then A.Err else A.Rpc), others => <>);
       end if;
       return (Ok => True, Found => A.Code = 0,
               Value => (if A.Code = 0 then A.Outp
@@ -416,9 +426,10 @@ package body Omnid.Privops is
    end Resolv_Show;
    function Resolv_Running return Resolver.Bool_R is
       A : constant Exec_R := Exec ((Kind => P.Rq_DhcpLeasedRunning, others => <>));
+      State : constant O.Status := O.Pgrep (A.Ok, A.Code, Txt (A.Outp), Txt (A.Err));
    begin
-      return (Ok => A.Ok, Value => A.Ok and then A.Code = 0,
-              Err => A.Rpc);
+      return (Ok => State /= O.Unknown, Value => State = O.Present,
+              Err => (if not A.Ok then A.Rpc elsif State = O.Unknown then +"process observation unavailable" else US.Null_Unbounded_String));
    end Resolv_Running;
    function Resolv_Deploy (Path : String) return Resolver.Deploy_R is
       A : constant Exec_R := Exec

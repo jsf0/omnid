@@ -1,7 +1,10 @@
+with Omnid.Service_Evidence;
 --  Omnid.Registry body — see omnid-registry.ads for the port map.
 with Ada.Directories;
 with Ada.Strings.Unbounded;
 with Omnid.Bgpd;
+with Omnid.Toml;
+with Omnid.Boundary.Pf;
 with Omnid.Cfg;
 with Omnid.Dhcpd;
 with Omnid.Iface;
@@ -15,6 +18,7 @@ with Omnid.Unbound;
 with Omnid.Wg;
 
 package body Omnid.Registry is
+   use type US.Unbounded_String;
 
    package Sysctl  renames Omnid.Sysctl;
    package Iface   renames Omnid.Iface;
@@ -59,6 +63,21 @@ package body Omnid.Registry is
    function To_Reg_Resolver (R : Resolver.Str_Result) return Str_Result
      is ((Ok => R.Ok, Err => R.Err));
 
+   function Identity_Of (C : Cfg.Config_T) return Str_Result is
+      H : constant Sys.Hash_Result := Sys.Sha256_Hex (Omnid.Toml.Render (C));
+   begin
+      if not H.Ok then return (False, +"configuration exceeds the prepared identity budget"); end if;
+      return (True, +H.Hex);
+   end Identity_Of;
+
+   function Native_Matches (Native : Prepared_Set; C : Cfg.Config_T; Txn_Id : String) return Boolean is
+      Id : constant Str_Result := Identity_Of (C);
+   begin
+      return Native.Valid and then Native.Txn_Id = Txn_Id and then Native.Identity = Id.Err
+        and then Id.Ok and then Bgpd.Matches (Native.Bgp_Snapshot, C)
+        and then Omnid.Boundary.Pf.Valid_Txn (Txn_Id);
+   end Native_Matches;
+
    ----------------------------------------------------------------
    --  apply (mod.rs:33) — the dependency order IS the semantics
    ----------------------------------------------------------------
@@ -67,10 +86,33 @@ package body Omnid.Registry is
       Old    : Cfg.Config_T;
       Txn_Id : String;
       Paths  : Store_Paths_T;
-      Ops    : Ops_Bundle) return Str_Result
+      Ops    : Ops_Bundle) return Str_Result is
+      Bgp : constant Bgpd.Prepared := Bgpd.Prepare (C, Txt (Paths.Tmp), Ops.Bgpd_Test);
+   begin
+      return Apply (C, Old, Txn_Id, Paths, Ops, Bgp);
+   end Apply;
+
+   function Apply
+     (C      : Cfg.Config_T;
+      Old    : Cfg.Config_T;
+      Txn_Id : String;
+      Paths  : Store_Paths_T;
+      Ops    : Ops_Bundle;
+      Bgp : Bgpd.Prepared;
+      Native : access constant Prepared_Set := null) return Str_Result
    is
       R : Str_Result;
+      Dhcpd_Artifact : aliased US.Unbounded_String := (if Native = null then US.Null_Unbounded_String else Native.Dhcpd_Text);
+      Unbound_Artifact : aliased US.Unbounded_String := (if Native = null then US.Null_Unbounded_String else Native.Unbound_Text);
+      Iked_Artifact : aliased US.Unbounded_String := (if Native = null then US.Null_Unbounded_String else Native.Iked_Text);
    begin
+      if Native /= null and then not Native_Matches (Native.all, C, Txn_Id) then
+         return (False, +"prepared native artifacts do not match configuration/transaction");
+      end if;
+      if Native = null and then not Bgpd.Matches (Bgp, C) then
+         if not Bgpd.Outcome (Bgp).Ok then return To_Reg_Bgpd (Bgpd.Outcome (Bgp)); end if;
+         return (False, +"BGP snapshot does not match configuration");
+      end if;
       R := To_Reg_Sysctl
         (Sysctl.Apply (C, Old, Txt (Paths.Sysctl_Boot_Artifact),
                        Ops.Sysctl_Show, Ops.Sysctl_Set));
@@ -111,16 +153,18 @@ package body Omnid.Registry is
       if not R.Ok then
          return R;
       end if;
-      R := To_Reg_Pf
-        (Pf.Apply_Cfg (C, Txn_Id, Txt (Paths.Boot_Artifact),
-                       Ops.Pf_Load));
+      if Native /= null then
+         R := To_Reg_Pf (Pf.Apply (Txt (Native.Pf_Text), Txt (Paths.Boot_Artifact), Ops.Pf_Load));
+      else
+         R := To_Reg_Pf (Pf.Apply_Cfg (C, Txn_Id, Txt (Paths.Boot_Artifact), Ops.Pf_Load));
+      end if;
       if not R.Ok then
          return R;
       end if;
       R := To_Reg_Dhcpd
         (Dhcpd.Apply (C, Old, Txt (Paths.Dhcpd_Boot_Artifact),
-                      Ops.Dhcpd_Running, Ops.Dhcpd_Stop,
-                      Ops.Dhcpd_Start));
+                      Ops.Dhcpd_Running, Ops.Dhcpd_Stop, Ops.Dhcpd_Start,
+                      Artifact => (if Native = null then null else Dhcpd_Artifact'Access)));
       if not R.Ok then
          return R;
       end if;
@@ -128,7 +172,9 @@ package body Omnid.Registry is
         (Unbound.Apply_With_Files
           (C, Old, Txt (Paths.Unbound_Boot_Artifact), "/var/unbound/etc",
            Ops.Unbound_Running, Ops.Unbound_Stop, Ops.Unbound_Start,
-           Ops.Unbound_File_Publish, Ops.Unbound_File_Delete));
+           Ops.Unbound_File_Publish, Ops.Unbound_File_Delete,
+           Artifact => (if Native = null then null else Unbound_Artifact'Access),
+           Test => (if Native = null then null else Ops.Unbound_Test)));
       if not R.Ok then
          return R;
       end if;
@@ -137,7 +183,7 @@ package body Omnid.Registry is
       --  (The registry calls the adapters in this order; the
       --  comment carries the source's reasoning.)
       R := To_Reg_Bgpd
-        (Bgpd.Apply (C, Old, Txt (Paths.Bgpd_Boot_Artifact),
+        (Bgpd.Apply ((if Native = null then Bgp else Native.Bgp_Snapshot), Old, Txt (Paths.Bgpd_Boot_Artifact),
                      Ops.Bgpd_Running, Ops.Bgpd_Stop,
                      Ops.Bgpd_Start, Ops.Bgpd_Reload,
                      Ops.Bgpd_Neighbor_Reset));
@@ -149,8 +195,8 @@ package body Omnid.Registry is
       R := To_Reg_Iked
         (Iked.Apply (C, Old, Txt (Paths.Iked_Boot_Artifact),
                     Ops.Iked_Running, Ops.Iked_Show,
-                    Ops.Iked_Deploy, Ops.Iked_Stop,
-                    Ops.Iked_Start, Ops.Iked_Reload));
+                    Ops.Iked_Deploy, Ops.Iked_Stop, Ops.Iked_Start, Ops.Iked_Reload,
+                    Artifact => (if Native = null then null else Iked_Artifact'Access)));
       if not R.Ok then
          return R;
       end if;
@@ -250,10 +296,21 @@ package body Omnid.Registry is
    function Validate
      (C       : Cfg.Config_T;
       Tmp_Dir : String;
-      Ops     : Ops_Bundle) return Str_Result
+      Ops     : Ops_Bundle) return Str_Result is
+      Bgp : Bgpd.Prepared;
+   begin
+      return Validate (C, Tmp_Dir, Ops, Bgp);
+   end Validate;
+
+   function Validate
+     (C       : Cfg.Config_T;
+      Tmp_Dir : String;
+      Ops     : Ops_Bundle;
+      Bgp : out Bgpd.Prepared) return Str_Result
    is
       R : Str_Result;
    begin
+      declare Blank : Bgpd.Prepared; begin Bgp := Blank; end;
       R := To_Reg_Iface (Iface.Validate (C, Ops.Iface_If_Show));
       if not R.Ok then
          return R;
@@ -296,7 +353,8 @@ package body Omnid.Registry is
       if not R.Ok then
          return R;
       end if;
-      R := To_Reg_Bgpd (Bgpd.Validate (C, Tmp_Dir, Ops.Bgpd_Test));
+      Bgp := Bgpd.Prepare (C, Tmp_Dir, Ops.Bgpd_Test);
+      R := To_Reg_Bgpd (Bgpd.Outcome (Bgp));
       if not R.Ok then
          return R;
       end if;
@@ -307,14 +365,86 @@ package body Omnid.Registry is
    ----------------------------------------------------------------
    --  verify (mod.rs:107)
    ----------------------------------------------------------------
+   function Validate_Prepared
+     (C       : Cfg.Config_T;
+      Txn_Id  : String;
+      Tmp_Dir : String;
+      Ops     : Ops_Bundle;
+      Native  : out Prepared_Set) return Str_Result is
+      R : Str_Result;
+   begin
+      Native := (Valid => False, others => <>);
+      if not Omnid.Boundary.Pf.Valid_Txn (Txn_Id) then return (False, +"invalid prepared transaction identity"); end if;
+      R := To_Reg_Iface (Iface.Validate (C, Ops.Iface_If_Show)); if not R.Ok then return R; end if;
+      R := To_Reg_Wg (Wg.Validate (C)); if not R.Ok then return R; end if;
+      R := To_Reg_Route (Route.Validate (C, Ops.Route_Iface)); if not R.Ok then return R; end if;
+      R := To_Reg_Sysctl (Sysctl.Validate (C, Ops.Sysctl_Show)); if not R.Ok then return R; end if;
+      R := To_Reg_Resolver (Resolver.Validate (C, Ops.Resolv_Show, Ops.Resolv_Running)); if not R.Ok then return R; end if;
+      Native.Pf_Text := +Pf.Generate (C, Txn_Id);
+      R := To_Reg_Pf (Pf.Validate (Txt (Native.Pf_Text), Tmp_Dir, Ops.Pf_Validate)); if not R.Ok then return R; end if;
+      declare G : constant Dhcpd.Str_Result := Dhcpd.Generate (C); begin
+         if not G.Ok then return To_Reg_Dhcpd (G); end if;
+         Native.Dhcpd_Text := G.Err;
+      end;
+      if C.Dhcpd.Present then
+         R := To_Reg_Dhcpd (Dhcpd.Validate_Text (Txt (Native.Dhcpd_Text), Tmp_Dir, Ops.Dhcpd_Test)); if not R.Ok then return R; end if;
+      end if;
+      declare G : constant Unbound.Str_Result := Unbound.Generate (C); begin
+         if not G.Ok then return To_Reg_Unbound (G); end if;
+         Native.Unbound_Text := G.Err;
+      end;
+      R := To_Reg_Unbound (Unbound.Validate (C, Tmp_Dir, Ops.Unbound_Test, Ops.Unbound_Iface)); if not R.Ok then return R; end if;
+      Native.Bgp_Snapshot := Bgpd.Prepare (C, Tmp_Dir, Ops.Bgpd_Test);
+      R := To_Reg_Bgpd (Bgpd.Outcome (Native.Bgp_Snapshot)); if not R.Ok then return R; end if;
+      declare G : constant Iked.Str_Result := Iked.Generate (C); begin
+         if not G.Ok then return To_Reg_Iked (G); end if;
+         Native.Iked_Text := G.Err;
+      end;
+      R := To_Reg_Iked (Iked.Validate_Text (C.Iked.Present, Txt (Native.Iked_Text), Ops.Iked_Test)); if not R.Ok then return R; end if;
+      declare Id : constant Str_Result := Identity_Of (C); begin
+         if not Id.Ok then return Id; end if;
+         Native.Identity := Id.Err;
+      end;
+      Native.Txn_Id := +Txn_Id;
+      Native.Valid := True;
+      return (True, US.Null_Unbounded_String);
+   end Validate_Prepared;
+
+   function Apply_Prepared
+     (C      : Cfg.Config_T;
+      Old    : Cfg.Config_T;
+      Txn_Id : String;
+      Paths  : Store_Paths_T;
+      Ops    : Ops_Bundle;
+      Native : access constant Prepared_Set) return Str_Result is
+     (Apply (C, Old, Txn_Id, Paths, Ops, Native.Bgp_Snapshot, Native));
+
+   function Verify_Prepared
+     (C      : Cfg.Config_T;
+      Txn_Id : String;
+      Paths  : Store_Paths_T;
+      Ops    : Ops_Bundle;
+      Native : access constant Prepared_Set) return Str_Result is
+     (Verify (C, Txn_Id, Paths, Ops, null, Native));
+
    function Verify
      (C      : Cfg.Config_T;
       Txn_Id : String;
       Paths  : Store_Paths_T;
-      Ops    : Ops_Bundle) return Str_Result
+      Ops    : Ops_Bundle;
+      Bgp : access constant Bgpd.Prepared := null;
+      Native : access constant Prepared_Set := null) return Str_Result
    is
       R : Str_Result;
+      Dhcpd_Artifact : aliased US.Unbounded_String := (if Native = null then US.Null_Unbounded_String else Native.Dhcpd_Text);
+      Unbound_Artifact : aliased US.Unbounded_String := (if Native = null then US.Null_Unbounded_String else Native.Unbound_Text);
+      Iked_Artifact : aliased US.Unbounded_String := (if Native = null then US.Null_Unbounded_String else Native.Iked_Text);
+      Bgp_Artifact : aliased Bgpd.Prepared;
    begin
+      if Native /= null then Bgp_Artifact := Native.Bgp_Snapshot; end if;
+      if Native /= null and then not Native_Matches (Native.all, C, Txn_Id) then
+         return (False, +"prepared native artifacts do not match configuration/transaction");
+      end if;
       R := To_Reg_Iface
         (Iface.Verify (C, Txt (Paths.Artifacts),
                        Ops.Iface_If_Show));
@@ -342,27 +472,27 @@ package body Omnid.Registry is
          return R;
       end if;
       R := To_Reg_Dhcpd
-        (Dhcpd.Verify (C, Txt (Paths.Dhcpd_Boot_Artifact),
-                       Ops.Dhcpd_Running));
+        (Dhcpd.Verify (C, Txt (Paths.Dhcpd_Boot_Artifact), Ops.Dhcpd_Running,
+                       Artifact => (if Native = null then null else Dhcpd_Artifact'Access)));
       if not R.Ok then
          return R;
       end if;
       R := To_Reg_Unbound
         (Unbound.Verify_Files
-          (C, Txt (Paths.Unbound_Boot_Artifact), "/var/unbound/etc",
-           Ops.Unbound_Running));
+          (C, Txt (Paths.Unbound_Boot_Artifact), "/var/unbound/etc", Ops.Unbound_Running,
+           Artifact => (if Native = null then null else Unbound_Artifact'Access)));
       if not R.Ok then
          return R;
       end if;
       R := To_Reg_Bgpd
-        (Bgpd.Verify (C, Txt (Paths.Bgpd_Boot_Artifact),
-                      Ops.Bgpd_Running));
+        (Bgpd.Verify (C, Txt (Paths.Bgpd_Boot_Artifact), Ops.Bgpd_Running,
+                      (if Native = null then Bgp else Bgp_Artifact'Access)));
       if not R.Ok then
          return R;
       end if;
       R := To_Reg_Iked
-        (Iked.Verify (C, Txt (Paths.Iked_Boot_Artifact),
-                      Ops.Iked_Running, Ops.Iked_Show));
+        (Iked.Verify (C, Txt (Paths.Iked_Boot_Artifact), Ops.Iked_Running, Ops.Iked_Show,
+                      Artifact => (if Native = null then null else Iked_Artifact'Access)));
       if not R.Ok then
          return R;
       end if;
@@ -518,24 +648,27 @@ package body Omnid.Registry is
          end;
          C := Next (C);
       end loop;
-      US.Append (S, "dhcpd="
-                 & Dhcpd.State_Line (Txt (Paths.Dhcpd_Boot_Artifact),
-                                     Ops.Dhcpd_Running)
-                 & ASCII.LF);
-      US.Append (S, "unbound="
-                 & Unbound.State_Line
-                     (Txt (Paths.Unbound_Boot_Artifact),
-                      Ops.Unbound_Running)
-                 & ASCII.LF);
-      US.Append (S, "bgpd="
-                 & Bgpd.State_Line (Txt (Paths.Bgpd_Boot_Artifact),
-                                    Ops.Bgpd_Running)
-                 & ASCII.LF);
-      US.Append (S, "iked="
-                 & Iked.State_Line (Txt (Paths.Iked_Boot_Artifact),
+      declare L : constant Service_Evidence.Result := Dhcpd.Observe (Txt (Paths.Dhcpd_Boot_Artifact),
+                                     Ops.Dhcpd_Running); begin
+         if not L.Ok then return (False, L.Text); end if;
+         US.Append (S, "dhcpd=" & Txt (L.Text) & ASCII.LF);
+      end;
+      declare L : constant Service_Evidence.Result := Unbound.Observe (Txt (Paths.Unbound_Boot_Artifact),
+                      Ops.Unbound_Running); begin
+         if not L.Ok then return (False, L.Text); end if;
+         US.Append (S, "unbound=" & Txt (L.Text) & ASCII.LF);
+      end;
+      declare L : constant Service_Evidence.Result := Bgpd.Observe (Txt (Paths.Bgpd_Boot_Artifact),
+                                    Ops.Bgpd_Running); begin
+         if not L.Ok then return (False, L.Text); end if;
+         US.Append (S, "bgpd=" & Txt (L.Text) & ASCII.LF);
+      end;
+      declare L : constant Service_Evidence.Result := Iked.Observe (Txt (Paths.Iked_Boot_Artifact),
                                     Ops.Iked_Running,
-                                    Ops.Iked_Show)
-                 & ASCII.LF);
+                                    Ops.Iked_Show); begin
+         if not L.Ok then return (False, L.Text); end if;
+         US.Append (S, "iked=" & Txt (L.Text) & ASCII.LF);
+      end;
       declare
          SL : constant Sysctl.Str_Result :=
            Sysctl.State_Line (Txt (Paths.Sysctl_Boot_Artifact),
@@ -546,10 +679,11 @@ package body Omnid.Registry is
          end if;
          US.Append (S, "sysctl=" & Txt (SL.Err) & ASCII.LF);
       end;
-      US.Append (S, "resolver="
-                 & Resolver.State_Line (Txt (Paths.Resolv_Artifact),
-                                        Ops.Resolv_Running)
-                 & ASCII.LF);
+      declare L : constant Service_Evidence.Result := Resolver.Observe (Txt (Paths.Resolv_Artifact),
+                                        Ops.Resolv_Running); begin
+         if not L.Ok then return (False, L.Text); end if;
+         US.Append (S, "resolver=" & Txt (L.Text) & ASCII.LF);
+      end;
       return (Ok => True, Err => S);
    end Hash_Universe_Preimage;
 
@@ -567,10 +701,10 @@ package body Omnid.Registry is
       if not Base.Ok then
          return Base;
       end if;
-      return
-        (Ok => True,
-         Err => Base.Err
-           & Unbound.State_File_Lines (C, "/var/unbound/etc"));
+      declare R : constant Service_Evidence.Result := Unbound.Observe_File_Lines (C, "/var/unbound/etc"); begin
+         if not R.Ok then return (False, R.Text); end if;
+         return (True, Base.Err & R.Text);
+      end;
    end Hash_Universe_Preimage;
 
    function Hash_State_Preimage (Pre : Str_Result) return Str_Result is

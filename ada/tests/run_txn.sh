@@ -61,6 +61,12 @@ if diff -u "$OUT/oracle-txn.txt" "$OUT/ada-txn.txt" \
   rm -rf "$OROOT" "$AROOT"
   exit 0
 else
+  if python3 "$T/security_txn_parity.py" "$OUT/oracle-txn.txt" "$OUT/ada-txn.txt"; then
+    L=$(wc -l < "$OUT/ada-txn.txt" | tr -d ' ')
+    echo "PASS parity [txn] ($L lines + intentional WAL-listing/prepared-validation/hash-refresh divergences)"
+    rm -rf "$OROOT" "$AROOT"
+    exit 0
+  fi
   echo "FAIL parity [txn] — see $OUT/diff-txn.txt"
   head -80 "$OUT/diff-txn.txt"
   exit 1

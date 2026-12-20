@@ -20,6 +20,12 @@ procedure Security_Bgpd_Retry_Test is
    use type US.Unbounded_String;
 
    Root : constant String := Ada.Command_Line.Argument (1);
+
+   function Fixture_Validator (Path, Content : String) return Bg.Run_R is
+      pragma Unreferenced (Path, Content);
+   begin return (Ok => True, Code => 0, others => <>); end Fixture_Validator;
+   function Prepare_Fixture (C : Cfg.Config_T) return Bg.Prepared is
+     (Bg.Prepare (C, Root, Fixture_Validator'Access));
    Art  : constant String := Root & "/bgpd-artifact.conf";
 
    Fail_Resets : Boolean := True;
@@ -103,7 +109,7 @@ procedure Security_Bgpd_Retry_Test is
    function Apply (C : Cfg.Config_T) return Bg.Str_Result is
    begin
       return Bg.Apply
-        (C, Cfg.Empty_Config, Art,
+        (Prepare_Fixture (C), Cfg.Empty_Config, Art,
          H_Running'Access, H_Stop'Access, H_Start'Access,
          H_Reload'Access, H_Neighbor_Reset'Access);
    end Apply;

@@ -6,6 +6,7 @@ with System;
 with Omnid.Abiio;
 with Omnid.Csys;
 with Omnid.Store;
+with Omnid.Sys;
 
 package body Omnid.Watcher is
    package Abiio renames Omnid.Abiio;
@@ -19,31 +20,12 @@ package body Omnid.Watcher is
    use type Abiio.Io_Status;
 
    ----------------------------------------------------------------
-   --  open_ro (watcher.rs:24-39): O_NONBLOCK + regular-file check —
-   --  a planted FIFO at a watched path must not block the watcher
-   --  thread forever (its death silently stops all drift
-   --  enforcement).
+   --  open_ro: O_NONBLOCK + O_NOFOLLOW + same-descriptor regular-file
+   --  check — a planted FIFO or symlink at a watched path must not block
+   --  or redirect the watcher (its death silently stops drift enforcement).
    ----------------------------------------------------------------
    function Open_Ro (Path : String) return IC.int is
-      Fd : constant IC.int :=
-        Csys.C_Open (IC.To_C (Path),
-                     Csys.O_Rdonly or Csys.O_Nonblock, 0);
-   begin
-      if Fd < 0 then
-         return -1;
-      end if;
-      declare
-         St : Csys.Stat_T;
-      begin
-         if Csys.C_Fstat (Fd, St) /= 0
-           or else (St.Mode and Csys.S_Ifmt) /= Csys.S_Ifreg
-         then
-            Csys.C_Close (Fd);
-            return -1;
-         end if;
-      end;
-      return Fd;
-   end Open_Ro;
+     (Sys.Open_Watched_File (Path));
 
    ----------------------------------------------------------------
    --  add_vnode_watch (watcher.rs:41-56)

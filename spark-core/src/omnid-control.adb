@@ -5,8 +5,6 @@ package body Omnid.Control with SPARK_Mode is
 
    subtype Span_Result is Field_Span;
 
-   Max_Operation_Args : constant := 4;
-   type Span_Array is array (1 .. Max_Operation_Args) of Span_Result;
 
    --  Decode one canonical netstring at Cursor.  Next is the position
    --  immediately after its comma.  Every arithmetic operation is
@@ -150,8 +148,12 @@ package body Omnid.Control with SPARK_Mode is
 
    --  Strict L1 decimal grammar for wire integers: one canonical digit
    --  string, no sign or leading zeroes, and no modular wrap at u64 max.
+   type Number_Result is record
+      Ok : Boolean;
+      Value : Interfaces.Unsigned_64;
+   end record;
    function Canonical_U64 (Frame : String; Span : Span_Result)
-     return Boolean
+     return Number_Result
    with
      Pre => Frame'First = 1
             and then Frame'Last >= Frame'First - 1
@@ -168,25 +170,25 @@ package body Omnid.Control with SPARK_Mode is
       Digit : Interfaces.Unsigned_64;
    begin
       if Span.Len = 0 or else Span.Len > 20 then
-         return False;
+         return (False, 0);
       end if;
       if Span.Len > 1 and then Frame (Span.First) = '0' then
-         return False;
+         return (False, 0);
       end if;
       for J in 1 .. Span.Len loop
          pragma Loop_Invariant (J <= Span.Len);
          if Frame (Span.First + J - 1) not in '0' .. '9' then
-            return False;
+            return (False, 0);
          end if;
          Digit := Interfaces.Unsigned_64
            (Character'Pos (Frame (Span.First + J - 1))
             - Character'Pos ('0'));
          if Value > (Interfaces.Unsigned_64'Last - Digit) / 10 then
-            return False;
+            return (False, 0);
          end if;
          Value := Value * 10 + Digit;
       end loop;
-      return True;
+      return (True, Value);
    end Canonical_U64;
 
    function Binary_Flag (Frame : String; Span : Span_Result)
@@ -220,24 +222,26 @@ package body Omnid.Control with SPARK_Mode is
       if Frame'Length < Prefix'Length
         or else Frame (1 .. Prefix'Length) /= Prefix
       then
-         return (Decision => Rejected, Op => Op_Unknown);
+         return (Decision => Rejected, Op => Op_Unknown, others => <>);
       end if;
 
       declare
          Tok : constant Span_Result := Scan_Field (Frame, Prefix'Length + 1);
       begin
          if not Tok.Ok then
-            return (Decision => Rejected, Op => Op_Unknown);
+            return (Decision => Rejected, Op => Op_Unknown, others => <>);
          end if;
          declare
             Verb : constant Span_Result := Scan_Field (Frame, Tok.Next);
          begin
             if not Verb.Ok then
-               return (Decision => Rejected, Op => Op_Unknown);
+               return (Decision => Rejected, Op => Op_Unknown, others => <>);
             end if;
             declare
                Expected : Natural := 0;
                Pos      : Natural := Verb.Next;
+               Num : Number_Result := (False, 0);
+               Flags : Flag_Array := (others => False);
                Args     : Span_Array :=
                  (others => (Ok => False, First => 0, Len => 0, Next => 0));
             begin
@@ -280,6 +284,7 @@ package body Omnid.Control with SPARK_Mode is
 
                for K in 1 .. Expected loop
                   pragma Loop_Invariant (K <= Expected);
+                  pragma Loop_Invariant (for all A of Args => (if A.Ok then Within (A, Frame'Length)));
                   pragma Loop_Invariant
                     (Pos >= 1 and then Pos <= Frame'Last + 1);
                   pragma Loop_Invariant
@@ -292,7 +297,7 @@ package body Omnid.Control with SPARK_Mode is
                           <= Frame'Last + 1));
                   Args (K) := Scan_Field (Frame, Pos);
                   if not Args (K).Ok then
-                     return (Decision => Rejected, Op => Op_Unknown);
+                     return (Decision => Rejected, Op => Op_Unknown, others => <>);
                   end if;
                   Pos := Args (K).Next;
                end loop;
@@ -303,13 +308,13 @@ package body Omnid.Control with SPARK_Mode is
                  or else Frame'Last - Pos /= 3
                  or else Frame (Pos .. Frame'Last) /= "END" & ASCII.LF
                then
-                  return (Decision => Rejected, Op => Op_Unknown);
+                  return (Decision => Rejected, Op => Op_Unknown, others => <>);
                end if;
 
                if Tok.Len < 16
                  or else Tok.Len > Omnid.Auth.Max_Token_Length
                then
-                  return (Decision => Denied, Op => Op);
+                  return (Decision => Denied, Op => Op, others => <>);
                end if;
                declare
                   Presented : Omnid.Auth.Token;
@@ -322,34 +327,31 @@ package body Omnid.Control with SPARK_Mode is
                   if not Omnid.Auth.Authenticate
                     (Presented, Stored).Authenticated
                   then
-                     return (Decision => Denied, Op => Op);
+                     return (Decision => Denied, Op => Op, others => <>);
                   end if;
                end;
                if Op = Op_Unknown then
-                  return (Decision => Rejected, Op => Op_Unknown);
+                  return (Decision => Rejected, Op => Op_Unknown, others => <>);
                end if;
-               if (Op = Op_Rollback or else Op = Op_Commit)
-                 and then Args (1).Len > 0
-                 and then not Canonical_U64 (Frame, Args (1))
-               then
-                  return (Decision => Rejected, Op => Op);
+               if Op = Op_Log or else ((Op in Op_Rollback | Op_Commit) and then Args (1).Len > 0) then
+                  Num := Canonical_U64 (Frame, Args (1));
+                  if not Num.Ok then return (Decision => Rejected, Op => Op, others => <>); end if;
                end if;
                if Op = Op_Secret_Set
                  and then Args (2).Len > Max_Secret_Content
                then
-                  return (Decision => Rejected, Op => Op);
+                  return (Decision => Rejected, Op => Op, others => <>);
                end if;
                if Op = Op_Audit
                  and then
                    (not Binary_Flag (Frame, Args (1))
                     or else not Binary_Flag (Frame, Args (2)))
                then
-                  return (Decision => Rejected, Op => Op);
+                  return (Decision => Rejected, Op => Op, others => <>);
                end if;
                if Op = Op_Log
                  and then
-                   (not Canonical_U64 (Frame, Args (1))
-                    or else not Binary_Flag (Frame, Args (2))
+                   (not Binary_Flag (Frame, Args (2))
                     or else not Binary_Flag (Frame, Args (4))
                     or else
                       (Args (3).Len > 0
@@ -357,9 +359,17 @@ package body Omnid.Control with SPARK_Mode is
                        and then not Matches (Frame, Args (3), "err")
                        and then not Matches (Frame, Args (3), "crit")))
                then
-                  return (Decision => Rejected, Op => Op);
+                  return (Decision => Rejected, Op => Op, others => <>);
                end if;
-               return (Decision => Accepted, Op => Op);
+               if Op = Op_Audit then
+                  Flags (1) := Matches (Frame, Args (1), "1");
+                  Flags (2) := Matches (Frame, Args (2), "1");
+               elsif Op = Op_Log then
+                  Flags (2) := Matches (Frame, Args (2), "1");
+                  Flags (4) := Matches (Frame, Args (4), "1");
+               end if;
+               return (Decision => Accepted, Op => Op, Args => Args,
+                       Has_Number => Num.Ok, Number => Num.Value, Flags => Flags);
             end;
          end;
       end;

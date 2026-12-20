@@ -1,3 +1,8 @@
+with Omnid.Bgpd;
+with Omnid.Boundary.Directory_Entries;
+with Omnid.Boundary.Restore;
+with Omnid.Checked_Config;
+with Omnid.Boundary.Transactions;
 with Ada.Containers;
 with Ada.Containers.Indefinite_Vectors;
 with Ada.Directories;
@@ -11,15 +16,34 @@ with Omnid.Event;
 with Omnid.Iked;
 with Omnid.Jsonx;
 with Omnid.Pf;
-with Omnid.Redact;
+with Omnid.Boundary.Disclosure;
+with Ada.Finalization;
+with Ada.Unchecked_Deallocation;
 with Omnid.Registry;
 with Omnid.Store;
 with Omnid.Sys;
+with Omnid.Artifact_Read;
 with Omnid.Toml;
 with Omnid.Unbound;
 with Omnid.Wg;
 
 package body Omnid.Txn is
+   use type Omnid.Artifact_Read.Comparison;
+   use type Omnid.Artifact_Read.Status;
+   package Tx_Port renames Omnid.Boundary.Transactions;
+   package CC renames Omnid.Checked_Config;
+
+   type Restore_Access is access Omnid.Boundary.Restore.Snapshot;
+   procedure Release_Restore is new Ada.Unchecked_Deallocation
+     (Omnid.Boundary.Restore.Snapshot, Restore_Access);
+   type Restore_Owner is new Ada.Finalization.Limited_Controlled with record
+      Item : Restore_Access;
+   end record;
+   overriding procedure Finalize (Owner : in out Restore_Owner);
+   overriding procedure Finalize (Owner : in out Restore_Owner) is
+   begin
+      Release_Restore (Owner.Item);
+   end Finalize;
 
    package Cfg renames Omnid.Cfg;
    package Ev  renames Omnid.Event;
@@ -27,6 +51,7 @@ package body Omnid.Txn is
    use type Interfaces.Unsigned_64;
    use type Ada.Strings.Unbounded.Unbounded_String;
    use type Sys.Read_Kind;
+   use type Omnid.Boundary.Restore.Status;
 
    --  forward decls (used across the body)
    function Find_Sub (S : String; Lit : String)
@@ -148,7 +173,22 @@ package body Omnid.Txn is
       end case;
    end Collapse;
 
+   --  One owned projection buffer per request, freed on every return/unwind.
+   --  Never put a document-sized array on a daemon task stack.
+   type Line_Buffer is access String;
+   procedure Release_Line is new Ada.Unchecked_Deallocation (String, Line_Buffer);
+   type Buffer_Owner is new Ada.Finalization.Limited_Controlled with record
+      Data : Line_Buffer := null;
+   end record;
+   overriding procedure Finalize (Owner : in out Buffer_Owner);
+   overriding procedure Finalize (Owner : in out Buffer_Owner) is
+   begin
+      Release_Line (Owner.Data);
+   end Finalize;
+
    function Redact_Secrets_Checked (Text : String) return Redact_Result is
+      package Disclosure renames Omnid.Boundary.Disclosure;
+      Owner : Buffer_Owner;
       Acc : US.Unbounded_String := US.Null_Unbounded_String;
       I   : Integer := Text'First;
       E   : Integer;
@@ -179,13 +219,11 @@ package body Omnid.Txn is
       if Text'Length > Max_Redact_Input then
          return Failure ("redaction input exceeds the 2 MiB bound");
       end if;
-      if Text'Last > Redact.Max_Input then
+      if Text'Last > Disclosure.Max_Index then
          return Failure ("redaction input index exceeds the core bound");
       end if;
 
-      --  The proved classification/index primitives own the security decision.
-      --  Compose Redact_Line's documented result directly into Acc instead of
-      --  returning attacker-sized String temporaries onto the task stack.
+      Owner.Data := new String'(1 .. Text'Length + Disclosure.Extra => ASCII.NUL);
       while I <= Text'Last loop
          E := I;
          while E <= Text'Last and then Text (E) /= ASCII.LF loop
@@ -197,17 +235,11 @@ package body Omnid.Txn is
          end if;
          if Line_End >= I then
             declare
-               Eq : constant Natural := Redact.Eq_Pos (Text (I .. Line_End));
-               Secret : constant Boolean :=
-                 Redact.Is_Secret (Text (I .. Line_End));
+               Len : Natural;
+               Ok : Boolean;
             begin
-               if Secret and then Eq > 0 then
-                  if not Append_Bounded (Text (I .. Eq))
-                    or else not Append_Bounded (Redact.Redaction_Suffix)
-                  then
-                     return Failure ("redaction output exceeds its bound");
-                  end if;
-               elsif not Append_Bounded (Text (I .. Line_End)) then
+               Disclosure.Emit_Line (Text (I .. Line_End), Owner.Data.all, Len, Ok);
+               if not Ok or else not Append_Bounded (Owner.Data (1 .. Len)) then
                   return Failure ("redaction output exceeds its bound");
                end if;
             end;
@@ -287,20 +319,10 @@ package body Omnid.Txn is
    ----------------------------------------------------------------
    function Parse_Cfg (Text : String; Strict_Fields : Boolean := False)
      return Parse_Cfg_R is
-      P : constant Toml.Parse_Result_T := Toml.Parse (Text, Strict_Fields);
+      A : constant CC.Admission := CC.Decode (Text, Strict_Fields);
    begin
-      if not P.Ok then
-         return (Ok => False, Err => P.Err);
-      end if;
-      declare
-         C : constant Cfg.Check_Result_T :=
-           Cfg.Check (P.Conf);
-      begin
-         if C.Ok then
-            return (Ok => True, Conf => P.Conf);
-         end if;
-         return (Ok => False, Err => C.Err);
-      end;
+      if CC.Accepted (A) then return (True, CC.Model (CC.Value (A))); end if;
+      return (False, CC.Error (A));
    end Parse_Cfg;
 
    function Rescue_Blob return String is
@@ -374,6 +396,8 @@ package body Omnid.Txn is
    ----------------------------------------------------------------
    type Deploy_R is record
       Ok       : Boolean := False;
+      --  A refused baseline/snapshot has made no system mutation to revert.
+      Refused_Preflight : Boolean := False;
       --  Err arm
       Stage    : US.Unbounded_String;
       Detail   : US.Unbounded_String;
@@ -451,15 +475,17 @@ package body Omnid.Txn is
    --  candidate sync, state file, WAL cleanup.  Err arm = ("store").
    function Record_Deploy
      (S        : St.Store_T;
-      Blob     : String;
-      Txn      : String;
+      Candidate : CC.Snapshot;
+      Authority : Tx_Port.Ticket;
       Comment  : String;
-      Post_Hash : String;
       Ifs      : Cfg.Str_Vector.Vector;
       Pfxs     : Cfg.Str_Vector.Vector;
       Wgs      : Cfg.Str_Vector.Vector;
       Keep_Wal : Boolean)
      return Deploy_R is
+      Blob : constant String := CC.Bytes (Candidate);
+      Txn : constant String := Tx_Port.Transaction_Id (Authority);
+      Post_Hash : constant String := Tx_Port.Live_Id (Authority);
       Seq : constant Interfaces.Unsigned_64 := St.Next_Seq (S);
       E   : constant St.Hist_Entry_T :=
         (Seq     => Seq,
@@ -469,9 +495,12 @@ package body Omnid.Txn is
          File    => + (U64_Img (Seq) & ".conf"),
          Sha256  => +Sha (Blob));
       use type Cfg.Str_Vector.Vector;
-      W : constant Sys.Op_Status :=
-        St.Append_History (S, E, Blob);
+      W : Sys.Op_Status;
    begin
+      if Tx_Port.Blob_Id (Authority) /= Txt (E.Sha256) then
+         return (Ok => False, Stage => +"verify", Detail => +"publication candidate identity differs", others => <>);
+      end if;
+      W := St.Append_History (S, E, Blob);
       if not W.Ok then
          return (Ok => False, Stage => +"store",
                  Detail => W.Err, others => <>);
@@ -525,6 +554,158 @@ package body Omnid.Txn is
    end Record_Deploy;
 
    --  run_deploy (txn.rs:177): the unified commit/revert pipeline
+   function Deploy_Snapshot
+     (S : St.Store_T; Ops : Reg.Ops_Bundle; Candidate : CC.Snapshot;
+      Old : Cfg.Config_T; Old_Blob, Comment : String; Expect_Present : Boolean;
+      Expect : String; Wal_Required, Keep_Wal : Boolean) return Deploy_R is
+      Desired_Blob : constant String := CC.Bytes (Candidate);
+      Cf : constant Cfg.Config_T := CC.Model (Candidate);
+      Txn : constant String := New_Txn_Id;
+      Native : aliased Reg.Prepared_Set;
+      Flow : Tx_Port.Run := Tx_Port.Start (Txn, Sha (Desired_Blob));
+      Sp   : constant Reg.Store_Paths_T :=
+        Store_Paths (S);
+      Uv   : constant Reg.Universe_T :=
+        Reg.Universe (Cf, Old);
+      Pre  : constant Reg.Str_Result :=
+        Reg.Combined_Hash_Universe
+          (C       => Cf,
+           Ifaces  => Uv.Ifaces,
+           Wgs     => Uv.Wgs,
+           Prefixes => Uv.Prefixes,
+           Paths   => Sp,
+           Ops     => Ops);
+   begin
+      if not Pre.Ok then
+         return (Ok => False, Refused_Preflight => True, Stage => +"snapshot",
+                 Detail => Pre.Err, others => <>);
+      end if;
+      --  validate
+      declare
+         V : constant Reg.Str_Result :=
+           Reg.Validate_Prepared (Cf, Txn, Txt (S.Tmp), Ops, Native);
+      begin
+         Tx_Port.Validated (Flow, V.Ok);
+         if not V.Ok then
+            return (Ok => False, Stage => +"validate",
+                    Detail => V.Err, others => <>);
+         end if;
+      end;
+      declare
+         Wal_Path : constant String :=
+           Join (Txt (S.Wal), Txn & ".json");
+         W : Jx.Json_Value := Jx.Jobjv;
+      begin
+         Set_Str (W, "txn_id", Txn);
+         Set_Int (W, "ts", Sys.Now);
+         Set_Str (W, "stage", "apply");
+         Set_Str (W, "pre_state_hash", Txt (Pre.Err));
+         Set_Str (W, "old_blob_sha", Sha (Old_Blob));
+         declare
+            Wtxt : constant String := Jx.To_Pretty (W);
+         begin
+         Jx.Free_Json (W);
+         declare
+            Aw : constant Sys.Op_Status :=
+              Sys.Atomic_Write (Wal_Path, Wtxt, 8#600#);
+         begin
+         if not Aw.Ok then
+            if Wal_Required then
+               return (Ok => False, Stage => +"wal",
+                       Detail => +("cannot write WAL "
+                         & Wal_Path
+                         & ": "
+                         & Txt (Aw.Err)
+                         & " (crash-recovery evidence is part"
+                         & " of the deploy contract)"),
+                       others => <>);
+            end if;
+            declare
+               D : Jx.Json_Value := Jx.Jobjv;
+            begin
+               Set_Str (D, "wal", Wal_Path);
+               Ev.Emit ("WAL_WRITE_FAIL",
+                 "revert rung: WAL write failed; continuing"
+                 & " without crash-recovery evidence: "
+                 & Txt (Aw.Err),
+                 Jx.To_Compact (D), Ev.Warn);
+            end;
+         end if;
+         end;
+         --  apply / verify
+         declare
+            A : constant Reg.Str_Result :=
+              Reg.Apply_Prepared (Cf, Old, Txn, Sp, Ops, Native'Access);
+         begin
+            Tx_Port.Applied (Flow, A.Ok);
+            if not A.Ok then
+               Cleanup_Wal (S, Txn);
+               return (Ok => False, Stage => +"apply",
+                       Detail => A.Err, others => <>);
+            end if;
+         end;
+         declare
+            V : constant Reg.Str_Result :=
+              Reg.Verify_Prepared (Cf, Txn, Sp, Ops, Native'Access);
+         begin
+            Tx_Port.Verified (Flow, V.Ok);
+            if not V.Ok then
+               Cleanup_Wal (S, Txn);
+               return (Ok => False, Stage => +"verify",
+                       Detail => V.Err, others => <>);
+            end if;
+         end;
+         declare
+            Post : constant Reg.Str_Result :=
+              Reg.Combined_Hash_Universe
+                (C        => Cf,
+                 Ifaces   => Uv.Ifaces,
+                 Wgs      => Uv.Wgs,
+                 Prefixes => Uv.Prefixes,
+                 Paths    => Sp,
+                 Ops      => Ops);
+         begin
+            if not Post.Ok then
+               return (Ok => False, Stage => +"verify",
+                       Detail => Post.Err, others => <>);
+            end if;
+            declare
+               Permit : constant Tx_Port.Permission := Tx_Port.Publish (Flow, Txt (Post.Err), Expect_Present, Expect);
+            begin
+            if not Tx_Port.Permitted (Permit) then
+               Cleanup_Wal (S, Txn);
+               return (Ok => False, Stage => +"verify",
+                       Detail => +("post-deploy state hash " & Txt (Post.Err)
+                         & " != pre-transaction hash " & Expect), others => <>);
+            end if;
+            declare
+               R : constant Deploy_R :=
+                 Record_Deploy
+                   (S         => S,
+                    Candidate => Candidate,
+                    Authority => Tx_Port.Value (Permit),
+                    Comment   => Comment,
+                    Ifs       => Uv.Ifaces,
+                    Pfxs      => Uv.Prefixes,
+                    Wgs       => Uv.Wgs,
+                    Keep_Wal  => Keep_Wal);
+            begin
+               if not R.Ok then
+                  return R;
+               end if;
+               return (Ok => True,
+                       Seq       => R.Seq,
+                       Txn_Id    => +Txn,
+                       Pre_Hash  => Pre.Err,
+                       Post_Hash => Post.Err,
+                       others    => <>);
+            end;
+            end;  -- publication permit
+         end;     -- post-apply observation
+         end;     -- Wtxt block
+      end;        -- WAL
+   end Deploy_Snapshot;
+
    function Run_Deploy
      (S             : St.Store_T;
       Ops           : Reg.Ops_Bundle;
@@ -534,161 +715,22 @@ package body Omnid.Txn is
       Expect_Present : Boolean;
       Expect        : String;
       Wal_Required  : Boolean;
-      Keep_Wal      : Boolean) return Deploy_R is
-      Parsed : constant Parse_Cfg_R :=
-        Parse_Cfg (Desired_Blob);
+      Keep_Wal      : Boolean;
+      Recovery_Baseline : Boolean := False) return Deploy_R is
+      Candidate : constant CC.Admission := CC.Decode (Desired_Blob);
    begin
-      if not Parsed.Ok then
-         return (Ok => False, Stage => +"parse",
-                 Detail => Parsed.Err, others => <>);
+      if not CC.Accepted (Candidate) then
+         return (Ok => False, Stage => +"parse", Detail => CC.Error (Candidate), others => <>);
       end if;
-      declare
-         Cf   : constant Cfg.Config_T := Parsed.Conf;
-         Oldp : constant Toml.Parse_Result_T :=
-           Toml.Parse (Old_Blob);
-         Old  : constant Cfg.Config_T :=
-           (if Oldp.Ok then Oldp.Conf
-            else Cfg.Empty_Config);
-         Sp   : constant Reg.Store_Paths_T :=
-           Store_Paths (S);
-         Uv   : constant Reg.Universe_T :=
-           Reg.Universe (Cf, Old);
-         Pre  : constant Reg.Str_Result :=
-           Reg.Combined_Hash_Universe
-             (C       => Cf,
-              Ifaces  => Uv.Ifaces,
-              Wgs     => Uv.Wgs,
-              Prefixes => Uv.Prefixes,
-              Paths   => Sp,
-              Ops     => Ops);
-      begin
-         --  validate
-         declare
-            V : constant Reg.Str_Result :=
-              Reg.Validate (Cf, Txt (S.Tmp), Ops);
-         begin
-            if not V.Ok then
-               return (Ok => False, Stage => +"validate",
-                       Detail => V.Err, others => <>);
-            end if;
-         end;
-         if not Pre.Ok then
-            return (Ok => False, Stage => +"snapshot",
-                    Detail => Pre.Err, others => <>);
+      declare Prior : constant CC.Admission := CC.Decode (Old_Blob); begin
+         if not CC.Accepted (Prior) and then not Recovery_Baseline then
+            return (Ok => False, Refused_Preflight => True, Stage => +"store",
+                    Detail => +"committed baseline is invalid", others => <>);
          end if;
-         declare
-            Txn     : constant String := New_Txn_Id;
-            Wal_Path : constant String :=
-              Join (Txt (S.Wal), Txn & ".json");
-            W : Jx.Json_Value := Jx.Jobjv;
-         begin
-            Set_Str (W, "txn_id", Txn);
-            Set_Int (W, "ts", Sys.Now);
-            Set_Str (W, "stage", "apply");
-            Set_Str (W, "pre_state_hash", Txt (Pre.Err));
-            Set_Str (W, "old_blob_sha", Sha (Old_Blob));
-            declare
-               Wtxt : constant String := Jx.To_Pretty (W);
-            begin
-            Jx.Free_Json (W);
-            declare
-               Aw : constant Sys.Op_Status :=
-                 Sys.Atomic_Write (Wal_Path, Wtxt, 8#600#);
-            begin
-            if not Aw.Ok then
-               if Wal_Required then
-                  return (Ok => False, Stage => +"wal",
-                          Detail => +("cannot write WAL "
-                            & Wal_Path
-                            & ": "
-                            & Txt (Aw.Err)
-                            & " (crash-recovery evidence is part"
-                            & " of the deploy contract)"),
-                          others => <>);
-               end if;
-               declare
-                  D : Jx.Json_Value := Jx.Jobjv;
-               begin
-                  Set_Str (D, "wal", Wal_Path);
-                  Ev.Emit ("WAL_WRITE_FAIL",
-                    "revert rung: WAL write failed; continuing"
-                    & " without crash-recovery evidence: "
-                    & Txt (Aw.Err),
-                    Jx.To_Compact (D), Ev.Warn);
-               end;
-            end if;
-            end;
-            --  apply / verify
-            declare
-               A : constant Reg.Str_Result :=
-                 Reg.Apply (Cf, Old, Txn, Sp, Ops);
-            begin
-               if not A.Ok then
-                  Cleanup_Wal (S, Txn);
-                  return (Ok => False, Stage => +"apply",
-                          Detail => A.Err, others => <>);
-               end if;
-            end;
-            declare
-               V : constant Reg.Str_Result :=
-                 Reg.Verify (Cf, Txn, Sp, Ops);
-            begin
-               if not V.Ok then
-                  Cleanup_Wal (S, Txn);
-                  return (Ok => False, Stage => +"verify",
-                          Detail => V.Err, others => <>);
-               end if;
-            end;
-            declare
-               Post : constant Reg.Str_Result :=
-                 Reg.Combined_Hash_Universe
-                   (C        => Cf,
-                    Ifaces   => Uv.Ifaces,
-                    Wgs      => Uv.Wgs,
-                    Prefixes => Uv.Prefixes,
-                    Paths    => Sp,
-                    Ops      => Ops);
-            begin
-               if not Post.Ok then
-                  return (Ok => False, Stage => +"verify",
-                          Detail => Post.Err, others => <>);
-               end if;
-               if Expect_Present
-                 and then Txt (Post.Err) /= Expect
-               then
-                  Cleanup_Wal (S, Txn);
-                  return (Ok => False, Stage => +"verify",
-                          Detail => +("post-deploy state hash "
-                            & Txt (Post.Err)
-                            & " != pre-transaction hash "
-                            & Expect), others => <>);
-               end if;
-               declare
-                  R : constant Deploy_R :=
-                    Record_Deploy
-                      (S         => S,
-                       Blob      => Desired_Blob,
-                       Txn       => Txn,
-                       Comment   => Comment,
-                       Post_Hash => Txt (Post.Err),
-                       Ifs       => Uv.Ifaces,
-                       Pfxs      => Uv.Prefixes,
-                       Wgs       => Uv.Wgs,
-                       Keep_Wal  => Keep_Wal);
-               begin
-                  if not R.Ok then
-                     return R;
-                  end if;
-                  return (Ok => True,
-                          Seq       => R.Seq,
-                          Txn_Id    => +Txn,
-                          Pre_Hash  => Pre.Err,
-                          Post_Hash => Post.Err,
-                          others    => <>);
-               end;
-            end;
-            end;   --  Wtxt block
-         end;
+         return Deploy_Snapshot
+           (S, Ops, CC.Value (Candidate),
+            (if CC.Accepted (Prior) then CC.Model (CC.Value (Prior)) else Cfg.Empty_Config),
+            Old_Blob, Comment, Expect_Present, Expect, Wal_Required, Keep_Wal);
       end;
    end Run_Deploy;
 
@@ -733,7 +775,8 @@ package body Omnid.Txn is
                     Expect_Present => Rg.Expect_Present,
                     Expect         => Txt (Rg.Expect),
                     Wal_Required   => False,
-                    Keep_Wal       => False);
+                    Keep_Wal       => False,
+                     Recovery_Baseline => True);
             begin
                if D.Ok then
                   declare
@@ -878,10 +921,16 @@ package body Omnid.Txn is
             Res := Errv_Json ("store", Txt (Old.Err));
             return;
          end if;
+         if Raw_Old.Kind = Sys.Read_Ok and then US.Length (Raw_Old.Content) = 0 then
+            Res := Errv_Json ("store", "committed baseline is empty"); return;
+         end if;
          D := Run_Deploy
            (S, Ops, Txt (Cand.Text),
             (if Old.Ok then Txt (Old.Text) else ""),
             Comment, False, "", True, True);
+         if D.Refused_Preflight then
+            Res := Errv_Json (Txt (D.Stage), Txt (D.Detail)); return;
+         end if;
          if not D.Ok then
             declare
                Short : constant String :=
@@ -1232,9 +1281,9 @@ package body Omnid.Txn is
                Len : constant Interfaces.Unsigned_64 :=
                  Interfaces.Unsigned_64
                    (St.Hist_Vectors.Length (H.Entries));
-               use type Interfaces.Unsigned_64;
+               Ix : constant Tx_Port.Index_Result := Tx_Port.Index_Of (Len, N);
             begin
-               if N >= Len then
+               if not Ix.Ok then
                   Res := Errv_Json
                     ("rollback",
                      "rollback " & U64_Img (N)
@@ -1243,15 +1292,12 @@ package body Omnid.Txn is
                   return;
                end if;
                declare
-                  --  v1.0.1: compare in u64 BEFORE any index
-                  --  arithmetic (the proved contract's shape)
-                  Idx : constant Positive :=
-                    Positive (Len - N);
+                  Idx : constant Positive := Ix.Item;
                   E : constant St.Hist_Entry_T :=
                     St.Hist_Vectors.Element (H.Entries, Idx);
                   Blob_R : constant Sys.Read_Result :=
                     St.History_Blob (S, Txt (E.File));
-                  Blob_C : Str_Or_Err;
+                  Owner : Restore_Owner;
                   Cur : constant Str_Or_Err :=
                     Collapse
                       (St.Read_Committed (S), "committed");
@@ -1259,14 +1305,17 @@ package body Omnid.Txn is
                     (if Cur.Ok then Txt (Cur.Text) else "");
                   D : Deploy_R;
                begin
-                  Blob_C := Collapse (Blob_R, "blob");
-                  if not Blob_C.Ok then
+                  Owner.Item := new Omnid.Boundary.Restore.Snapshot (US.Length (Blob_R.Content));
+                  Omnid.Boundary.Restore.Admit
+                    (E.Seq, Txt (E.File), Txt (E.Sha256), Txt (Blob_R.Content),
+                     Blob_R.Kind = Sys.Read_Ok, Owner.Item.all);
+                  if Omnid.Boundary.Restore.Kind (Owner.Item.all) /= Omnid.Boundary.Restore.Historical then
                      Res := Errv_Json
-                       ("store", Txt (Blob_C.Err));
+                       ("store", "rollback blob failed sequence, filename, readability, or digest admission");
                      return;
                   end if;
                   D := Run_Deploy
-                    (S, Ops, Txt (Blob_C.Text), Cur_Txt,
+                    (S, Ops, Omnid.Boundary.Restore.Bytes (Owner.Item.all), Cur_Txt,
                      "rollback " & U64_Img (N) & " to seq "
                      & U64_Img (E.Seq),
                      False, "", True, False);
@@ -1473,44 +1522,12 @@ package body Omnid.Txn is
       Leftovers : Cfg.Str_Vector.Vector;
       use type Cfg.Str_Vector.Vector;
    begin
-      if Ada.Directories.Exists (Txt (S.Wal)) then
-         declare
-            Search : Ada.Directories.Search_Type;
-         begin
-            Ada.Directories.Start_Search
-              (Search, Txt (S.Wal), "");
-            while Ada.Directories.More_Entries (Search) loop
-               declare
-                  use type Ada.Directories.File_Kind;
-                  Ent : Ada.Directories.Directory_Entry_Type;
-               begin
-                  Ada.Directories.Get_Next_Entry (Search, Ent);
-                  declare
-                     Name : constant String :=
-                       Ada.Directories.Simple_Name (Ent);
-                     --  v0.13.3: extension after the LAST dot; a
-                     --  dotfile's extension is not "json"
-                     Dot : Natural := 0;
-                  begin
-                     for I in Name'Range loop
-                     if Name (I) = '.' then
-                        Dot := I;
-                     end if;
-                  end loop;
-                  if Dot > Name'First
-                    and then Name (Dot + 1 .. Name'Last) = "json"
-                    and then Ada.Directories.Kind (Ent)
-                      = Ada.Directories.Ordinary_File
-                  then
-                     Cfg.Str_Vector.Append
-                       (Leftovers, Join (Txt (S.Wal), Name));
-                  end if;
-                  end;
-               end;
-            end loop;
-            Ada.Directories.End_Search (Search);
-         end;
-      end if;
+      declare Listing : constant Sys.Directory_Result := Sys.List_Managed (Txt (S.Wal), Omnid.Boundary.Directory_Entries.Wal_Recovery); begin
+         if not Listing.Ok then return Errv_Json ("store", "WAL listing rejected: " & Txt (Listing.Err)); end if;
+         for C in Listing.Entries.Iterate loop
+            Cfg.Str_Vector.Append (Leftovers, Join (Txt (S.Wal), Sys.Name_Size_Maps.Key (C)));
+         end loop;
+      end;
       if Cfg.Str_Vector.Is_Empty (Leftovers) then
          Set_Bool (Res, "ok", True);
          Set_Bool (Res, "recovered", False);
@@ -1523,8 +1540,7 @@ package body Omnid.Txn is
       begin
          while C /= Cfg.Str_Vector.No_Element loop
             begin
-               Ada.Directories.Delete_File
-                 (Cfg.Str_Vector.Element (C));
+               if not Sys.Unlink_Durable (Cfg.Str_Vector.Element (C)).Ok then null; end if;
             exception
                when others => null;
             end;
@@ -1913,11 +1929,8 @@ package body Omnid.Txn is
                  Err => Pc.Err);
       end if;
       declare
-         Pold : constant Toml.Parse_Result_T :=
-           Toml.Parse (Txt (Committed.Text));
-         Old : constant Cfg.Config_T :=
-           (if Pold.Ok then Pold.Conf
-            else Cfg.Empty_Config);
+         Old : constant Cfg.Config_T := Pc.Conf;
+         Native : aliased Reg.Prepared_Set;
       begin
          if Stt.Ok and then Stt.Present then
             Txn := Stt.St.Txn_Id;
@@ -1944,8 +1957,13 @@ package body Omnid.Txn is
             Uv := Reg.Universe (Pc.Conf, Old);
          end if;
          declare
+            Prepared : constant Reg.Str_Result := Reg.Validate_Prepared (Pc.Conf, Txt (Txn), Txt (S.Tmp), Ops, Native);
+         begin
+            if not Prepared.Ok then return (Ok => False, Text => +"", Err => Prepared.Err); end if;
+         end;
+         declare
             A : constant Reg.Str_Result :=
-              Reg.Apply (Pc.Conf, Old, Txt (Txn), Sp, Ops);
+              Reg.Apply_Prepared (Pc.Conf, Old, Txt (Txn), Sp, Ops, Native'Access);
          begin
             if not A.Ok then
                return (Ok => False, Text => +"", Err => A.Err);
@@ -1953,7 +1971,7 @@ package body Omnid.Txn is
          end;
          declare
             V : constant Reg.Str_Result :=
-              Reg.Verify (Pc.Conf, Txt (Txn), Sp, Ops);
+              Reg.Verify_Prepared (Pc.Conf, Txt (Txn), Sp, Ops, Native'Access);
          begin
             if not V.Ok then
                return (Ok => False, Text => +"", Err => V.Err);
@@ -2009,6 +2027,24 @@ package body Omnid.Txn is
       Ops : Reg.Ops_Bundle;
       Fix : Boolean) return Jx.Json_Value
    is
+      --  A fresh, valid live hash plus zero semantic drift establishes
+      --  convergence without reapplying adapters.  Missing state and any
+      --  unknown observation continue through the full repair/error paths.
+      function Refresh_State_Hash
+        (S : St.Store_T; Current : St.State_File_T; Live_Hash : String)
+        return Str_Or_Err
+      is
+         Updated : St.State_File_T := Current;
+         W : Sys.Op_Status;
+      begin
+         Updated.State_Hash := +Live_Hash;
+         W := St.Write_State (S, Updated);
+         if W.Ok then
+            return (Ok => True, Text => +Live_Hash, Err => +"");
+         end if;
+         return (Ok => False, Text => +"", Err => W.Err);
+      end Refresh_State_Hash;
+
       Res : Jx.Json_Value := Jx.Jobjv;
 
       procedure Locked is
@@ -2019,9 +2055,11 @@ package body Omnid.Txn is
          Txn : US.Unbounded_String;
          Sp  : constant Reg.Store_Paths_T := Store_Paths (S);
          Expected : US.Unbounded_String;
-         Current  : US.Unbounded_String;
+         Current  : Omnid.Artifact_Read.Result;
          File_Drift : Boolean;
          Running_Drift : Boolean := False;
+         Live_Hash : US.Unbounded_String;
+         Semantic_Drift : Boolean;
          Dv : Jx.Json_Value;
          Flags : Drift_Flags;
          Any_Drift : Boolean;
@@ -2040,22 +2078,18 @@ package body Omnid.Txn is
                "committed config corrupt: " & Txt (Pc.Err));
             return;
          end if;
-         declare
-            Pold : constant Toml.Parse_Result_T :=
-              Toml.Parse (Txt (Committed.Text));
-         begin
-            Old := (if Pold.Ok then Pold.Conf
-                    else Cfg.Empty_Config);
-         end;
+         Old := Pc.Conf;
          if Stt.Ok and then Stt.Present then
             Txn := Stt.St.Txn_Id;
          else
             Txn := +New_Txn_Id;
          end if;
          Expected := +Pf.Generate (Pc.Conf, Txt (Txn));
-         Current := Sys.Read_File_Or_Default
-           (Boot_Artifact (S));
-         File_Drift := Current /= Expected;
+         Current := Omnid.Artifact_Read.Read (Boot_Artifact (S));
+         if Current.State = Omnid.Artifact_Read.Unreadable then
+            Res := Errv_Json ("audit", "PF artifact is unreadable"); return;
+         end if;
+         File_Drift := Current.Text /= Expected;
          --  running drift: the recorded state hash vs a fresh
          --  hash over the recorded universe
          if not Stt.Ok then
@@ -2084,8 +2118,9 @@ package body Omnid.Txn is
                     ("audit", "live state hash unavailable: " & Txt (Hx.Err));
                   return;
                end if;
+               Live_Hash := Hx.Err;
                Running_Drift :=
-                 Txt (Hx.Err) /= Txt (Stt.St.State_Hash);
+                 Txt (Live_Hash) /= Txt (Stt.St.State_Hash);
             end;
          else
             --  A committed blob without a recorded live-state identity has
@@ -2094,13 +2129,14 @@ package body Omnid.Txn is
          end if;
          Dv := Drift_Value (Pc.Conf, Old, Sp, Ops);
          Flags := Flags_Of (Dv);
-         Any_Drift :=
-           File_Drift or else Running_Drift
+         Semantic_Drift :=
+           File_Drift
            or else Flags.Iface or else Flags.Wg
            or else Flags.Route or else Flags.Sysctl
            or else Flags.Dhcpd or else Flags.Unbound
            or else Flags.Bgpd or else Flags.Iked
            or else Flags.Resolver;
+         Any_Drift := Semantic_Drift or else Running_Drift;
          if Fix and then Any_Drift then
             declare
                Evd : Jx.Json_Value := Jx.Jobjv;
@@ -2117,14 +2153,20 @@ package body Omnid.Txn is
                Set_Bool (Evd, "iked_drift", Flags.Iked);
                Set_Bool (Evd, "resolver_drift", Flags.Resolver);
                Ev.Emit ("AUDIT_FIX",
-                 "audit --fix: live state drifted from"
-                 & " committed; re-deploying the committed"
-                 & " config",
+                 (if Semantic_Drift then
+                    "audit --fix: live state drifted from"
+                    & " committed; re-deploying the committed config"
+                  else
+                    "audit --fix: recorded state hash is stale;"
+                    & " refreshing it without adapter effects"),
                  Jx.To_Compact (Evd), Ev.Warn);
             end;
             declare
                Rp : constant Str_Or_Err :=
-                 Repair_Locked (S, Ops);
+                 (if not Semantic_Drift and then Stt.Present then
+                    Refresh_State_Hash (S, Stt.St, Txt (Live_Hash))
+                  else
+                    Repair_Locked (S, Ops));
                O : Jx.Json_Value := Jx.Jobjv;
             begin
                if Rp.Ok then
@@ -2215,7 +2257,7 @@ package body Omnid.Txn is
          Stt : constant St.State_Result := St.Read_State (S);
          Txn : US.Unbounded_String;
          Expected : US.Unbounded_String;
-         Actual : US.Unbounded_String;
+         Actual : Omnid.Artifact_Read.Result;
          Drifted : Cfg.Str_Vector.Vector;
          use type Cfg.Str_Vector.Vector;
          Want_Sha : US.Unbounded_String := +"";
@@ -2241,17 +2283,20 @@ package body Omnid.Txn is
             Txn := +New_Txn_Id;
          end if;
          Expected := +Pf.Generate (Pc.Conf, Txt (Txn));
-         Actual := Sys.Read_File_Or_Default (Boot_Artifact (S));
-         if Actual /= Expected then
+         Actual := Omnid.Artifact_Read.Read (Boot_Artifact (S));
+         if Actual.State = Omnid.Artifact_Read.Unreadable then
+            Res := Errv_Json ("audit", "PF artifact is unreadable"); return;
+         end if;
+         if Actual.Text /= Expected then
             Cfg.Str_Vector.Append (Drifted, "pf");
             Want_Sha :=
               +(Sha (Txt (Expected))
                 (Sha (Txt (Expected))'First
                  .. Sha (Txt (Expected))'First + 11));
             Have_Sha :=
-              +(Sha (Txt (Actual))
-                (Sha (Txt (Actual))'First
-                 .. Sha (Txt (Actual))'First + 11));
+              +(Sha (Txt (Actual.Text))
+                (Sha (Txt (Actual.Text))'First
+                 .. Sha (Txt (Actual.Text))'First + 11));
          end if;
          if Cfg.Str_Vector.Is_Empty (Drifted) then
             --  dhcpd / unbound / bgpd artifacts: read directly;
@@ -2270,11 +2315,16 @@ package body Omnid.Txn is
                         & Txt (G.Err));
                      return;
                   end if;
-                  if Sys.Read_File_Or_Default
-                       (Dhcpd_Boot_Artifact (S)) /= G.Err
-                  then
-                     Cfg.Str_Vector.Append (Drifted, "dhcpd");
-                  end if;
+                  declare
+                     Observation : constant Omnid.Artifact_Read.Comparison :=
+                       Omnid.Artifact_Read.Compare (Dhcpd_Boot_Artifact (S), Txt (G.Err));
+                  begin
+                     if Observation = Omnid.Artifact_Read.Unknown then
+                        Res := Errv_Json ("audit", "DHCPD artifact is unreadable"); return;
+                     elsif Observation = Omnid.Artifact_Read.Differs then
+                        Cfg.Str_Vector.Append (Drifted, "dhcpd");
+                     end if;
+                  end;
                end;
             end if;
             --  unbound
@@ -2290,11 +2340,16 @@ package body Omnid.Txn is
                         & Txt (G.Err));
                      return;
                   end if;
-                  if Sys.Read_File_Or_Default
-                       (Unbound_Boot_Artifact (S)) /= G.Err
-                  then
-                     Cfg.Str_Vector.Append (Drifted, "unbound");
-                  end if;
+                  declare
+                     Observation : constant Omnid.Artifact_Read.Comparison :=
+                       Omnid.Artifact_Read.Compare (Unbound_Boot_Artifact (S), Txt (G.Err));
+                  begin
+                     if Observation = Omnid.Artifact_Read.Unknown then
+                        Res := Errv_Json ("audit", "Unbound artifact is unreadable"); return;
+                     elsif Observation = Omnid.Artifact_Read.Differs then
+                        Cfg.Str_Vector.Append (Drifted, "unbound");
+                     end if;
+                  end;
                end;
             end if;
             --  bgpd
@@ -2310,12 +2365,16 @@ package body Omnid.Txn is
                         & Txt (G.Err));
                      return;
                   end if;
-                  if Sys.Read_File_Or_Default
-                       (Join (Txt (S.Artifacts),
-                              "bgpd.conf")) /= G.Err
-                  then
-                     Cfg.Str_Vector.Append (Drifted, "bgpd");
-                  end if;
+                  declare
+                     Observation : constant Omnid.Artifact_Read.Comparison :=
+                       Omnid.Artifact_Read.Compare (Join (Txt (S.Artifacts), "bgpd.conf"), Txt (G.Err));
+                  begin
+                     if Observation = Omnid.Artifact_Read.Unknown then
+                        Res := Errv_Json ("audit", "BGPD artifact is unreadable"); return;
+                     elsif Observation = Omnid.Artifact_Read.Differs then
+                        Cfg.Str_Vector.Append (Drifted, "bgpd");
+                     end if;
+                  end;
                end;
             end if;
             --  iked (root-owned artifact: compare via the RPC)
@@ -2332,9 +2391,9 @@ package body Omnid.Txn is
                         & Txt (G.Err));
                      return;
                   end if;
-                  if not (Sh.Ok and then Sh.Present
-                          and then Sh.Content = G.Err)
-                  then
+                  if not Sh.Ok then
+                     Res := Errv_Json ("audit", "IKED artifact is unreadable"); return;
+                  elsif not Sh.Present or else Sh.Content /= G.Err then
                      Cfg.Str_Vector.Append (Drifted, "iked");
                   end if;
                end;

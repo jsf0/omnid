@@ -1,3 +1,4 @@
+with Omnid.Service_Evidence;
 --  Omnid.Dhcpd — the W4.5.5 port of src/adapters/dhcpd.rs
 --  (the DHCP server adapter, v0.4 + the v0.8.0 shared-network
 --  grouping: artifact + service control).
@@ -72,6 +73,9 @@ package Omnid.Dhcpd is
    --  apply (dhcpd.rs:200): the convergence matrix with the
    --  listen-changed rule.
    ----------------------------------------------------------------
+   function Validate_Text
+     (Text, Tmpdir : String; Test : access function (P : String) return Run_R) return Str_Result;
+
    function Apply
      (C             : Cfg.Config_T;
       Old           : Cfg.Config_T;
@@ -80,7 +84,8 @@ package Omnid.Dhcpd is
       Stop          : access function return Run_R;
       Start         : access function
                        (Listen : Cfg.Str_Vector.Vector)
-                       return Run_R) return Str_Result;
+                       return Run_R;
+      Artifact       : access constant US.Unbounded_String := null) return Str_Result;
 
    ----------------------------------------------------------------
    --  verify (dhcpd.rs:248)
@@ -88,12 +93,18 @@ package Omnid.Dhcpd is
    function Verify
      (C             : Cfg.Config_T;
       Boot_Artifact : String;
-      Running       : access function return Bool_R)
+      Running       : access function return Bool_R;
+      Artifact       : access constant US.Unbounded_String := null)
      return Str_Result;
 
    ----------------------------------------------------------------
    --  state_line (dhcpd.rs:270)
    ----------------------------------------------------------------
+   function Observe
+     (Boot_Artifact : String;
+      Running       : access function return Bool_R)
+     return Omnid.Service_Evidence.Result;
+
    function State_Line
      (Boot_Artifact : String;
       Running       : access function return Bool_R)

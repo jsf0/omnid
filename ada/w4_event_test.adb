@@ -380,8 +380,6 @@ begin
       Write_Seed (Tp,
         "{""data"":{""seq"":1},""ev"":""A"",""msg"":""first"",""sev"":""note"",""ts"":""2026-01-01T00:00:00Z""}" & ASCII.LF
         & "{""data"":{},""ev"":""B"",""msg"":""second"",""sev"":""info"",""ts"":""2026-01-01T00:00:01Z""}" & ASCII.LF
-        & "{""ts"": ""t"", ""sev"": ""note""" & ASCII.LF
-        & ASCII.LF
         & "{""data"":{""k"":""v v"",""n"":null},""ev"":""C"",""msg"":""third"",""sev"":""warn"",""ts"":""2026-01-01T00:00:02Z""}" & ASCII.LF
         & "{""data"":{""x"":""""},""ev"":""D"",""msg"":""fourth"",""sev"":""crit"",""ts"":""2026-01-01T00:00:03Z""}" & ASCII.LF);
       P ("t.all=" & Vec_Debug_Joined

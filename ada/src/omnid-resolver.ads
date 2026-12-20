@@ -1,3 +1,4 @@
+with Omnid.Service_Evidence;
 --  Omnid.Resolver — the W4.5.2 port of src/adapters/resolver.rs
 --  (the resolver adapter, v0.6: dhcpleased config artifact + the
 --  box's own /etc/resolv.conf).
@@ -125,6 +126,11 @@ package Omnid.Resolver is
    --  state_line (resolver.rs:256): the v0.13.1 artifact-hash
    --  form.  (The Rust Result is always Ok — flattened to String.)
    ----------------------------------------------------------------
+   function Observe
+     (Resolv_Artifact : String;
+      Running         : access function return Bool_R)
+     return Omnid.Service_Evidence.Result;
+
    function State_Line
      (Resolv_Artifact : String;
       Running         : access function return Bool_R)

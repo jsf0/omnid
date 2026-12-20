@@ -1,3 +1,4 @@
+with Omnid.Service_Evidence;
 --  Omnid.Iked — the W4.5.6 port of src/adapters/iked.rs
 --  (the IKEv2 daemon adapter, v0.12.0: artifact + service control,
 --  the parent-owned-artifact RPC pattern).
@@ -97,6 +98,9 @@ package Omnid.Iked is
    --  apply (iked.rs:237): deploy via the parent RPC + the
    --  convergence matrix (start / reload / stop).
    ----------------------------------------------------------------
+   function Validate_Text
+     (Present : Boolean; Text : String; Test : access function (Text : String) return Run_R) return Str_Result;
+
    function Apply
      (C             : Cfg.Config_T;
       Old           : Cfg.Config_T;
@@ -106,7 +110,8 @@ package Omnid.Iked is
       Deploy        : access function (Text : String) return Run_R;
       Stop          : access function return Run_R;
       Start         : access function return Run_R;
-      Reload        : access function return Run_R) return Str_Result;
+      Reload        : access function return Run_R;
+      Artifact       : access constant US.Unbounded_String := null) return Str_Result;
 
    ----------------------------------------------------------------
    --  verify (iked.rs:283): enabled <-> running and the
@@ -116,13 +121,20 @@ package Omnid.Iked is
      (C             : Cfg.Config_T;
       Boot_Artifact : String;
       Running       : access function return Bool_R;
-      Show          : access function return Show_R)
+      Show          : access function return Show_R;
+      Artifact       : access constant US.Unbounded_String := null)
      return Str_Result;
 
    ----------------------------------------------------------------
    --  state_line (iked.rs:304) — via the Show RPC (the child can
    --  not read the 0600 artifact), sha256 through the proved core.
    ----------------------------------------------------------------
+   function Observe
+     (Boot_Artifact : String;
+      Running       : access function return Bool_R;
+      Show          : access function return Show_R)
+     return Omnid.Service_Evidence.Result;
+
    function State_Line
      (Boot_Artifact : String;
       Running       : access function return Bool_R;

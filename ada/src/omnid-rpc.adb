@@ -3,6 +3,7 @@ with Interfaces;
 with Omnid.Jsonx;
 with Omnid.Proto;
 with Omnid.Sys;
+with Omnid.Boundary.Rpc_Schema;
 
 package body Omnid.Rpc is
    package Jx renames Omnid.Jsonx;
@@ -130,8 +131,13 @@ package body Omnid.Rpc is
       end if;
       US.Append (Acc, "{" & Jx.Jstr (Name) & ":{");
       case R.Kind is
+         when P.Rq_BgpdTest =>
+            if US.Length (R.Path) /= 0 or else US.Length (R.Content) = 0 then
+               Add_Field (Acc, First, "path", Jx.Jstr (Txt (R.Path)));
+            end if;
+            if US.Length (R.Content) /= 0 then Add_Field (Acc, First, "content", Jx.Jstr (Txt (R.Content))); end if;
          when P.Rq_PfValidate | P.Rq_PfLoad | P.Rq_DhcpdTest
-            | P.Rq_UnboundTest | P.Rq_BgpdTest | P.Rq_ResolvDeploy =>
+            | P.Rq_UnboundTest | P.Rq_ResolvDeploy =>
             Add_Field (Acc, First, "path", Jx.Jstr (Txt (R.Path)));
          when P.Rq_IfShow | P.Rq_IfCreate | P.Rq_IfDestroy | P.Rq_IfUp
             | P.Rq_IfDown =>
@@ -409,11 +415,31 @@ package body Omnid.Rpc is
          if Payload = null or else Payload.Kind /= Jx.J_Obj then
             return Req_Done (Parsed, Bad_Req ("request fields must be an object"));
          end if;
+         declare
+            Field_C : Jx.Json_Object_Maps.Cursor := Payload.O.First;
+         begin
+            while Jx.Json_Object_Maps.Has_Element (Field_C) loop
+               if not Omnid.Boundary.Rpc_Schema.Allowed (Req_Name (K), Jx.Json_Object_Maps.Key (Field_C)) then
+                  return Req_Done (Parsed, Bad_Req ("unknown field for privileged operation"));
+               end if;
+               Jx.Json_Object_Maps.Next (Field_C);
+            end loop;
+         end;
          R := (Ok => True, Req => (Kind => K, others => <>),
                Err => US.Null_Unbounded_String);
          case K is
+            when P.Rq_BgpdTest =>
+               if Pr.Obj_Field (Payload.all, "content") /= null then
+                  if Pr.Obj_Field (Payload.all, "path") /= null or else
+                    not Need_Str (Payload.all, "content", R.Req.Content) or else
+                    US.Length (R.Req.Content) not in 1 .. 4 * 1024 * 1024 then
+                     return Req_Done (Parsed, Bad_Req ("bad BGP artifact field"));
+                  end if;
+               elsif not Need_Str (Payload.all, "path", R.Req.Path) then
+                  return Req_Done (Parsed, Bad_Req ("bad path field"));
+               end if;
             when P.Rq_PfValidate | P.Rq_PfLoad | P.Rq_DhcpdTest
-               | P.Rq_UnboundTest | P.Rq_BgpdTest | P.Rq_ResolvDeploy =>
+               | P.Rq_UnboundTest | P.Rq_ResolvDeploy =>
                if not Need_Str (Payload.all, "path", R.Req.Path) then
                   return Req_Done (Parsed, Bad_Req ("bad path field"));
                end if;
@@ -672,6 +698,16 @@ package body Omnid.Rpc is
          if Payload = null or else Payload.Kind /= Jx.J_Obj then
             return Rsp_Done (Parsed, Bad_Rsp ("response fields must be an object"));
          end if;
+         declare
+            Field_C : Jx.Json_Object_Maps.Cursor := Payload.O.First;
+         begin
+            while Jx.Json_Object_Maps.Has_Element (Field_C) loop
+               if not Omnid.Boundary.Rpc_Schema.Response_Allowed (Name, Jx.Json_Object_Maps.Key (Field_C)) then
+                  return Rsp_Done (Parsed, Bad_Rsp ("unknown privileged response field"));
+               end if;
+               Jx.Json_Object_Maps.Next (Field_C);
+            end loop;
+         end;
          if Name = "Bootstrap" then
             declare U, G : Interfaces.Unsigned_64; begin
                if not Need_U64 (Payload.all, "uid", U)

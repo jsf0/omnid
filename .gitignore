@@ -1,2 +1,3 @@
 __pycache__/
 spark-core/tests/corpus-ct/
+spark-core/tests/out-*/

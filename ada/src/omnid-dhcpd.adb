@@ -1,3 +1,4 @@
+with Omnid.Boundary.Fields;
 --  Omnid.Dhcpd body — the verbatim transcription of
 --  src/adapters/dhcpd.rs (v1.0.4 bd1694b).
 with Ada.Strings.Unbounded;
@@ -5,14 +6,16 @@ with Ada.Containers;
 with Interfaces;
 with Omnid.Cfg;
 with Omnid.Jsonx;
-with Omnid.Net;
 with Omnid.Sys;
+with Omnid.Artifact_Read;
 
 package body Omnid.Dhcpd is
+   use type Omnid.Artifact_Read.Comparison;
+   use type Omnid.Artifact_Read.Status;
+   package BF renames Omnid.Boundary.Fields;
 
    package Sv    renames Cfg.Str_Vector;
    package Sys   renames Omnid.Sys;
-   package Net   renames Omnid.Net;
 
    use type US.Unbounded_String;
    use type Ada.Containers.Count_Type;
@@ -105,19 +108,14 @@ package body Omnid.Dhcpd is
    end Addr_Image;
 
    --  the PROVED core parse (the W4.2 rebasing pattern)
-   function Core_Msg (S : String) return String is
-      Msg : constant String (1 .. S'Length) := S;
-   begin
-      return Msg;
-   end Core_Msg;
 
    --  parse_addr_prefix via the proved core: "10.10.0.0/24" ->
    --  ("10.10.0.0", 24)
    function Parse_Prefix (Prefix : String)
      return Str_Result
    is
-      R : constant Net.Prefix_Result :=
-        Net.Parse_Addr_Prefix (Core_Msg (Prefix));
+      R : constant BF.Prefix_Result :=
+        BF.Parse_Addr_Prefix (Prefix);
    begin
       if R.Ok then
          return (Ok => True,
@@ -155,8 +153,8 @@ package body Omnid.Dhcpd is
       --  plen: recover from the parsed prefix (re-parse for the
       --  length — the core returns it; use the second parse)
       declare
-         R : constant Net.Prefix_Result :=
-           Net.Parse_Addr_Prefix (Core_Msg (Prefix));
+         R : constant BF.Prefix_Result :=
+           BF.Parse_Addr_Prefix (Prefix);
          Plen : constant Natural := Natural (R.Len);
       begin
          US.Append (Acc, ASCII.LF & Close & "subnet "
@@ -334,50 +332,31 @@ package body Omnid.Dhcpd is
    ----------------------------------------------------------------
    --  validate (dhcpd.rs:145)
    ----------------------------------------------------------------
+   function Validate_Text
+     (Text, Tmpdir : String; Test : access function (P : String) return Run_R) return Str_Result is
+      P : constant String := Tmpdir & "/dhcpd-validate.conf";
+      W : constant Sys.Op_Status := Sys.Atomic_Write (P, Text, 8#600#);
+   begin
+      if not W.Ok then return Err (US.To_String (W.Err)); end if;
+      declare R : constant Run_R := Test (P); begin
+         if not R.Ok then return Err (US.To_String (R.Rpc)); end if;
+         if R.Code = 0 then return (Ok => True, Err => US.Null_Unbounded_String); end if;
+         declare Detail : US.Unbounded_String := +Trim_Ascii (US.To_String (R.Err)); begin
+            if US.Length (Detail) = 0 then Detail := +Trim_Ascii (US.To_String (R.Outp)); end if;
+            return Err ("dhcpd -n rejected the config: " & US.To_String (Detail));
+         end;
+      end;
+   end Validate_Text;
+
    function Validate
      (C      : Cfg.Config_T;
       Tmpdir : String;
-      Test   : access function (P : String) return Run_R)
-     return Str_Result
-   is
+      Test   : access function (P : String) return Run_R) return Str_Result is
    begin
-      if not C.Dhcpd.Present then
-         return (Ok => True, Err => US.Null_Unbounded_String);
-      end if;
-      declare
-         G : constant Str_Result := Generate (C);
-      begin
-         if not G.Ok then
-            return G;
-         end if;
-         declare
-            P : constant String :=
-              Tmpdir & "/dhcpd-validate.conf";
-            W : constant Sys.Op_Status :=
-              Sys.Atomic_Write (P, US.To_String (G.Err), 8#600#);
-            R : Run_R;
-         begin
-            if not W.Ok then
-               return Err (US.To_String (W.Err));
-            end if;
-            R := Test (P);
-            if not R.Ok then
-               return Err (US.To_String (R.Rpc));
-            end if;
-            if R.Code = 0 then
-               return (Ok => True, Err => US.Null_Unbounded_String);
-            end if;
-            declare
-               Detail : US.Unbounded_String :=
-                 +Trim_Ascii (US.To_String (R.Err));
-            begin
-               if US.Length (Detail) = 0 then
-                  Detail := +Trim_Ascii (US.To_String (R.Outp));
-               end if;
-               return Err ("dhcpd -n rejected the config: "
-                 & US.To_String (Detail));
-            end;
-         end;
+      if not C.Dhcpd.Present then return (Ok => True, Err => US.Null_Unbounded_String); end if;
+      declare G : constant Str_Result := Generate (C); begin
+         if not G.Ok then return G; end if;
+         return Validate_Text (US.To_String (G.Err), Tmpdir, Test);
       end;
    end Validate;
 
@@ -392,7 +371,8 @@ package body Omnid.Dhcpd is
       Stop          : access function return Run_R;
       Start         : access function
                        (Listen : Cfg.Str_Vector.Vector)
-                       return Run_R) return Str_Result
+                       return Run_R;
+      Artifact       : access constant US.Unbounded_String := null) return Str_Result
    is
       Was_Managed : constant Boolean := Old.Dhcpd.Present;
    begin
@@ -424,20 +404,18 @@ package body Omnid.Dhcpd is
       end if;
       --  Some(d): write the artifact, converge the service
       declare
-         G : constant Str_Result := Generate (C);
+         G : constant Str_Result := (if Artifact /= null then (Ok => True, Err => Artifact.all) else Generate (C));
       begin
          if not G.Ok then
             return G;
          end if;
          declare
-            Current : constant US.Unbounded_String :=
-              Sys.Read_File_Or_Default (Boot_Artifact);
-            Artifact_Changed : constant Boolean :=
-              Current /= G.Err;
-            W : constant Sys.Op_Status :=
-              Sys.Atomic_Write (Boot_Artifact,
-                                US.To_String (G.Err), 8#600#);
+            Current : constant Omnid.Artifact_Read.Result := Omnid.Artifact_Read.Read (Boot_Artifact);
+            Artifact_Changed : constant Boolean := Current.State = Omnid.Artifact_Read.Absent or else Current.Text /= G.Err;
+            W : Sys.Op_Status;
          begin
+            if Current.State = Omnid.Artifact_Read.Unreadable then return Err ("apply dhcpd: installed artifact is unreadable"); end if;
+            W := Sys.Atomic_Write (Boot_Artifact, US.To_String (G.Err), 8#600#);
             if not W.Ok then
                return Err (US.To_String (W.Err));
             end if;
@@ -536,7 +514,8 @@ package body Omnid.Dhcpd is
    function Verify
      (C             : Cfg.Config_T;
       Boot_Artifact : String;
-      Running       : access function return Bool_R)
+      Running       : access function return Bool_R;
+      Artifact       : access constant US.Unbounded_String := null)
      return Str_Result
    is
    begin
@@ -559,16 +538,18 @@ package body Omnid.Dhcpd is
          end if;
       end;
       declare
-         G : constant Str_Result := Generate (C);
+         G : constant Str_Result := (if Artifact /= null then (Ok => True, Err => Artifact.all) else Generate (C));
       begin
          if not G.Ok then
             return G;
          end if;
          declare
-            Have : constant US.Unbounded_String :=
-              Sys.Read_File_Or_Default (Boot_Artifact);
+            Have : constant Sys.Read_Result := Sys.Read_Regfile_Capped (Boot_Artifact, Sys.Artifact_Read_Cap);
          begin
-            if G.Err /= Have then
+            if Have.Kind /= Sys.Read_Ok and then Have.Kind /= Sys.Read_Absent then
+               return Err ("verify dhcpd: installed artifact is unreadable");
+            end if;
+            if G.Err /= Have.Content then
                return Err ("verify dhcpd: installed artifact "
                  & "differs from the committed config");
             end if;
@@ -580,38 +561,22 @@ package body Omnid.Dhcpd is
    ----------------------------------------------------------------
    --  state_line (dhcpd.rs:270)
    ----------------------------------------------------------------
+   function Observe
+     (Boot_Artifact : String;
+      Running       : access function return Bool_R)
+     return Omnid.Service_Evidence.Result is
+      R : constant Bool_R := Running.all;
+      F : constant Sys.Read_Result := Sys.Read_Regfile_Capped (Boot_Artifact, Sys.Artifact_Read_Cap);
+   begin
+      return Service_Evidence.Line ("dhcpd=running:", R.Ok, R.Value, F);
+   end Observe;
+
    function State_Line
      (Boot_Artifact : String;
       Running       : access function return Bool_R)
-     return String
-   is
-      R : constant Bool_R := Running.all;
-      Running_S : constant String :=
-        (if R.Ok and then R.Value then "true" else "false");
-      Artifact : US.Unbounded_String;
-   begin
-      declare
-         F : constant Sys.Read_Result :=
-           Sys.Read_Regfile_Capped (Boot_Artifact, Sys.Artifact_Read_Cap);
-      begin
-         if F.Kind = Sys.Read_Ok then
-            declare
-               H : constant Sys.Hash_Result :=
-                 Sys.Sha256_Hex (US.To_String (F.Content));
-            begin
-               if H.Ok then
-                  Artifact := +H.Hex;
-               else
-                  Artifact := +"<none>";
-               end if;
-            end;
-         else
-            Artifact := +"<none>";
-         end if;
-      end;
-      return "dhcpd=running:" & Running_S
-        & ",artifact:" & US.To_String (Artifact);
-   end State_Line;
+     return String is
+      R : constant Service_Evidence.Result := Observe (Boot_Artifact, Running);
+   begin return (if R.Ok then US.To_String (R.Text) else "<unknown>"); end State_Line;
 
    ----------------------------------------------------------------
    --  drift (dhcpd.rs:282)
@@ -662,10 +627,11 @@ package body Omnid.Dhcpd is
          begin
             if G.Ok then
                declare
-                  Have : constant US.Unbounded_String :=
-                    Sys.Read_File_Or_Default (Boot_Artifact);
+                  Have : constant Omnid.Artifact_Read.Comparison := Omnid.Artifact_Read.Compare (Boot_Artifact, US.To_String (G.Err));
                begin
-                  if G.Err /= Have then
+                  if Have = Omnid.Artifact_Read.Unknown then
+                     Emit ("{" & Omnid.Jsonx.Jstr ("artifact") & ":" & Omnid.Jsonx.Jstr (Artifact_Name) & "," & Omnid.Jsonx.Jstr ("observation") & ":" & Omnid.Jsonx.Jstr ("unreadable") & "}");
+                  elsif Have = Omnid.Artifact_Read.Differs then
                      Emit ("{"
                        & Omnid.Jsonx.Jstr ("artifact") & ":"
                        & Omnid.Jsonx.Jstr (Artifact_Name) & ","

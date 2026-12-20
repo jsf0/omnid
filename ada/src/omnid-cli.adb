@@ -1,3 +1,6 @@
+with Omnid.Public_Wire;
+with Omnid.Boundary.Public_Output;
+with Omnid.Operator_Wire;
 with Ada.Command_Line;
 with Ada.Containers.Indefinite_Ordered_Maps;
 with Ada.Environment_Variables;
@@ -150,9 +153,18 @@ package body Omnid.Cli is
 
    function Daemon_Call
      (Req : Jx.Json_Value; Timeout : Interfaces.Unsigned_64) return Call_R is
+      package W renames Omnid.Operator_Wire;
+      Command : constant W.Command := W.Decode (Req);
+      function Canonical_Line return String is
+         V : Jx.Json_Value := W.Encode (Command);
+         S : constant String := Jx.To_Compact (V);
+      begin Jx.Free_Json (V); return S; end Canonical_Line;
       Fd : IC.int;
       Conn : Sys.Conn_State;
    begin
+      if not W.Accepted (Command) then
+         return (Ok => True, Value => W.Failure (Command), Err => US.Null_Unbounded_String);
+      end if;
       Fd := Proto.Connect_Unix (Socket_Path);
       if Fd < 0 then
          return (Ok => False, Err => +("daemon not reachable at " & Socket_Path),
@@ -161,7 +173,7 @@ package body Omnid.Cli is
       Sys.Set_Socket_Timeouts (Fd, Timeout);
       declare
          W : constant Sys.Op_Status :=
-           Proto.Write_Line (Fd, Jx.To_Compact (Req));
+           Proto.Write_Line (Fd, Canonical_Line);
       begin
          if not W.Ok then
             Csys.C_Close (Fd);
@@ -177,10 +189,14 @@ package body Omnid.Cli is
             return (Ok => False, Err => +"read failed", others => <>);
          end if;
          declare
-            P : constant Jx.Parse_Result := Jx.Parse_Ok (Proto.Trim (Txt (L.Line)));
+            P : Jx.Parse_Result := Jx.Parse_Ok (Proto.Trim (Txt (L.Line)));
          begin
             if not P.Ok then
                return (Ok => False, Err => +"bad daemon response", others => <>);
+            end if;
+            if not Omnid.Public_Wire.Valid_Reply (W.B.Action (W.Plan (Command)), P.Value) then
+               Jx.Free_Json (P.Value);
+               return (Ok => False, Err => +"invalid daemon reply for operation", others => <>);
             end if;
             return (Ok => True, Value => P.Value, Err => US.Null_Unbounded_String);
          end;
@@ -227,6 +243,8 @@ package body Omnid.Cli is
                     & Hex (N mod 16 + 1));
                   I := I + 2;
                end;
+            elsif Raw (I) = ASCII.DEL then
+               US.Append (Acc, "\u007f"); I := I + 1;
             else
                US.Append (Acc, Raw (I));
                I := I + 1;
@@ -235,6 +253,12 @@ package body Omnid.Cli is
          return US.To_String (Acc);
       end;
    end Display_Text;
+
+   function Safe_Arg (S : String) return String is
+      D : constant String := Display_Text (S);
+   begin
+      if D = S then return Jx.Jstr (S); else return D; end if;
+   end Safe_Arg;
 
    procedure Append_Line
      (Acc : in out US.Unbounded_String; S : String) is
@@ -253,7 +277,7 @@ package body Omnid.Cli is
             while E <= Text'Last and then Text (E) /= ASCII.LF loop
                E := E + 1;
             end loop;
-            Append_Line (Acc, "  " & Text (Pos .. E - 1));
+            Append_Line (Acc, "  " & Display_Text (Text (Pos .. E - 1)));
             Pos := E + 1;
          end;
       end loop;
@@ -275,7 +299,7 @@ package body Omnid.Cli is
             while Jx.Json_Vectors.Has_Element (C) loop
                Append_Line
                  (Acc, "  " & Label
-                  & Jx.To_Compact (Jx.Json_Vectors.Element (C).all));
+                  & Display_Text (Jx.To_Compact (Jx.Json_Vectors.Element (C).all)));
                Jx.Json_Vectors.Next (C);
             end loop;
          end;
@@ -293,7 +317,7 @@ package body Omnid.Cli is
             Sha : constant String := Str_Field (Resp, "committed_sha256", "none");
          begin
             Append_Line (Acc, "committed       : "
-              & Prefix16 (Sha)
+              & Display_Text (Prefix16 (Sha))
               & " (" & Display_Text
                 (Str_Field (Resp, "committed_comment", "no commits yet")) & ")");
          end;
@@ -316,8 +340,8 @@ package body Omnid.Cli is
             Live : constant String := Str_Field (Resp, "live_sha", "?");
             Rec  : constant String := Str_Field (Resp, "recorded_sha", "<none>");
          begin
-            Append_Line (Acc, "live    : " & Live);
-            Append_Line (Acc, "recorded: " & Rec);
+            Append_Line (Acc, "live    : " & Display_Text (Live));
+            Append_Line (Acc, "recorded: " & Display_Text (Rec));
             Append_Line (Acc, "match   : " & Bool_Text (Live = Rec));
             declare
                P : constant Proto.String_Field := Proto.Get_String (Resp, "preimage");
@@ -337,7 +361,7 @@ package body Omnid.Cli is
                      declare
                         E : constant Jx.Json_Ref := Jx.Json_Vectors.Element (C);
                      begin
-                        if E.Kind = Jx.J_Str then Append_Line (Acc, Txt (E.S));
+                        if E.Kind = Jx.J_Str then Append_Line (Acc, Display_Text (Txt (E.S)));
                         else Append_Line (Acc, ""); end if;
                      end;
                      Jx.Json_Vectors.Next (C);
@@ -433,7 +457,7 @@ package body Omnid.Cli is
         or else Bool_Field (V, "resolver_drift");
    end Audit_Drift;
 
-   function Render_Response
+   function Render_Internal
      (Op          : String;
       Audit_Quiet : Boolean;
       CR          : in out Call_R) return Render_Result
@@ -442,7 +466,7 @@ package body Omnid.Cli is
    begin
       if not CR.Ok then
          R.Code := 3;
-         R.Stderr := +("omnid: " & Txt (CR.Err)
+         R.Stderr := +("omnid: " & Display_Text (Txt (CR.Err))
            & " - is omnidd running?" & ASCII.LF);
          return R;
       end if;
@@ -468,8 +492,8 @@ package body Omnid.Cli is
 
       R.Code := 1;
       R.Stderr := +("FAILED at stage "
-        & Str_Field (CR.Value, "stage", "?")
-        & ": " & Str_Field (CR.Value, "detail", "") & ASCII.LF);
+        & Display_Text (Str_Field (CR.Value, "stage", "?"))
+        & ": " & Display_Text (Str_Field (CR.Value, "detail", "")) & ASCII.LF);
       declare
          Rv : constant Jx.Json_Ref := Proto.Obj_Field (CR.Value, "revert");
       begin
@@ -477,7 +501,7 @@ package body Omnid.Cli is
             if Bool_Field (Rv.all, "ok") then
                US.Append
                  (R.Stderr, "  auto-revert: applied and VERIFIED (rung: "
-                  & Str_Field (Rv.all, "rung", "?") & ")" & ASCII.LF);
+                  & Display_Text (Str_Field (Rv.all, "rung", "?")) & ")" & ASCII.LF);
             else
                US.Append
                  (R.Stderr, "  auto-revert FAILED - MANUAL CONSOLE INTERVENTION MAY BE REQUIRED"
@@ -486,6 +510,20 @@ package body Omnid.Cli is
             end if;
          end if;
       end;
+      return R;
+   end Render_Internal;
+
+   function Render_Response
+     (Op          : String;
+      Audit_Quiet : Boolean;
+      CR          : in out Call_R) return Render_Result
+   is
+      package O renames Omnid.Boundary.Public_Output;
+      R : constant Render_Result := Render_Internal (Op, Audit_Quiet, CR);
+   begin
+      if not O.Printable (Txt (R.Stdout), O.Report) or else not O.Printable (Txt (R.Stderr), O.Report) then
+         return (Code => 3, Stderr => +("omnid: unsafe or oversized response" & ASCII.LF), others => <>);
+      end if;
       return R;
    end Render_Response;
 
@@ -608,7 +646,7 @@ package body Omnid.Cli is
 
       procedure Reject (Reason : String) is
       begin
-         Put_Err ("omnid: " & Reason);
+         Put_Err ("omnid: " & Display_Text (Reason));
          Jx.Free_Json (Req);
          Ada.Command_Line.Set_Exit_Status (2);
       end Reject;
@@ -648,7 +686,7 @@ package body Omnid.Cli is
                      begin
                         if not N.Ok then
                            Put_Err ("omnid: --confirm needs a non-negative integer (got Some("
-                             & Jx.Jstr (Ada.Command_Line.Argument (I)) & "))");
+                             & Safe_Arg (Ada.Command_Line.Argument (I)) & "))");
                            Ada.Command_Line.Set_Exit_Status (2); return;
                         end if;
                         Jx.Set (Req, "confirm_secs", Jx.Jintv (N.N));
@@ -666,7 +704,7 @@ package body Omnid.Cli is
                      end if;
                      Jx.Set (Req, "comment", Jx.Jstrv (Ada.Command_Line.Argument (I)));
                   else
-                     Put_Err ("omnid: unknown flag " & Jx.Jstr (F));
+                     Put_Err ("omnid: unknown flag " & Safe_Arg (F));
                      Ada.Command_Line.Set_Exit_Status (2); return;
                   end if;
                end;
@@ -702,7 +740,7 @@ package body Omnid.Cli is
               Sys.Read_Regfile_Capped (Path, Sys.Config_Read_Cap);
          begin
             if R.Kind /= Sys.Read_Ok then
-               Put_Err ("omnid: read " & Path & ": " & Sys.Read_Kind'Image (R.Kind));
+               Put_Err ("omnid: read " & Display_Text (Path) & ": " & Sys.Read_Kind'Image (R.Kind));
                Ada.Command_Line.Set_Exit_Status (2); return;
             end if;
             Jx.Set (Req, "content", Jx.Jstrv (Txt (R.Content)));
@@ -717,7 +755,7 @@ package body Omnid.Cli is
                elsif F = "--quiet" or else F = "-q" then
                   Audit_Quiet := True;
                else
-                  Put_Err ("omnid: unknown audit flag " & Jx.Jstr (F));
+                  Put_Err ("omnid: unknown audit flag " & Safe_Arg (F));
                   Ada.Command_Line.Set_Exit_Status (2); return;
                end if;
             end;
@@ -761,7 +799,7 @@ package body Omnid.Cli is
                Jx.Set (Req, "op", Jx.Jstrv ("secret_rm"));
                Jx.Set (Req, "name", Jx.Jstrv (Ada.Command_Line.Argument (3)));
             else
-               Put_Err ("omnid: unknown secret subcommand " & Jx.Jstr (Sub));
+               Put_Err ("omnid: unknown secret subcommand " & Safe_Arg (Sub));
                Ada.Command_Line.Set_Exit_Status (2); return;
             end if;
          end;
@@ -811,7 +849,7 @@ package body Omnid.Cli is
                         N : constant U64_R := Parse_U64 (F);
                      begin
                         if not N.Ok then
-                           Put_Err ("omnid: unknown log flag " & Jx.Jstr (F));
+                           Put_Err ("omnid: unknown log flag " & Safe_Arg (F));
                            Ada.Command_Line.Set_Exit_Status (2); return;
                         end if;
                         if Saw_Count then
@@ -834,7 +872,7 @@ package body Omnid.Cli is
             if Min_Present then Jx.Set (Req, "min_sev", Jx.Jstrv (Txt (Min))); end if;
          end;
       else
-         Put_Err ("omnid: unknown op " & Jx.Jstr (Txt (Op)));
+         Put_Err ("omnid: unknown op " & Safe_Arg (Txt (Op)));
          Usage;
          Ada.Command_Line.Set_Exit_Status (2);
          return;

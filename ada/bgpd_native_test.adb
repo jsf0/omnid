@@ -127,6 +127,12 @@ procedure Bgpd_Native_Test is
    end Typed_Config;
 
    Root : constant String := Ada.Command_Line.Argument (1);
+
+   function Fixture_Validator (Path, Content : String) return Bg.Run_R is
+      pragma Unreferenced (Path, Content);
+   begin return (Ok => True, Code => 0, others => <>); end Fixture_Validator;
+   function Prepare_Fixture (C : Cfg.Config_T) return Bg.Prepared is
+     (Bg.Prepare (C, Root, Fixture_Validator'Access));
    Art  : constant String := Root & "/bgpd.conf";
    Is_Running : Boolean := True;
    Stop_Code : Integer := 0;
@@ -193,7 +199,8 @@ procedure Bgpd_Native_Test is
               Rpc => US.Null_Unbounded_String);
    end H_Reset;
 
-   function H_Test (Path : String) return Bg.Run_R is
+   function H_Test (Path, Content : String) return Bg.Run_R is
+      pragma Unreferenced (Content);
    begin
       Validate_Text := Omnid.Sys.Read_File_Or_Default (Path);
       return
@@ -206,7 +213,7 @@ procedure Bgpd_Native_Test is
 
    procedure Apply_Config (C, Old : Cfg.Config_T) is
       R : constant Bg.Str_Result :=
-        Bg.Apply (C, Old, Art, H_Running'Access, H_Stop'Access,
+        Bg.Apply (Prepare_Fixture (C), Old, Art, H_Running'Access, H_Stop'Access,
                   H_Start'Access, H_Reload'Access, H_Reset'Access);
    begin
       if not R.Ok then
@@ -662,7 +669,7 @@ begin
       Is_Running := True;
       Stop_Code := 1;
       Clear_Ops;
-      R := Bg.Apply (C, C, Art, H_Running'Access, H_Stop'Access,
+      R := Bg.Apply (Prepare_Fixture (C), C, Art, H_Running'Access, H_Stop'Access,
                      H_Start'Access, H_Reload'Access, H_Reset'Access);
       Expect_Ops ("native repair with unsuccessful stop", "stop;");
       if R.Ok or else not Is_Running
@@ -684,7 +691,7 @@ begin
       Is_Running := False;
       Start_Code := 1;
       Clear_Ops;
-      R := Bg.Apply (C, C, Art, H_Running'Access, H_Stop'Access,
+      R := Bg.Apply (Prepare_Fixture (C), C, Art, H_Running'Access, H_Stop'Access,
                      H_Start'Access, H_Reload'Access, H_Reset'Access);
       Expect_Ops ("unsuccessful native start", "start;");
       if R.Ok or else not Contains (US.To_String (R.Err), "bgpd start")

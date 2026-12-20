@@ -55,6 +55,12 @@ if diff -u "$OUT/oracle-sysctl.txt" "$OUT/ada-sysctl.txt" \
   rm -rf "$OROOT" "$AROOT"
   exit 0
 else
+  if python3 "$T/security_sysctl_parity.py" "$OUT/oracle-sysctl.txt" "$OUT/ada-sysctl.txt"; then
+    L=$(wc -l < "$OUT/ada-sysctl.txt" | tr -d ' ')
+    echo "PASS parity [sysctl] ($L lines + intentional unreadable-observation divergence)"
+    rm -rf "$OROOT" "$AROOT"
+    exit 0
+  fi
   echo "FAIL parity [sysctl] — see $OUT/diff-sysctl.txt"
   head -40 "$OUT/diff-sysctl.txt"
   exit 1

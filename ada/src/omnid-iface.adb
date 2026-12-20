@@ -1,8 +1,9 @@
+with Omnid.Boundary.Fields;
 --  Omnid.Iface body — see omnid-iface.ads for the port map.
 --
 --  Proof-relevant note: this is the plain-Ada W4 shell lane (no
 --  gnatprove obligations); the PROVED core carries the addr-prefix
---  parse (Omnid.Net.Parse_Addr_Prefix), the secret path fence
+--  parse (BF.Parse_Addr_Prefix), the secret path fence
 --  (Omnid.Valid.Valid_Secret_Path) and the artifact hash
 --  (Omnid.Sha256 via Sys.Sha256_Hex).
 with Ada.Containers;
@@ -10,16 +11,17 @@ with Ada.Strings.Unbounded;
 with Interfaces;
 with Omnid.Cfg;
 with Omnid.Jsonx;
-with Omnid.Net;
 with Omnid.Sys;
-with Omnid.Valid;
+with Omnid.Artifact_Read;
 
 package body Omnid.Iface is
+   use type Omnid.Artifact_Read.Comparison;
+   use type Omnid.Artifact_Read.Status;
+   package BF renames Omnid.Boundary.Fields;
 
    use type Replies.Observation_Kind;
    use type Replies.Row_Kind;
    package Sys   renames Omnid.Sys;
-   package Net   renames Omnid.Net;
    package Apv   renames Ap_Vector;
    package Strv  renames Cfg.Str_Vector;
    package Ifm   renames Cfg.Iface_Maps;
@@ -31,17 +33,11 @@ package body Omnid.Iface is
    use type US.Unbounded_String;
    use type Sys.Read_Kind;
 
-   Max_Core_Input : constant := Omnid.Valid.Max_Input;
 
    function "+"
      (S : String) return US.Unbounded_String
      renames US.To_Unbounded_String;
 
-   function Core_Msg (S : String) return String is
-      Msg : constant String (1 .. S'Length) := S;
-   begin
-      return Msg;
-   end Core_Msg;
 
    function Err (S : String) return Str_Result is
      ((Ok => False, Err => +S));
@@ -813,14 +809,9 @@ package body Omnid.Iface is
    end Secret_Path_Error;
 
    function Read_Secret_File (F : String) return Str_Result is
-      Path_Ok : Boolean;
+      Path_Check : constant BF.Admission := BF.Admit (BF.Secret_Path, F);
    begin
-      if F'Length <= Max_Core_Input then
-         Path_Ok := Omnid.Valid.Valid_Secret_Path (Core_Msg (F));
-      else
-         Path_Ok := False;
-      end if;
-      if not Path_Ok then
+      if not BF.Accepted (Path_Check) then
          declare
             R : Str_Result;
          begin
@@ -829,7 +820,7 @@ package body Omnid.Iface is
          end;
       end if;
       declare
-         RR : constant Sys.Read_Result := Sys.Read_Regfile_Capped (F, Sys.Secret_Read_Cap);
+         RR : constant Sys.Read_Result := Sys.Read_Regfile_Capped (BF.Bytes (Path_Check), Sys.Secret_Read_Cap);
       begin
          if RR.Kind = Sys.Read_Absent then
             return Err ("secret file " & F
@@ -964,10 +955,12 @@ package body Omnid.Iface is
          end;
       end if;
       declare
-         Current : constant US.Unbounded_String :=
-           Sys.Read_File_Or_Default (Path);
+         Current : constant Omnid.Artifact_Read.Result := Omnid.Artifact_Read.Read (Path);
       begin
-         if Current = Text then
+         if Current.State = Omnid.Artifact_Read.Unreadable then
+            R := (Ok => False, Err => +"wireless artifact is unreadable"); return;
+         end if;
+         if Current.Text = Text then
             R := (Ok => True, Err => US.Null_Unbounded_String);
             return;
          end if;
@@ -1008,22 +1001,20 @@ package body Omnid.Iface is
          declare
             Ip : constant String := Element (C);
          begin
-            if Ip'Length <= Max_Core_Input then
-               declare
-                  R : constant Net.Prefix_Result :=
-                    Net.Parse_Addr_Prefix (Core_Msg (Ip));
-               begin
-                  if R.Ok then
-                     declare
-                        E : constant Addr_Prefix_T :=
-                          (Addr => +Addr_Image (R.Addr),
-                           Prefix => Interfaces.Unsigned_8 (R.Len));
-                     begin
-                        Apv.Append (V, E);
-                     end;
-                  end if;
-               end;
-            end if;
+            declare
+               R : constant BF.Prefix_Result :=
+                 BF.Parse_Addr_Prefix (Ip);
+            begin
+               if R.Ok then
+                  declare
+                     E : constant Addr_Prefix_T :=
+                       (Addr => +Addr_Image (R.Addr),
+                        Prefix => Interfaces.Unsigned_8 (R.Len));
+                  begin
+                     Apv.Append (V, E);
+                  end;
+               end if;
+            end;
          end;
          C := Next (C);
       end loop;
@@ -1671,8 +1662,7 @@ package body Omnid.Iface is
                declare
                   Path : constant String :=
                     Hostname_Artifact_Path (Artifacts, Name);
-                  Disk : constant US.Unbounded_String :=
-                    Sys.Read_File_Or_Default (Path);
+                  Disk : constant Omnid.Artifact_Read.Result := Omnid.Artifact_Read.Read (Path);
                   Rr   : constant Resolve_Result :=
                     Resolve_Wireless (Icfg.Wireless);
                begin
@@ -1686,7 +1676,10 @@ package body Omnid.Iface is
                      if not G.Ok then
                         return G;
                      end if;
-                     if Disk /= G.Err then
+                     if Disk.State = Omnid.Artifact_Read.Unreadable then
+                        return Err ("verify iface " & Name & ": wireless artifact is unreadable");
+                     end if;
+                     if Disk.Text /= G.Err then
                         return Err ("verify iface " & Name
                           & ": wireless artifact mismatch");
                      end if;
@@ -1888,8 +1881,7 @@ package body Omnid.Iface is
                         Path : constant String :=
                           Hostname_Artifact_Path
                             (Artifacts, Name);
-                        Disk : constant US.Unbounded_String :=
-                          Sys.Read_File_Or_Default (Path);
+                        Disk : constant Omnid.Artifact_Read.Result := Omnid.Artifact_Read.Read (Path);
                         Rr : constant Resolve_Result :=
                           Resolve_Wireless (Icfg.Wireless);
                         Want : US.Unbounded_String;
@@ -1916,7 +1908,10 @@ package body Omnid.Iface is
                              "{""wireless"":" & Jstr
                                ("wireless: wpakey unresolved")
                              & "}"));
-                        elsif Disk /= Want then
+                        elsif Disk.State = Omnid.Artifact_Read.Unreadable then
+                           Push (Obj_Iface_Issues (Name,
+                             "{""wireless"":""hostname artifact unreadable""}"));
+                        elsif Disk.Text /= Want then
                            Push (Obj_Iface_Issues (Name,
                              "{""wireless"":" & Jstr
                                ("hostname artifact drift") & "}"));
@@ -1938,10 +1933,12 @@ package body Omnid.Iface is
                            Path : constant String :=
                              Hostname_Artifact_Path
                                (Artifacts, Name);
-                           Disk : constant US.Unbounded_String :=
-                             Sys.Read_File_Or_Default (Path);
+                           Disk : constant Omnid.Artifact_Read.Result := Omnid.Artifact_Read.Read (Path);
                         begin
-                           if Disk /= US.Null_Unbounded_String then
+                           if Disk.State = Omnid.Artifact_Read.Unreadable then
+                              Push (Obj_Iface_Issues (Name,
+                                "{""wireless"":""torn-down artifact unreadable""}"));
+                           elsif Disk.Text /= US.Null_Unbounded_String then
                               Push (Obj_Iface_Issues (Name,
                                 "{""wireless"":" & Jstr
                                   ("torn-down artifact not empty")

@@ -37,6 +37,12 @@ if diff -u "$OUT/oracle-pf.txt" "$OUT/ada-pf.txt" \
   rm -rf "$OROOT" "$AROOT"
   exit 0
 else
+  if python3 "$T/security_pf_parity.py" "$OUT/oracle-pf.txt" "$OUT/ada-pf.txt"; then
+    L=$(wc -l < "$OUT/ada-pf.txt" | tr -d ' ')
+    echo "PASS parity [pf] ($L lines + intentional exact-marker hash divergence)"
+    rm -rf "$OROOT" "$AROOT"
+    exit 0
+  fi
   echo "FAIL parity [pf] — see $OUT/diff-pf.txt"
   head -60 "$OUT/diff-pf.txt"
   exit 1

@@ -22,6 +22,7 @@ with Interfaces.C.Strings;
 with System;
 with Omnid.Csys;
 with Omnid.Sys;
+with Omnid.Artifact_Read;
 
 procedure W4_Sys_Test is
 
@@ -37,6 +38,7 @@ procedure W4_Sys_Test is
    use type IC.unsigned;
    use type Csys.Open_Flags_T;
    use type Interfaces.Unsigned_32;
+   use type Omnid.Artifact_Read.Status;
    use type Interfaces.Unsigned_64;
    use type Sys.Read_Kind;
    use type Sys.Line_Kind;
@@ -414,22 +416,26 @@ begin
 
          --  read_file_or_default
          declare
-            D1 : constant US.Unbounded_String :=
-              Sys.Read_File_Or_Default (Dir & "/missing-file");
+            D1 : constant Omnid.Artifact_Read.Result :=
+              Omnid.Artifact_Read.Read (Dir & "/missing-file");
          begin
-            P ("readfile_or_default.missing=ok," & Dec (U (D1)'Length));
+            P ("readfile_or_default.missing=ok," & Dec (U (D1.Text)'Length));
          end;
          declare
-            D2 : constant US.Unbounded_String :=
-              Sys.Read_File_Or_Default (Dir & "/small");
+            D2 : constant Omnid.Artifact_Read.Result :=
+              Omnid.Artifact_Read.Read (Dir & "/small");
          begin
-            P ("readfile_or_default.regular=ok," & Dec (U (D2)'Length));
+            P ("readfile_or_default.regular=ok," & Dec (U (D2.Text)'Length));
          end;
          declare
-            D3 : constant US.Unbounded_String :=
-              Sys.Read_File_Or_Default (Dir & "/planted.fifo");
+            D3 : constant Omnid.Artifact_Read.Result :=
+              Omnid.Artifact_Read.Read (Dir & "/planted.fifo");
          begin
-            P ("readfile_or_default.fifo=ok," & Dec (U (D3)'Length));
+            if D3.State = Omnid.Artifact_Read.Unreadable then
+               P ("readfile_or_default.fifo=err:unreadable");
+            else
+               P ("readfile_or_default.fifo=ok," & Dec (U (D3.Text)'Length));
+            end if;
          end;
 
          --  atomic_write: slots 0,1 (replace), 2 (mode644),

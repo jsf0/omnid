@@ -78,6 +78,7 @@ package Omnid.Wg is
       Pka_Present   : Boolean := False;
       Pka           : Interfaces.Unsigned_32 := 0;
       Endpoint      : Ep_R;
+      Endpoint_Unavailable : Boolean := False;
       Aips          : Cfg.Str_Vector.Vector;   --  SORTED at parse end
    end record;
 
@@ -86,6 +87,7 @@ package Omnid.Wg is
 
    --  WgIfaceState (wg.rs:66)
    type Wg_Iface_State_T is record
+      Observation_Valid : Boolean := True;
       Port_Present  : Boolean := False;
       Port          : Interfaces.Unsigned_16 := 0;
       Pubkey_Present : Boolean := False;

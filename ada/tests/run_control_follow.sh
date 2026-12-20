@@ -5,8 +5,8 @@ T=$(cd "$(dirname "$0")" && pwd)
 A=$(cd "$T/.." && pwd)
 OUT="$T/out/control-follow"
 mkdir -p "$OUT" "$A/obj" "$A/bin"
-SOCK=/tmp/omnid-follow-fixture.$$.sock
-CSOCK=/tmp/omnid-control-follow.$$.sock
+SOCK=${OMNID_TEST_FIXTURE_SOCKET:-/tmp/omnid-follow-fixture.$$.sock}
+CSOCK=${OMNID_TEST_CONTROL_SOCKET:-/tmp/omnid-control-follow.$$.sock}
 TOKEN="$OUT/control-token"
 CPID=""
 FPID=""
@@ -170,6 +170,11 @@ if ! kill -0 "$CPID" 2>/dev/null; then
 fi
 control_status_bounded status-after-disconnect || exit 1
 stop_fixture
+
+if [ "${1:-}" = --stream-parity-only ]; then
+  echo "PASS streaming CLI/control bytes and requests, idle/retry, concurrent status and disconnect"
+  exit 0
+fi
 
 # Saturating follow streams must not starve ordinary operations.  The
 # pre-gate implementation lets all eight workers park here indefinitely.

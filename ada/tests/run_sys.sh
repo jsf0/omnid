@@ -36,8 +36,8 @@ for MODE in main harden-child harden-parent; do
 
   # the asserted divergence is excluded from the parity diff and
   # checked per side below
-  grep -v '^sha256.over1m=' "$OUT/oracle-$MODE.txt" > "$OUT/oracle-$MODE.f"
-  grep -v '^sha256.over1m=' "$OUT/ada-$MODE.txt" > "$OUT/ada-$MODE.f"
+  grep -v -e '^sha256.over1m=' -e '^readfile_or_default.fifo=' "$OUT/oracle-$MODE.txt" > "$OUT/oracle-$MODE.f"
+  grep -v -e '^sha256.over1m=' -e '^readfile_or_default.fifo=' "$OUT/ada-$MODE.txt" > "$OUT/ada-$MODE.f"
 
   if diff -u "$OUT/oracle-$MODE.f" "$OUT/ada-$MODE.f" \
        > "$OUT/diff-$MODE.txt"; then
@@ -48,6 +48,27 @@ for MODE in main harden-child harden-parent; do
     FAIL=$((FAIL + 1))
   fi
 done
+
+# The former empty-on-error FIFO result is an intentional fail-closed
+# divergence, not a fixture change: preserve the oracle's legacy line and
+# require the new Unreadable result independently in the main mode that
+# executes the artifact sequence.
+for MODE in main; do
+  grep -qx 'readfile_or_default.fifo=err:unreadable' "$OUT/ada-$MODE.txt" || {
+    echo "FAIL unreadable-artifact divergence [$MODE]"; exit 1; }
+  grep -qx 'readfile_or_default.fifo=ok,0' "$OUT/oracle-$MODE.txt" || {
+    echo "FAIL legacy oracle artifact case [$MODE]"; exit 1; }
+done
+# Both harden modes are dedicated confinement probes and end before the
+# main artifact sequence.  Requiring its output there is an unreachable
+# assertion, not additional coverage.
+for MODE in harden-child harden-parent; do
+  if grep -q '^readfile_or_default.fifo=' "$OUT/ada-$MODE.txt"; then
+    echo "FAIL unreadable-artifact divergence [$MODE reached main-only case]"
+    exit 1
+  fi
+done
+echo "PASS intentional divergence [unreadable artifact]"
 
 # Regression: a background child with redirected stdio must release the
 # captured pipes immediately; it must not hold them via duplicate descriptors.

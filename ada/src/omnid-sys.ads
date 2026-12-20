@@ -20,6 +20,8 @@
 with Interfaces;
 with Interfaces.C;
 with Ada.Containers.Indefinite_Vectors;
+with Ada.Containers.Indefinite_Ordered_Maps;
+with Omnid.Boundary.Directory_Entries;
 with Ada.Strings.Unbounded;
 
 package Omnid.Sys is
@@ -28,6 +30,18 @@ package Omnid.Sys is
    package String_Vectors is new Ada.Containers.Indefinite_Vectors
      (Positive, String);
    subtype String_Vector is String_Vectors.Vector;
+   use type Interfaces.Unsigned_64;
+   package Name_Size_Maps is new Ada.Containers.Indefinite_Ordered_Maps
+     (Key_Type => String, Element_Type => Interfaces.Unsigned_64);
+   subtype Directory_Rule is Omnid.Boundary.Directory_Entries.Rule;
+   type Directory_Result is record
+      Ok : Boolean := False;
+      Err : US.Unbounded_String;
+      Entries : Name_Size_Maps.Map;
+   end record;
+   function List_Managed (Directory : String; Rule : Directory_Rule) return Directory_Result;
+   function Ensure_Managed_Directory (Directory : String) return Boolean;
+   function Managed_Size (Path : String) return Interfaces.C.long;
 
    use type Interfaces.Unsigned_64;
    use type Interfaces.C.int;
@@ -51,7 +65,7 @@ package Omnid.Sys is
    State_Read_Cap    : constant := 16 * 1024 * 1024;
    History_Read_Cap  : constant := 16 * 1024 * 1024;
    Artifact_Read_Cap : constant := 16 * 1024 * 1024;
-   Event_Read_Cap    : constant := Max_Hash_Input;
+   Event_Read_Cap    : constant := 2 * Max_Hash_Input + 64 * 1024; -- rotation plus one admitted record
    Resolver_Read_Cap : constant := 64 * 1024;
 
    ----------------------------------------------------------------
@@ -151,6 +165,10 @@ package Omnid.Sys is
    function Read_Regfile_Capped
      (Path : String; Cap : Interfaces.Unsigned_64) return Read_Result;
 
+   --  Watch descriptors are nonblocking, no-follow, regular files; the
+   --  same opened object is retained for kqueue vnode monitoring.
+   function Open_Watched_File (Path : String) return Interfaces.C.int;
+
    --  Privileged source-file read: anchored openat traversal rejects
    --  symlink components, then fstat on the opened inode enforces
    --  regular/single-link and a hard byte cap. Root_Secret additionally
@@ -159,7 +177,10 @@ package Omnid.Sys is
      (Path : String; Cap : Interfaces.Unsigned_64;
       Root_Secret : Boolean) return Read_Result;
 
+   -- Legacy differential-fixture compatibility only; forbidden in ada/src.
+   -- Absent returns empty. Any other read failure raises instead of defaulting.
    function Read_File_Or_Default (Path : String) return US.Unbounded_String;
+
 
    --  UTF-8 validation shared with CLI secret stdin (read_to_string
    --  and String::from_utf8 semantics); does not normalize the bytes.
@@ -176,6 +197,9 @@ package Omnid.Sys is
       Err : US.Unbounded_String;   --  diagnostics; text not compared
    end record;
 
+   function Cleanup_Managed (Directory : String; Wireguard_Only : Boolean := False) return Op_Status;
+   function Rename_Managed (From_Path, To_Path : String) return Op_Status;
+   function Append_Managed (Path, Content : String) return Op_Status;
    function Atomic_Write
      (Path    : String;
       Content : String;
@@ -197,6 +221,8 @@ package Omnid.Sys is
    function Stage_Privileged_At
      (Path, Stage_Dir, Leaf : String;
       Cap : Interfaces.Unsigned_64) return Stage_Result;
+   --  Stage supplied immutable BGP bytes; no child-selected source pathname.
+   function Stage_Bgpd_Bytes (Content : String; Stage_Dir : String := PRIV_STAGE_DIR) return Stage_Result;
    function Stage_Privileged
      (Path, Leaf : String; Cap : Interfaces.Unsigned_64) return Stage_Result;
 

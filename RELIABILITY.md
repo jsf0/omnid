@@ -227,10 +227,12 @@ lines, successful `one.one.one.one` resolution, and a successful TCP connect to
 
 ## Residual operational risks
 
-1. **History is not bounded.** At 4,554 entries the index is 1,115,758 bytes;
-   `omnid history` took 1.01 seconds and 14,340 KiB peak RSS on r1. A retention
-   design must preserve rollback semantics and crash safety; it should not be
-   improvised by deleting blobs or truncating the index.
+1. **History growth requires a manual retention decision.** The supported
+   `omnid history prune --keep N --archive DIR` operation preserves a complete
+   root-only archive, verifies retained identities, uses the exclusive store
+   lock, and provides crash recovery; it does not schedule automatic deletion.
+   Operators must choose a retention count and archive destination appropriate
+   to their recovery policy and run live commit/rollback acceptance afterward.
 2. **Client/control timeouts are still flat 30-second boundaries.** Current r1
    commits complete in a few seconds, but unusually slow valid operations can
    outlive a client wait. RPC poisoning prevents response confusion and forces

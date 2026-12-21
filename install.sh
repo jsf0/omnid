@@ -57,9 +57,11 @@ done
 install -d -o _unbound -g _unbound -m 0755 /var/unbound/db
 python3 tools/install_unbound_anchor.py /var/unbound/db/root.key _unbound
 
-# W6.1: the production artifact is all-Ada. Keep one generation of the
-# previously installed Ada defaults for recovery; Rust rollback binaries are
-# no longer built or installed.
+# W6.1: the daemon, CLI, and control listener are all-Ada. Keep one
+# generation of the previously installed Ada defaults for recovery; Rust
+# rollback binaries are no longer built or installed. The root-only history
+# retention administrator uses the Python runtime already required here.
+_history_admin_previous=0
 sh ada/build_release_r1.sh
 [ ! -f /usr/local/sbin/omnidd ] || \
     install -m 0755 /usr/local/sbin/omnidd /usr/local/sbin/omnidd.previous
@@ -70,6 +72,14 @@ sh ada/build_release_r1.sh
 install -m 0755 ada/bin/omnidd-ada /usr/local/sbin/omnidd
 install -m 0755 ada/bin/omnid-ada  /usr/local/bin/omnid
 install -m 0755 ada/bin/omnid-control-ada /usr/local/sbin/omnid_control
+install -d -o root -g wheel -m 0755 /usr/local/libexec/omnid
+if [ -f /usr/local/libexec/omnid/history-retention ]; then
+    install -m 0755 /usr/local/libexec/omnid/history-retention \
+        /usr/local/libexec/omnid/history-retention.previous
+    _history_admin_previous=1
+fi
+install -o root -g wheel -m 0755 tools/history_retention.py \
+    /usr/local/libexec/omnid/history-retention
 
 _install_work=''
 rollback_on_exit() {
@@ -82,6 +92,12 @@ rollback_on_exit() {
             install -m 0755 /usr/local/bin/omnid.previous /usr/local/bin/omnid
         [ ! -f /usr/local/sbin/omnid_control.previous ] || \
             install -m 0755 /usr/local/sbin/omnid_control.previous /usr/local/sbin/omnid_control
+        if [ "$_history_admin_previous" = 1 ]; then
+            install -m 0755 /usr/local/libexec/omnid/history-retention.previous \
+                /usr/local/libexec/omnid/history-retention
+        else
+            rm -f /usr/local/libexec/omnid/history-retention
+        fi
         rcctl restart omnid 2>/dev/null || true
         rcctl restart omnid_control 2>/dev/null || true
     fi
@@ -470,6 +486,7 @@ if [ "$_ready" != 1 ]; then
     echo "ERROR: post-install daemon/control health checks failed." >&2
     exit 1
 fi
+python3 /usr/local/libexec/omnid/history-retention --help >/dev/null
 rm -rf -- "$_install_work"
 _install_work=''
 trap '' EXIT

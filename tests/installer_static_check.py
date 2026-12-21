@@ -13,6 +13,8 @@ required = [
     'rcctl check omnid',
     'rcctl check omnid_control',
     'ada/tests/control_client.py',
+    'tools/history_retention.py',
+    '/usr/local/libexec/omnid/history-retention',
     'timeout 15 /usr/local/bin/omnid status',
 ]
 missing = [x for x in required if x not in install]

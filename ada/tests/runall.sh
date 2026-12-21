@@ -1,5 +1,5 @@
 #!/bin/sh
-#  runall.sh — all-Ada golden/conformance battery on r1 (28 suites)
+#  runall.sh — all-Ada golden/conformance battery on r1 (29 suites)
 # Preserve every suite's exit status and complete log. A printed PASS is not
 # sufficient: a later FAIL or nonzero exit makes the whole battery fail.
 set -u
@@ -8,7 +8,7 @@ LOGROOT=$(mktemp -d "${TMPDIR:-/tmp}/omnid-runall.XXXXXXXX") || exit 1
 FAIL=0
 COUNT=0
 for s in sys privsep store watcher sysctl resolver route unbound unbound_native unbound_files \
-         dhcpd iked bgpd bgpd_native bgpd_native_txn wg iface pf registry native_syntax event toml txn rpc daemon cli operator controlsrv; do
+         dhcpd iked bgpd bgpd_native bgpd_native_txn wg iface pf registry native_syntax event toml txn rpc daemon cli operator history_admin controlsrv; do
   LOG="$LOGROOT/$s.log"
   sh "$T/run_$s.sh" >"$LOG" 2>&1
   RC=$?
@@ -19,8 +19,8 @@ for s in sys privsep store watcher sysctl resolver route unbound unbound_native 
   fi
   COUNT=$((COUNT + 1))
 done
-if [ "$COUNT" -ne 28 ]; then
-  echo "FAIL suite-count=$COUNT expected=28"
+if [ "$COUNT" -ne 29 ]; then
+  echo "FAIL suite-count=$COUNT expected=29"
   FAIL=1
 fi
 echo "RUNALL-LOGS: $LOGROOT"

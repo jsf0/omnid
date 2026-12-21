@@ -30,6 +30,15 @@ begin
    Check (B.Chown_Iked, "root:wheel/var/omnid/artifacts/iked.conf", 2, (10, 40, others => 0), True);
    Check (B.Chown_Gnmi, "root:wheel/var/omnid/gnmi-token", 2, (10, 31, others => 0), True);
    if B.Program (Work) /= "/usr/sbin/chown" then raise Program_Error with "chown executable"; end if;
+   Check (B.History_Prune, "--history/var/omnid/history--archive/root/history-archive--committed/var/omnid/committed.conf--lock/var/omnid/lock--owner_omnid:_omnid--keep20--recovery/var/omnid-priv/history-retention.json", 14,
+     (9, 27, 36, 57, 68, 93, 99, 114, 121, 134, 140, 142, 152, 190, others => 0), True);
+   Check (B.History_Prune, "--history/var/omnid/history--archive/root/history-archive--committed/var/omnid/committed.conf--lock/var/omnid/lock--owner_omnid:_omnid--keep20--recovery/var/omnid-priv/history-retention.json--check", 15,
+     (9, 27, 36, 57, 68, 93, 99, 114, 121, 134, 140, 142, 152, 190, 197, others => 0), True);
+   Check (B.History_Restore, "--history/var/omnid/history--archive/root/history-archive--lock/var/omnid/lock--owner_omnid:_omnid--replaced/root/replaced-history--recovery/var/omnid-priv/history-retention.json--restore", 13,
+     (9, 27, 36, 57, 63, 78, 85, 98, 108, 130, 140, 178, 187, others => 0), True);
+   Check (B.History_Prune, "--history/var/omnid/history--archive/root/../history-archive--committed/var/omnid/committed.conf--lock/var/omnid/lock--owner_omnid:_omnid--keep20--recovery/var/omnid-priv/history-retention.json", 14,
+     (9, 27, 36, 60, 71, 96, 102, 117, 124, 137, 143, 145, 155, 193, others => 0), False);
+   Check (B.History_Prune, "", 0, (others => 0), False);
    declare A : constant F.Admission := F.Admit (F.Managed_File, "/var/omnid/test.conf"); begin
       if not F.Accepted (A) or else F.Bytes (A) /= "/var/omnid/test.conf" or else
         F.Accepted (F.Admit (F.Managed_File, "/etc/other")) or else F.Accepted (F.Admit (F.Knob, "net..test")) then

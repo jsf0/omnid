@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The 28-suite aggregator may not turn a failed suite into a PASS."""
+"""The 29-suite aggregator may not turn a failed suite into a PASS."""
 
 import os
 import pathlib
@@ -14,12 +14,12 @@ RUNALL = ROOT / "ada/tests/runall.sh"
 
 
 def suites() -> list[str]:
-    match = re.search(r"for s in (.*?); do", RUNALL.read_text(), re.S)
+    match = re.search(r"for s in (.*?); do", RUNALL.read_text(), re.DOTALL)
     if not match:
         raise AssertionError("runall suite inventory not found")
     names = match.group(1).replace("\\", " ").split()
-    if len(names) != 28:
-        raise AssertionError(f"expected 28 suites, found {len(names)}")
+    if len(names) != 29:
+        raise AssertionError(f"expected 29 suites, found {len(names)}")
     return names
 
 
@@ -50,10 +50,10 @@ class RunallTest(unittest.TestCase):
         result = self.invoke('printf "%s\\n%s\\n" "PASS early" "FAIL late"')
         self.assertNotEqual(result.returncode, 0, result.stdout)
 
-    def test_exactly_28_green_suites_pass(self):
+    def test_exactly_29_green_suites_pass(self):
         result = self.invoke('printf "%s\\n" "PASS sys"')
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(result.stdout.count(": PASS"), 28, result.stdout)
+        self.assertEqual(result.stdout.count(": PASS"), 29, result.stdout)
         self.assertIn("ALL-SUITES-GREEN", result.stdout)
 
 

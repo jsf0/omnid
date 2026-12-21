@@ -1,4 +1,5 @@
 with Omnid.Public_Wire;
+with Omnid.History_Admin;
 with Omnid.Boundary.Public_Output;
 with Omnid.Operator_Wire;
 with Ada.Command_Line;
@@ -20,6 +21,7 @@ package body Omnid.Cli is
    package IC renames Interfaces.C;
    use type IC.int;
    use type IC.long;
+   use type IC.unsigned;
    use type Interfaces.Unsigned_64;
    use type Jx.Json_Kind;
    use type Jx.Json_Ref;
@@ -67,6 +69,8 @@ package body Omnid.Cli is
         & "  omnid confirm                         confirm a pending commit" & ASCII.LF
         & "  omnid rollback [N]                    revert N commits back (or pending)" & ASCII.LF
         & "  omnid history                         list config revisions" & ASCII.LF
+        & "  omnid history prune --keep N --archive DIR [--check]" & ASCII.LF
+        & "  omnid history restore --archive DIR --replaced DIR" & ASCII.LF
         & "  omnid audit [--fix] [--quiet]         detect (and optionally revert) drift;" & ASCII.LF
         & "                                           --quiet = cron mode: silent exit 0" & ASCII.LF
         & "                                           when clean, report + exit 1 on drift" & ASCII.LF
@@ -653,6 +657,93 @@ package body Omnid.Cli is
       end;
    end Read_Secret_Stdin;
 
+   function Admin_Usage (Reason : String) return Render_Result is
+   begin
+      return (Code => 2,
+              Stderr => +("omnid: " & Display_Text (Reason) & ASCII.LF),
+              others => <>);
+   end Admin_Usage;
+
+   function Admin_Process_Result (R : Sys.Run_Result) return Render_Result is
+      Result : Render_Result;
+   begin
+      if not R.Ok then
+         Result.Code := 1;
+         Result.Stderr := +("omnid: " & Display_Text (Txt (R.Err)) & ASCII.LF);
+      else
+         Result.Code := (if R.Code >= 0 then R.Code else 1);
+         Result.Stdout := R.Stdout;
+         Result.Stderr := R.Stderr;
+      end if;
+      return Result;
+   end Admin_Process_Result;
+
+   function Run_History_Admin return Render_Result is
+      Sub : constant String := Ada.Command_Line.Argument (2);
+      Keep : Interfaces.Unsigned_64 := 20;
+      Saw_Keep, Saw_Archive, Saw_Replaced, Check : Boolean := False;
+      Archive, Replaced : US.Unbounded_String;
+      I : Natural := 3;
+   begin
+      while I <= Ada.Command_Line.Argument_Count loop
+         declare
+            F : constant String := Ada.Command_Line.Argument (I);
+         begin
+            if F = "--keep" and then Sub = "prune" and then not Saw_Keep then
+               Saw_Keep := True;
+               I := I + 1;
+               if I > Ada.Command_Line.Argument_Count then
+                  return Admin_Usage ("history prune: --keep requires a positive count");
+               end if;
+               declare
+                  N : constant U64_R := Parse_U64 (Ada.Command_Line.Argument (I));
+               begin
+                  if not N.Ok or else N.N = 0 then
+                     return Admin_Usage ("history prune: --keep requires a positive count");
+                  end if;
+                  Keep := N.N;
+               end;
+            elsif F = "--archive" and then not Saw_Archive then
+               Saw_Archive := True;
+               I := I + 1;
+               if I > Ada.Command_Line.Argument_Count then
+                  return Admin_Usage ("history " & Sub & ": --archive requires a directory");
+               end if;
+               Archive := +Ada.Command_Line.Argument (I);
+            elsif F = "--replaced" and then Sub = "restore" and then not Saw_Replaced then
+               Saw_Replaced := True;
+               I := I + 1;
+               if I > Ada.Command_Line.Argument_Count then
+                  return Admin_Usage ("history restore: --replaced requires a directory");
+               end if;
+               Replaced := +Ada.Command_Line.Argument (I);
+            elsif F = "--check" and then Sub = "prune" and then not Check then
+               Check := True;
+            else
+               return Admin_Usage ("history " & Sub & ": unknown or repeated option " & Safe_Arg (F));
+            end if;
+         end;
+         I := I + 1;
+      end loop;
+      if (Sub = "prune" and then (not Saw_Keep or else not Saw_Archive or else Saw_Replaced))
+        or else (Sub = "restore" and then (not Saw_Archive or else not Saw_Replaced or else Saw_Keep or else Check))
+      then
+         return Admin_Usage ("history " & Sub & ": required options are missing");
+      end if;
+      if Csys.C_Geteuid /= 0 then
+         return (Code => 1,
+                 Stderr => +("omnid: history administration requires root" & ASCII.LF),
+                 others => <>);
+      end if;
+      if Sub = "prune" then
+         return Admin_Process_Result (History_Admin.Prune (Num_Text (Keep), Txt (Archive), Check));
+      elsif Sub = "restore" then
+         return Admin_Process_Result (History_Admin.Restore (Txt (Archive), Txt (Replaced)));
+      else
+         return Admin_Usage ("unknown history administration operation " & Safe_Arg (Sub));
+      end if;
+   end Run_History_Admin;
+
    procedure Run is
       Req : Jx.Json_Value := Jx.Jobjv;
       Op  : US.Unbounded_String;
@@ -817,6 +908,20 @@ package body Omnid.Cli is
                Put_Err ("omnid: unknown secret subcommand " & Safe_Arg (Sub));
                Ada.Command_Line.Set_Exit_Status (2); return;
             end if;
+         end;
+      elsif Txt (Op) = "history" and then Ada.Command_Line.Argument_Count >= 2
+        and then Ada.Command_Line.Argument (2) in "prune" | "restore"
+      then
+         Jx.Free_Json (Req);
+         declare
+            R : constant Render_Result := Run_History_Admin;
+         begin
+            Raw_Write (1, Txt (R.Stdout));
+            Raw_Write (2, Txt (R.Stderr));
+            if R.Code /= 0 then
+               Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Exit_Status (R.Code));
+            end if;
+            return;
          end;
       elsif Txt (Op) in "status" | "confirm" | "check" | "diff" | "history"
                        | "debug-hash"

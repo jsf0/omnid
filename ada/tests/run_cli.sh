@@ -24,9 +24,22 @@ offline_case() {
   N=$1; shift
   run_ref "$@" > "$OUT/$N.rust.out" 2> "$OUT/$N.rust.err" < "${STDIN_FILE:-/dev/null}"; RR=$?
   "$ADA" "$@" > "$OUT/$N.ada.out" 2> "$OUT/$N.ada.err" < "${STDIN_FILE:-/dev/null}"; AR=$?
+  BAD=0
   if [ "$RR" != "$AR" ] \
-    || ! diff -u "$OUT/$N.rust.out" "$OUT/$N.ada.out" > "$OUT/$N.diff.out" \
-    || ! diff -u "$OUT/$N.rust.err" "$OUT/$N.ada.err" > "$OUT/$N.diff.err"; then
+    || ! diff -u "$OUT/$N.rust.out" "$OUT/$N.ada.out" > "$OUT/$N.diff.out"; then
+    BAD=1
+  else
+    case "$N" in
+      cli-usage|cli-unknown)
+        python3 "$T/../../tools/check_cli_usage_divergence.py" \
+          "$OUT/$N.rust.err" "$OUT/$N.ada.err" > "$OUT/$N.diff.err" || BAD=1
+        ;;
+      *)
+        diff -u "$OUT/$N.rust.err" "$OUT/$N.ada.err" > "$OUT/$N.diff.err" || BAD=1
+        ;;
+    esac
+  fi
+  if [ "$BAD" != 0 ]; then
     echo "FAIL offline [$N] rust=$RR ada=$AR"
     cat "$OUT/$N.diff.out" "$OUT/$N.diff.err"
     FAIL=1
@@ -106,7 +119,7 @@ printf 'private_key = "fixture"\n' > "$OUT/cli-load.conf"
 run_case cli-load load "$OUT/cli-load.conf"
 
 if [ "$FAIL" = 0 ]; then
-  echo "PASS parity [cli] (9 offline + 15 fixture cases)"
+  echo "PASS parity [cli] (9 offline + 15 fixture cases + exact history-admin usage additions)"
 else
   echo "FAIL parity [cli]"
 fi

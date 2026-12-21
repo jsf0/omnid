@@ -107,6 +107,11 @@ The empty-commit-comment encoding means that an explicitly supplied empty
 comment cannot be distinguished from an omitted comment in version 1. This
 is a recorded representational limit; nonempty comments round-trip exactly.
 
+The local administrative forms `omnid history prune` and `omnid history
+restore` are deliberately absent from this table. They require root and are
+not forwarded as daemon or control-listener mutation operations. Wire
+`history` with no arguments retains its read-only listing behavior.
+
 ## 4. Response framing (W5.2)
 
 A response uses the same prefix, netstrings, and terminator:

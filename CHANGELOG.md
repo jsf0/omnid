@@ -18,6 +18,26 @@ history carries the full detail.
   exact differential adjudication cover the failure that previously made a
   populated but unreadable history look empty.
 
+### Manual history retention (2026-12-21)
+
+- Add root-only `omnid history prune --keep N --archive DIR [--check]` and
+  `omnid history restore --archive DIR --replaced DIR`. The local Ada CLI uses a
+  proved fixed-executable process plan and a bounded 120-second helper call;
+  no daemon or control-listener mutation operation is exposed.
+- Preserve exact retained sequence numbers, filenames, transaction IDs,
+  comments, and blob bytes. Verify regular/single-link files and SHA-256,
+  require the newest retained blob to match committed, and preserve the full
+  original generation in a root-only archive. Restore verifies every archived
+  digest, permits oversized legacy comments, and retains the replaced pruned
+  generation instead of deleting it.
+- Serialize writers with the exclusive store lock. Opened no-follow directory
+  descriptors bind reads, writes, metadata, and renames; fsynced staging and a
+  root-only `/var/omnid-priv` journal make prepared, displaced, and installed
+  crash states recoverable. Synthetic tests cover direct non-root refusal,
+  SIGKILL recovery, forced failure, tampering, hardlinks, symlink ancestors,
+  no-op pruning, and concurrent lock holders. Install and rollback the fixed
+  helper alongside the Ada binaries, and run the suite in the target battery.
+
 ### BGP typed versus verbatim native configuration
 
 - Keep the default typed schema and make `[bgpd] mode = "native"` a verbatim

@@ -26,10 +26,10 @@ base64-encoded in JSON rather than passing through UTF-8 or shell variables.
 
 ```sh
 cd spark-core
-for t in tests/run_*.sh; do bash "$t" || exit 1; done   # 11 host suites
+for t in tests/run_*.sh; do bash "$t" || exit 1; done   # 13 host suites
 
 # on r1 as root:
-sh ada/tests/runall.sh                                  # 22 target suites
+sh ada/tests/runall.sh                                  # 29 target suites
 ```
 
 No Cargo or Rust compiler is used. The checked-in drivers were accepted only
@@ -47,6 +47,12 @@ byte-identical across runs. CLI replay uses one live Ada fixture connection
 plus the recorded reference result; request uniqueness is still checked.
 Watcher replay injects the recorded raw log before the existing cadence
 normalization.
+
+For the two CLI usage cases, `tools/check_cli_usage_divergence.py` inserts only
+the exact `history prune` and `history restore` lines after the historical
+`history` line and requires every other output byte to remain identical. Its
+unit tests reject missing additions, unrelated changes, and a missing anchor;
+all other CLI cases continue to use byte-exact differential comparison.
 
 ## Regenerating old goldens (not required for normal development)
 

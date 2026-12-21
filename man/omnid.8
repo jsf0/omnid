@@ -26,6 +26,17 @@
 .Nm omnid
 .Cm history
 .Nm omnid
+.Cm history
+.Cm prune
+.Fl -keep Ar N
+.Fl -archive Ar directory
+.Op Fl -check
+.Nm omnid
+.Cm history
+.Cm restore
+.Fl -archive Ar directory
+.Fl -replaced Ar directory
+.Nm omnid
 .Cm audit
 .Op Fl -fix
 .Op Fl -quiet
@@ -57,6 +68,9 @@ It is a thin program by design: every operation is one JSON request
 over the root-only Unix socket
 .Pa /var/omnid/sock ,
 so the CLI and any future API share a single code path.
+The local-only history prune/restore administration commands are the explicit
+exception: they require root, operate through a fixed helper executable, and
+are not daemon or control-listener operations.
 .Pp
 The configuration model is candidate/committed:
 .Xr omnid.conf 5
@@ -142,6 +156,34 @@ The rollback re-runs the verify pipeline and is only reported as
 successful if the live state hash matches the target.
 .It Cm history
 List committed revisions (seq, txn id, comment).
+.It Cm history Cm prune Fl -keep Ar N Fl -archive Ar directory Op Fl -check
+Retain the newest
+.Ar N
+history entries and preserve the complete original generation at
+.Ar directory .
+The command requires root, a positive keep count, and an absolute destination
+without whitespace or traversal components. The destination parent must exist,
+be owned by and private to root (mode 0700), and be on the history filesystem.
+Every retained blob must be a regular single-link file with its recorded
+SHA-256, and the newest retained blob must match the current committed
+configuration. Sequence numbers, filenames, transaction IDs, comments, and
+blob bytes are preserved. The archive is root-only mode 0700.
+.Fl -check
+performs validation without changing any generation. If a recovery journal is
+pending, it refuses the check and requires a normal recovery invocation first.
+The store lock is held exclusively during pruning and recovery, excluding
+concurrent writers. A fsynced journal under
+.Pa /var/omnid-priv
+records directory identities so the next invocation can recover a killed
+operation: an incomplete swap rolls back to the original generation, while a
+fully installed swap is recognized as complete. Retention is never scheduled.
+.It Cm history Cm restore Fl -archive Ar directory Fl -replaced Ar directory
+Restore a complete archived generation after verifying every archived digest,
+including archives containing oversized legacy comments. The current pruned
+history is preserved at
+.Ar replaced
+in root-only mode 0700 rather than deleted. Restoration uses the same exclusive
+lock, destination checks, and crash recovery journal as pruning.
 .It Cm audit Op Fl -fix Op Fl -quiet
 Compare the running system against the committed configuration:
 per-daemon file drift, pf running ruleset drift, and interface,

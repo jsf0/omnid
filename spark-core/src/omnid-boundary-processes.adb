@@ -16,6 +16,25 @@ package body Omnid.Boundary.Processes with SPARK_Mode is
    end Decimal;
    function Graphic (S : String; Low, High : Positive) return Boolean is
      (S'Length in Low .. High and then S (S'First) /= '-' and then (for all C of S => C in '!' .. '~'));
+   function Operator_Path (S : String) return Boolean is
+   begin
+      if S'Length not in 1 .. 4096 or else S (S'First) /= '/'
+        or else not Graphic (S, 1, 4096)
+      then
+         return False;
+      end if;
+      for I in S'First .. S'Last - 1 loop
+         if S (I) = '/' and then S (I + 1) = '/' then return False; end if;
+         if I <= S'Last - 2 and then S (I) = '/' and then S (I + 1) = '.'
+           and then S (I + 2) = '.'
+         then
+            if I = S'Last - 2 or else S (I + 3) = '/' then
+               return False;
+            end if;
+         end if;
+      end loop;
+      return True;
+   end Operator_Path;
    function Prefix_List (S : String) return Boolean is
       First : Positive;
    begin
@@ -132,6 +151,25 @@ package body Omnid.Boundary.Processes with SPARK_Mode is
             return N = 2 and then
               A (1) = "root:wheel" and then
               A (2) = "/var/omnid/gnmi-token";
+         when History_Prune =>
+            return N in 14 .. 15 and then
+              A (1) = "--history" and then A (2) = "/var/omnid/history" and then
+              A (3) = "--archive" and then Operator_Path (A (4)) and then
+              A (5) = "--committed" and then A (6) = "/var/omnid/committed.conf" and then
+              A (7) = "--lock" and then A (8) = "/var/omnid/lock" and then
+              A (9) = "--owner" and then A (10) = "_omnid:_omnid" and then
+              A (11) = "--keep" and then Decimal (A (12), 1_000_000) and then
+              A (13) = "--recovery" and then A (14) = "/var/omnid-priv/history-retention.json" and then
+              (N = 14 or else A (15) = "--check");
+         when History_Restore =>
+            return N = 13 and then
+              A (1) = "--history" and then A (2) = "/var/omnid/history" and then
+              A (3) = "--archive" and then Operator_Path (A (4)) and then
+              A (5) = "--lock" and then A (6) = "/var/omnid/lock" and then
+              A (7) = "--owner" and then A (8) = "_omnid:_omnid" and then
+              A (9) = "--replaced" and then Operator_Path (A (10)) and then
+              A (11) = "--recovery" and then A (12) = "/var/omnid-priv/history-retention.json" and then
+              A (13) = "--restore";
          when Dhcp_Test =>
             return N = 3 and then
               A (1) = "-n" and then

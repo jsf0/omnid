@@ -72,7 +72,7 @@ def run(obj: Path, root: Path = ROOT) -> list[str]:
                 problems.append(f"forbidden dependency: {unit} -> {dep}")
             if dep.startswith("omnid.") or dep == "omnid":
                 todo.append(dep)
-    for unit in ("omnid.ifconfig_exec", "omnid.chown_exec", "omnid.boundary.ifconfig", "omnid.boundary.ifconfig.replies"):
+    for unit in ("omnid.ifconfig_exec", "omnid.chown_exec", "omnid.history_admin", "omnid.boundary.ifconfig", "omnid.boundary.ifconfig.replies"):
         if unit not in seen:
             problems.append(f"release closure does not contain {unit}")
     return sorted(problems)

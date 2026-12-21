@@ -27,6 +27,8 @@ Watcher descriptors use the same no-follow traversal and retain the verified reg
 
 `Store.History` distinguishes a missing index, a readable present index (including `[]`), and an unreadable or invalid index. `Txn.Status` projects these as `history_status = absent | present | unreadable`; only the unreadable state has a null `history_len`, while absence has length zero. `Public_Wire` enforces that correlation before a control response can be emitted. Unknown history is therefore never treated as a fresh store.
 
+Manual retention is a separate local root operation, not a new wire verb. `History_Admin` submits only fixed `History_Prune`/`History_Restore` plans to `/usr/local/libexec/omnid/history-retention`; store paths are pinned by `Boundary.Processes`, and the helper runs for at most 120 seconds with bounded output. Its exclusive store lock excludes writers. Opened no-follow directory descriptors bind reads, writes, metadata, and `renameat` swaps. A root-only journal in `/var/omnid-priv` records original/replacement identities so interrupted prepared, displaced, and installed states can be recovered without deleting either generation.
+
 ## Observation types
 
 - `Boundary.Ifconfig` and `Boundary.Ifconfig.Replies` retain the exact private `IfShow`/`IfAlias` plan and named interface evidence contracts.

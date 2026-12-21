@@ -14,7 +14,7 @@ package Omnid.Boundary.Processes with SPARK_Mode is
       Ike_Reload,
       Service_Probe,
       Service_Term, Service_Kill, Bgp_Reload,
-      Knob_Get, Knob_Set, Chown_Tree, Chown_Iked, Chown_Gnmi);
+      Knob_Get, Knob_Set, Chown_Tree, Chown_Iked, Chown_Gnmi, History_Prune, History_Restore);
    function Executable (K : Action) return String is
      (case K is when If_Create | If_Destroy | If_Up | If_Down | If_Delete_Address | If_Mtu | If_Description | If_Autoconf | If_Wlan | Wg_Description => "/sbin/ifconfig",
        when Route_Get | Route_Add | Route_Delete => "/sbin/route",
@@ -30,7 +30,8 @@ package Omnid.Boundary.Processes with SPARK_Mode is
        when Service_Probe => "/usr/bin/pgrep",
        when Service_Term | Service_Kill | Bgp_Reload => "/usr/bin/pkill",
        when Knob_Get | Knob_Set => "/sbin/sysctl",
-       when Chown_Tree | Chown_Iked | Chown_Gnmi => "/usr/sbin/chown");
+       when Chown_Tree | Chown_Iked | Chown_Gnmi => "/usr/sbin/chown",
+       when History_Prune | History_Restore => "/usr/local/libexec/omnid/history-retention");
    Max_Bytes : constant := 4 * 2**20;
    subtype Size is Natural range 0 .. Max_Bytes;
    subtype Arity is Natural range 0 .. 33;

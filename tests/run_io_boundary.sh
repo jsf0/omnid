@@ -11,6 +11,8 @@ for m in omnidd omnid_main omnid_control; do build -c "$ROOT/ada/$m.adb" -cargs 
 python3 "$ROOT/tools/check_io_boundary.py" --obj "$OBJ"
 python3 "$ROOT/tests/test_io_boundary_gate.py"
 python3 "$ROOT/tests/test_runall_runner.py"
+python3 "$ROOT/tests/test_cli_usage_divergence.py"
+python3 "$ROOT/ada/tests/test_history_retention.py"
 for t in raw_ifconfig blank_ifconfig; do
   if build -c "$ROOT/tests/compile-negative/$t.adb" >"$t.log" 2>&1; then
     printf 'FAIL: %s unexpectedly compiled\n' "$t"; exit 1

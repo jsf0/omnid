@@ -150,6 +150,31 @@ omnid history
 # via `omnid load <stash>`
 ```
 
+### History retention
+
+History retention is a manual root-only operation; omnid never schedules
+deletion or rewrites a configuration blob:
+
+```sh
+omnid history prune --keep 20 --archive /root/history-archive
+# Optional read-only validation of the same retained tail (a pending recovery
+# is refused rather than being performed in read-only mode):
+omnid history prune --keep 20 --archive /root/history-archive --check
+# Restore the complete archive, preserving the pruned generation:
+omnid history restore --archive /root/history-archive --replaced /root/pruned-history
+```
+
+The archive parent must already exist, be root-owned mode 0700, and be on the
+same filesystem as `/var/omnid/history`. Pruning takes the exclusive store lock,
+verifies every retained regular/single-link blob and SHA-256, requires the
+newest retained blob to equal committed, and writes/fsyncs a replacement
+generation before swapping directory identities. The complete original
+generation remains in a root-only archive with original sequence numbers,
+filenames, transaction IDs, comments, and exact blob bytes. A journal in
+`/var/omnid-priv` makes interruption recoverable on the next invocation.
+Restore verifies the entire archive, including legacy oversized comments, and
+preserves the current pruned generation at `--replaced` instead of deleting it.
+
 ### Unbound whole-document native mode
 
 The `[unbound]` example above uses the default **typed** mode. For native

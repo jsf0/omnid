@@ -1,5 +1,5 @@
 with Omnid.Boundary.Public_Output; with Omnid.Boundary.Text; with Omnid.Proto;
-with Ada.Strings.Unbounded;
+with Ada.Strings.Unbounded; with Interfaces;
 with Omnid.Boundary.Public_Values; with Omnid.Public_Event;
 package body Omnid.Public_Wire is
    package O renames Omnid.Boundary.Public_Output; package B renames Omnid.Boundary.Commands;
@@ -54,7 +54,8 @@ package body Omnid.Public_Wire is
    end Valid_Row;
    function Valid_Reply (Operation : B.Verb; Reply : J.Json_Value) return Boolean is
       S : O.Shape := (others => O.Missing);
-      use type O.Field_Id; use type P.Field_Kind;
+      use type O.Field_Id; use type P.Field_Kind; use type B.Verb;
+      use type Interfaces.Unsigned_64;
    begin
       if Reply.Kind /= J.J_Obj then return False; end if;
       for C in Reply.O.Iterate loop
@@ -105,6 +106,22 @@ package body Omnid.Public_Wire is
          end;
       end loop;
       declare Success : constant P.Bool_Field := P.Get_Bool (Reply, "ok"); begin
+         if Success.Kind = P.Field_Ok and then Success.Value and then Operation = B.V_Status then
+            declare HS : constant P.String_Field := P.Get_String (Reply, "history_status"); begin
+               if HS.Kind /= P.Field_Ok then return False; end if;
+               if US.To_String (HS.Value) = "unreadable" then
+                  if S (O.F_History_Len) /= O.Null_Kind then return False; end if;
+               elsif US.To_String (HS.Value) = "present" then
+                  if S (O.F_History_Len) /= O.UInt then return False; end if;
+               elsif US.To_String (HS.Value) = "absent" then
+                  declare Len : constant P.U64_Field := P.Get_U64 (Reply, "history_len"); begin
+                     if Len.Kind /= P.Field_Ok or else Len.Value /= 0 then return False; end if;
+                  end;
+               else
+                  return False;
+               end if;
+            end;
+         end if;
          return Success.Kind = P.Field_Ok and then O.Admits (Operation, S, Success.Value, False);
       end;
    end Valid_Reply;

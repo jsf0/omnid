@@ -109,7 +109,8 @@ package Omnid.Store is
    --  time AND re-checks at the read site
    ----------------------------------------------------------------
    type Hist_Result is record
-      Ok      : Boolean;          --  Err => corrupt index
+      Ok      : Boolean;          --  Err => corrupt/unreadable index
+      Present : Boolean;          --  meaningful only when Ok
       Entries : Hist_Vector;
    end record;
 

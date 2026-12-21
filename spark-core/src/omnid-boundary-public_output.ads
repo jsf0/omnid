@@ -27,7 +27,7 @@ package Omnid.Boundary.Public_Output with SPARK_Mode is
       and then Printable (Outp, Report) and then Printable (Err, Report)
       and then Outp'Length <= Max_Report - Err'Length);
    type Atom is (Missing, Null_Kind, Bit, UInt, Str, Arr, Obj, Other_Kind);
-   type Field_Id is (F_adapters, F_bgpd_drift, F_bytes, F_candidate, F_candidate_differs, F_candidate_sha256, F_candidate_valid, F_changed, F_committed, F_committed_comment, F_committed_sha256, F_confirm_deadline, F_confirm_secs, F_confirmed, F_detail, F_dhcpd_drift, F_differs_from_committed, F_entries, F_file_drift, F_fixed, F_hint, F_history_len, F_iface_drift, F_iked_drift, F_lines, F_live_sha, F_loaded, F_name, F_ok, F_operation, F_pending, F_pf_enabled, F_preimage, F_recorded_sha, F_removed, F_resolver_drift, F_revert, F_revert_verified, F_rolled_back, F_rolled_back_to_seq, F_route_drift, F_running_drift, F_secrets, F_seq, F_stage, F_state_hash, F_state_matches_live, F_sysctl_drift, F_txn_id, F_unbound_drift, F_was_deadline, F_wg_drift);
+   type Field_Id is (F_adapters, F_bgpd_drift, F_bytes, F_candidate, F_candidate_differs, F_candidate_sha256, F_candidate_valid, F_changed, F_committed, F_committed_comment, F_committed_sha256, F_confirm_deadline, F_confirm_secs, F_confirmed, F_detail, F_dhcpd_drift, F_differs_from_committed, F_entries, F_file_drift, F_fixed, F_hint, F_history_len, F_history_status, F_iface_drift, F_iked_drift, F_lines, F_live_sha, F_loaded, F_name, F_ok, F_operation, F_pending, F_pf_enabled, F_preimage, F_recorded_sha, F_removed, F_resolver_drift, F_revert, F_revert_verified, F_rolled_back, F_rolled_back_to_seq, F_route_drift, F_running_drift, F_secrets, F_seq, F_stage, F_state_hash, F_state_matches_live, F_sysctl_drift, F_txn_id, F_unbound_drift, F_was_deadline, F_wg_drift);
    type Shape is array (Field_Id) of Atom;
    function Key (F : Field_Id) return String is (case F is
       when F_adapters => "adapters",
@@ -52,6 +52,7 @@ package Omnid.Boundary.Public_Output with SPARK_Mode is
       when F_fixed => "fixed",
       when F_hint => "hint",
       when F_history_len => "history_len",
+      when F_history_status => "history_status",
       when F_iface_drift => "iface_drift",
       when F_iked_drift => "iked_drift",
       when F_lines => "lines",
@@ -125,7 +126,8 @@ package Omnid.Boundary.Public_Output with SPARK_Mode is
          when V_Status =>
             (F in F_pf_enabled and then T in Bit | Null_Kind) or else
             (F in F_committed_sha256 | F_committed_comment | F_candidate_sha256 and then T in Str | Null_Kind) or else
-            (F in F_history_len and then T in UInt) or else
+            (F in F_history_len and then T in UInt | Null_Kind) or else
+            (F in F_history_status and then T in Str) or else
             (F in F_candidate_differs | F_state_matches_live | F_iface_drift | F_wg_drift | F_route_drift | F_sysctl_drift | F_dhcpd_drift | F_unbound_drift | F_bgpd_drift | F_iked_drift | F_resolver_drift and then T in Bit) or else
             (F in F_pending and then T in Obj | Null_Kind),
          when V_Audit =>
@@ -145,7 +147,8 @@ package Omnid.Boundary.Public_Output with SPARK_Mode is
           when V_Diff => S (F_Detail) = Str,
           when V_History => S (F_Entries) = Arr,
           when V_Log => S (F_Lines) = Arr,
-          when V_Status => S (F_State_Matches_Live) = Bit and then S (F_Candidate_Differs) = Bit and then S (F_History_Len) = UInt,
+          when V_Status => S (F_State_Matches_Live) = Bit and then S (F_Candidate_Differs) = Bit and then
+             S (F_History_Status) = Str and then S (F_History_Len) in UInt | Null_Kind,
           when V_Audit => S (F_Adapters) = Obj and then (for some I in Field_Id => Drift (I) and then S (I) = Bit),
           when V_Debug_Hash => S (F_Live_Sha) = Str and then S (F_Preimage) = Str,
           when V_Secret_Ls => S (F_Secrets) = Arr,

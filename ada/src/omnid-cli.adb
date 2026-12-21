@@ -323,8 +323,18 @@ package body Omnid.Cli is
          end;
          Append_Line (Acc, "candidate differs: " & Bool_Text (Bool_Field (Resp, "candidate_differs")));
          Append_Line (Acc, "live == committed: " & Bool_Text (Bool_Field (Resp, "state_matches_live")));
-         Append_Line (Acc, "history         : "
-           & Num_Text (Num_Field (Resp, "history_len", 0)) & " entries");
+         declare
+            History_Status : constant String := Str_Field (Resp, "history_status", "present");
+         begin
+            if History_Status = "unreadable" then
+               Append_Line (Acc, "history         : unreadable");
+            elsif History_Status = "absent" then
+               Append_Line (Acc, "history         : absent (0 entries)");
+            else
+               Append_Line (Acc, "history         : "
+                 & Num_Text (Num_Field (Resp, "history_len", 0)) & " entries");
+            end if;
+         end;
          declare
             P : constant Jx.Json_Ref := Proto.Obj_Field (Resp, "pending");
          begin
@@ -486,6 +496,11 @@ package body Omnid.Cli is
             end;
          else
             R.Stdout := Render_Ok (Op, CR.Value);
+         end if;
+         if Op = "status"
+           and then Str_Field (CR.Value, "history_status", "present") = "unreadable"
+         then
+            R.Code := 1;
          end if;
          return R;
       end if;

@@ -18,6 +18,14 @@ begin
    Check (B.V_Audit, "{""ok"":true,""adapters"":{""bgpd"":[{""private_key"":""not public""}]}, ""bgpd_drift"":true}", False);
    Check (B.V_Check, "{""ok"":false,""stage"":""check"",""detail"":""bad""}", True);
    Check (B.V_Check, "{""ok"":false,""stage"":""check"",""detail"":false}", False);
+   Check (B.V_Status, "{""ok"":true,""candidate_differs"":false,""state_matches_live"":true,""history_status"":""present"",""history_len"":2}", True);
+   Check (B.V_Status, "{""ok"":true,""candidate_differs"":false,""state_matches_live"":true,""history_status"":""absent"",""history_len"":0}", True);
+   Check (B.V_Status, "{""ok"":true,""candidate_differs"":false,""state_matches_live"":true,""history_status"":""unreadable"",""history_len"":null}", True);
+   Check (B.V_Status, "{""ok"":true,""candidate_differs"":false,""state_matches_live"":true,""history_status"":""present"",""history_len"":null}", False);
+   Check (B.V_Status, "{""ok"":true,""candidate_differs"":false,""state_matches_live"":true,""history_status"":""absent"",""history_len"":1}", False);
+   Check (B.V_Status, "{""ok"":true,""candidate_differs"":false,""state_matches_live"":true,""history_status"":""unreadable"",""history_len"":0}", False);
+   Check (B.V_Status, "{""ok"":true,""candidate_differs"":false,""state_matches_live"":true,""history_status"":""unknown"",""history_len"":null}", False);
+   Check (B.V_Status, "{""ok"":true,""candidate_differs"":false,""state_matches_live"":true,""history_len"":0}", False);
    Check (B.V_Secret_Ls, "{""ok"":true,""secrets"":[{""name"":""one"",""bytes"":4,""content"":""never public""}]}", False);
    if not O.Printable ("first" & ASCII.LF & "second", O.Report) or else
      O.Printable ("first" & ASCII.LF & "second", O.Field) or else

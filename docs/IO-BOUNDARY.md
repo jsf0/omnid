@@ -25,6 +25,8 @@ Watcher descriptors use the same no-follow traversal and retain the verified reg
 
 `Omnid.Boundary.Restore` binds the history sequence, canonical `<seq>.conf` filename, recorded lowercase SHA-256, and exact owned configuration bytes. The digest is computed from the payload being admitted, not supplied independently by the caller. `Txn.Rollback` cannot call deployment until this admission succeeds. `Store.Append_History` checks the same identity when recording a blob. Rejected or unreadable blobs expose no payload to the deploy path.
 
+`Store.History` distinguishes a missing index, a readable present index (including `[]`), and an unreadable or invalid index. `Txn.Status` projects these as `history_status = absent | present | unreadable`; only the unreadable state has a null `history_len`, while absence has length zero. `Public_Wire` enforces that correlation before a control response can be emitted. Unknown history is therefore never treated as a fresh store.
+
 ## Observation types
 
 - `Boundary.Ifconfig` and `Boundary.Ifconfig.Replies` retain the exact private `IfShow`/`IfAlias` plan and named interface evidence contracts.

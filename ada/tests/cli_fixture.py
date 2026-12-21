@@ -19,7 +19,7 @@ def response(req):
     if op == "status":
         return {"ok": True, "pf_enabled": True, "committed_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
                 "committed_comment": "fixture commit", "candidate_differs": False,
-                "state_matches_live": True, "history_len": 2,
+                "state_matches_live": True, "history_status": "present", "history_len": 2,
                 "pending": {"seconds_remaining": 42, "txn_id": "t000000000042"}}
     if op == "history":
         return {"ok": True, "entries": [

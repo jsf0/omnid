@@ -81,10 +81,13 @@ rule for the management ports/nets is always injected first).
 .It Cm status
 Show committed/candidate/live state: pf enabled, the committed
 configuration hash and comment, whether the stored candidate text differs,
-whether live state matches committed, history length, and any
+whether live state matches committed, history observation and length, and any
 pending commit-confirm countdown.
 A committed-file read error other than absence is reported as a failed
 operation rather than an empty committed configuration.
+History is reported as present with its entry count, absent with zero entries,
+or unreadable. Unreadable history is never displayed as zero entries and makes
+the command exit 1; the wire reply carries a null history length in that case.
 Comments and transaction identifiers are escaped for a single output line
 when they contain line breaks or terminal control characters.
 .It Cm check

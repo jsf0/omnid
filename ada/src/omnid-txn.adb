@@ -1818,9 +1818,19 @@ package body Omnid.Txn is
       else
          Set_Null (O, "committed_comment");
       end if;
-      Set_Int (O, "history_len",
-               Interfaces.Unsigned_64
-                 (St.Hist_Vectors.Length (H.Entries)));
+      if not H.Ok then
+         Set_Str (O, "history_status", "unreadable");
+         Set_Null (O, "history_len");
+      else
+         if H.Present then
+            Set_Str (O, "history_status", "present");
+         else
+            Set_Str (O, "history_status", "absent");
+         end if;
+         Set_Int (O, "history_len",
+                  Interfaces.Unsigned_64
+                    (St.Hist_Vectors.Length (H.Entries)));
+      end if;
       if Cand.Ok then
          Set_Str (O, "candidate_sha256",
                   Sha (Txt (Cand.Text)));

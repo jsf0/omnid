@@ -1955,7 +1955,28 @@ begin
    end if;
 
    ----------------------------------------------------------------
-   --  part 12: the masked event-log tail
+   --  part 12: history observation states.  These reads share one
+   --  committed/live fixture, so every non-history status field must
+   --  remain identical.  The oversized comment is legacy data, not a
+   --  newly accepted commit comment.
+   ----------------------------------------------------------------
+   PJ ("status.history_control", Txn.Status (DB, Ops));
+   Write_File (Txt (DB.Hist_Dir) & "/index.json", "[]");
+   PJ ("status.history_empty_index", Txn.Status (DB, Ops));
+   declare
+      Legacy_Comment : constant String (1 .. 100_000) := (others => 'A');
+      Legacy_Hash    : constant String (1 .. 64) := (others => 'a');
+   begin
+      Write_File
+        (Txt (DB.Hist_Dir) & "/index.json",
+         "[{""seq"":1,""ts"":1,""txn_id"":""t000000000001"",""comment"":"""
+         & Legacy_Comment
+         & """,""file"":""1.conf"",""sha256"":""" & Legacy_Hash & """}]");
+      PJ ("status.history_oversized", Txn.Status (DB, Ops));
+   end;
+
+   ----------------------------------------------------------------
+   --  part 13: the masked event-log tail
    ----------------------------------------------------------------
    Print_Event_Tail;
 

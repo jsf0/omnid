@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Admit only the exact WAL/prepared-validation/hash-refresh changes."""
+"""Admit only exact WAL/prepared-validation/hash-refresh/history-status changes."""
 import json
 import re
 import sys
@@ -51,6 +51,86 @@ def split_events(rows):
             rest.append(row)
     return rest, events
 
+def record_span(rows, tag):
+    start = rows.index(tag)
+    end = start + 1
+    while end < len(rows) and not rows[end].startswith(('t.', 'a.')):
+        end += 1
+    return start, end
+
+def take_tag_record(rows, tag):
+    start, end = record_span(rows, tag)
+    return rows[:start] + rows[end:], rows[start:end]
+
+def record_json(record):
+    text = '\n'.join(record[1:])
+    # The transaction masker deliberately emits bare M/N numeric sentinels.
+    text = re.sub(r':\s*([MN])(?=\s*[,}])', r': "\1"', text)
+    return json.loads(text)
+
+def history_status_records(old_rows, new_rows):
+    """Admit only the explicit present/absent/unreadable status extension."""
+    extra_tags = (
+        't.status.history_control',
+        't.status.history_empty_index',
+        't.status.history_oversized',
+    )
+    extra = {}
+    for tag in extra_tags:
+        if tag in old_rows:
+            problems.append(f'legacy oracle unexpectedly contains {tag}')
+        if tag not in new_rows:
+            problems.append(f'missing history-observation regression {tag}')
+            continue
+        new_rows, record = take_tag_record(new_rows, tag)
+        extra[tag] = record_json(record)
+
+    if len(extra) == len(extra_tags):
+        control = extra['t.status.history_control']
+        empty = extra['t.status.history_empty_index']
+        oversized = extra['t.status.history_oversized']
+        expected = (
+            (control, 'present', lambda n: type(n) is int and n > 0, str, 'populated control'),
+            (empty, 'present', lambda n: type(n) is int and n == 0, type(None), 'readable empty index'),
+            (oversized, 'unreadable', lambda n: n is None, type(None), 'oversized legacy comment'),
+        )
+        for value, status, valid_len, comment_type, label in expected:
+            if value.get('ok') is not True:
+                problems.append(f'{label} status is not successful')
+            if value.get('history_status') != status:
+                problems.append(f'{label} has wrong history_status')
+            if not valid_len(value.get('history_len')):
+                problems.append(f'{label} has wrong history_len')
+            if type(value.get('committed_comment')) is not comment_type:
+                problems.append(f'{label} has wrong committed_comment')
+        common = []
+        for tag in extra_tags:
+            value = dict(extra[tag])
+            for field in ('history_status', 'history_len', 'committed_comment'):
+                value.pop(field, None)
+            common.append(value)
+        if common[0] != common[1] or common[0] != common[2]:
+            problems.append('history-only reads changed a non-history status field')
+
+    # Existing status cases keep their historical transcript except for the
+    # new, exactly checked discriminator. Empty means the initial absent
+    # index; every other pre-existing case has a populated readable index.
+    for tag in [row for row in new_rows if row.startswith('t.status.')]:
+        start, end = record_span(new_rows, tag)
+        record = new_rows[start:end]
+        value = record_json(record)
+        expected = 'absent' if tag == 't.status.empty' else 'present'
+        if value.pop('history_status', None) != expected:
+            problems.append(f'{tag} has wrong history_status')
+        length = value.get('history_len')
+        if type(length) is not int or (tag == 't.status.empty' and length != 0):
+            problems.append(f'{tag} has wrong readable history_len')
+        normalized = [line for line in record if '"history_status":' not in line]
+        if len(normalized) != len(record) - 1:
+            problems.append(f'{tag} does not contain exactly one history_status field')
+        new_rows = new_rows[:start] + normalized + new_rows[end:]
+    return old_rows, new_rows
+
 def hash_only_event(event):
     data = event.get('data', {})
     return (event.get('ev') == 'AUDIT_FIX'
@@ -66,6 +146,7 @@ new_rest = [r for r in new_rest if r != validate]
 old_rest = [r for r in old_rest if r != validate]
 old_rest, old_events = split_events(old_rest)
 new_rest, new_events = split_events(new_rest)
+old_rest, new_rest = history_status_records(old_rest, new_rest)
 
 expected_old = '''t.crash.dir
   {
@@ -119,4 +200,4 @@ if old_events != new_events:
 if problems:
     print('FAIL transaction boundary divergences:', '; '.join(problems))
     raise SystemExit(1)
-print('PASS intentional WAL-listing, three prepared-PF-validation, and hash-only audit-refresh divergences')
+print('PASS intentional WAL-listing, prepared-PF-validation, hash-only audit-refresh, and history-observation divergences')

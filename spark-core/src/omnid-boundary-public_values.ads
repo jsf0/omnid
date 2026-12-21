@@ -15,6 +15,7 @@ package Omnid.Boundary.Public_Values with SPARK_Mode is
         when Public_Output.F_state_hash | Public_Output.F_live_sha | Public_Output.F_recorded_sha
            | Public_Output.F_candidate_sha256 | Public_Output.F_committed_sha256 => Hash (S),
         when Public_Output.F_committed_comment => Comment (S),
+        when Public_Output.F_history_status => S = "present" or else S = "absent" or else S = "unreadable",
         when Public_Output.F_name | Public_Output.F_removed => Fields.Allowed (Fields.Secret_Name, S),
         when Public_Output.F_preimage | Public_Output.F_candidate | Public_Output.F_committed
            | Public_Output.F_detail | Public_Output.F_hint =>

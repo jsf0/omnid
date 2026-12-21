@@ -185,7 +185,7 @@ with tempfile.TemporaryDirectory(prefix="omnid-ops-") as tmp:
           and "ordinary comment" in out and not err,
           out.encode("unicode_escape").decode())
     status = {"ok": True, "pf_enabled": True, "committed_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-              "committed_comment": comment, "history_len": 1,
+              "committed_comment": comment, "history_status": "present", "history_len": 1,
               "candidate_differs": False, "state_matches_live": True}
     _, rc, out, err = daemon_reply(["status"], status)
     check("status cannot be forged by a commit comment",
@@ -195,6 +195,15 @@ with tempfile.TemporaryDirectory(prefix="omnid-ops-") as tmp:
           and "\x1b" not in out and "\\n" in out and "\\r" in out
           and "\\u001b" in out.lower() and "\\u009b" in out.lower() and not err,
           out.encode("unicode_escape").decode())
+    absent = dict(status, committed_comment=None, history_status="absent", history_len=0)
+    _, rc, out, err = daemon_reply(["status"], absent)
+    check("status distinguishes an absent history index",
+          rc == 0 and "history         : absent (0 entries)" in out.splitlines() and not err, out)
+    unreadable = dict(status, committed_comment=None, history_status="unreadable", history_len=None)
+    _, rc, out, err = daemon_reply(["status"], unreadable)
+    check("status reports unreadable history without fabricating zero entries",
+          rc == 1 and "history         : unreadable" in out.splitlines()
+          and "0 entries" not in out and not err, out)
     request, rc, _, err = daemon_reply(["commit", "--comment", comment],
                                        {"ok": True, "committed": True})
     check("valid multiline comment remains lossless on the wire",

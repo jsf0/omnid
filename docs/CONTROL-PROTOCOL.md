@@ -138,6 +138,17 @@ evaluates, writes the response, and closes. A client that does not finish
 the request reaches the 30-second socket read timeout and is rejected rather
 than holding a worker forever.
 
+A successful `status` reply includes `history_status` and `history_len` as a
+matched observation. `present` means a readable index exists, including a
+readable empty index, and carries an integer length. `absent` means the index
+does not exist and requires length zero. `unreadable` means the index exists
+but cannot be read or fails validation, and requires a null length; it never
+becomes a fabricated zero-entry history. The listener rejects missing,
+unknown, or inconsistent combinations. The local CLI renders an absent index
+as `absent (0 entries)`, renders unreadable history explicitly, and exits 1
+for the unreadable observation. The `history` operation itself remains an
+error when its index is unreadable.
+
 ### 4.1 Streaming `log follow=1` (W5.4)
 
 An accepted follow request uses the same half-closed request and the same

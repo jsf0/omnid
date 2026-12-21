@@ -45,6 +45,7 @@ with open(path + ".requests", "w") as log:
                 "committed_comment": "fixture commit",
                 "candidate_differs": False,
                 "state_matches_live": True,
+                "history_status": "present",
                 "history_len": 2,
                 "pending": {"seconds_remaining": 42, "txn_id": "t000000000042"},
             }

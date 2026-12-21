@@ -5,6 +5,19 @@ history carries the full detail.
 
 ## Unreleased — daemon reliability and recovery hardening (2026-12-10)
 
+### Explicit history observations (2026-12-21)
+
+- Distinguish missing, readable-present, and unreadable history indexes through
+  the store and status protocol. `history_status` is `absent`, `present`, or
+  `unreadable`; readable states carry an integer `history_len` (zero for an
+  absent or readable-empty index), while unreadable history carries null.
+- Enforce the status discriminator and length correlation at the public reply
+  boundary. The CLI prints `absent (0 entries)` for a missing index and
+  `unreadable` with exit 1 for an invalid or unreadable index instead of
+  fabricating `0 entries`. A 100,000-character legacy comment regression and
+  exact differential adjudication cover the failure that previously made a
+  populated but unreadable history look empty.
+
 ### BGP typed versus verbatim native configuration
 
 - Keep the default typed schema and make `[bgpd] mode = "native"` a verbatim

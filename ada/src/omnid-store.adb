@@ -1123,14 +1123,14 @@ package body Omnid.Store is
       Rd := Sys.Read_Regfile_Capped
         (Join (U (S.Hist_Dir), "index.json"), Sys.History_Read_Cap);
       if Rd.Kind = Sys.Read_Absent then
-         return Hist_Result'(True, V);
+         return Hist_Result'(Ok => True, Present => False, Entries => V);
       elsif Rd.Kind /= Sys.Read_Ok then
-         return Hist_Result'(False, V);
+         return Hist_Result'(Ok => False, Present => False, Entries => V);
       end if;
       Parse_Hist_Text (U (Rd.Content), V, Ok);
       if not Ok then
          V.Clear;
-         return Hist_Result'(False, V);
+         return Hist_Result'(Ok => False, Present => False, Entries => V);
       end if;
       --  v1.0.2: the index is child-writable; a traversal file
       --  name poisoned `rollback` into deploying attacker files
@@ -1151,11 +1151,11 @@ package body Omnid.Store is
                 and then E.Seq <= V.Element (I - 1).Seq)
             then
                V.Clear;
-               return Hist_Result'(False, V);
+               return Hist_Result'(Ok => False, Present => False, Entries => V);
             end if;
          end;
       end loop;
-      return Hist_Result'(True, V);
+      return Hist_Result'(Ok => True, Present => True, Entries => V);
    end History;
 
    function Append_History

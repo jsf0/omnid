@@ -1,4 +1,4 @@
---  Body moved from ../spark-spike (proved 11/11 there); identical logic.
+--  Body moved from the original proved spike; identical logic.
 
 package body Omnid.Ladder with SPARK_Mode is
 

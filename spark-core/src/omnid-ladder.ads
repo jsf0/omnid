@@ -1,5 +1,5 @@
 --  Omnid.Ladder — the commit/revert transaction ladder as a proven
---  state machine (productionized from ../spark-spike, where it first
+--  state machine (productionized from the original spike, where it first
 --  proved 11/11; mirrors the validate→apply→verify→commit flow of
 --  src/txn.rs and its revert path).
 --

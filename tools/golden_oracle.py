@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record pre-v2.0 reference results and replay them without Rust.
+"""Record pre-v2.0 reference results and replay them without a reference build.
 
 The caller supplies the reference program name and its arguments. Golden keys
 include argv (with content hashes for file-input modes) and optional stdin.

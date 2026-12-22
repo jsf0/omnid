@@ -1,6 +1,6 @@
 --  Omnid.Toml — the W4.7a TOML front end (RENDER direction).
 --
---  DECIDED 2026-12-06 (SPARK-PORT-PLAN.md open question 1): a
+--  DECIDED 2026-12-06 (original design decision): a
 --  hand-written, differential-pinned TOML front end in plain Ada
 --  (unproven shell), trust boundary at the PROVED semantic layer
 --  (model::check / Omnid.Valid).  This half reproduces toml 0.8.23's

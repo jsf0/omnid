@@ -242,8 +242,8 @@ authentication-before-scalar-validation, `u64` boundaries, 256/257-byte
 tokens, 4096/4097-byte secrets, the total frame cap, and deterministic
 arbitrary-byte robustness inputs.
 
-This is a new protocol, so there is no older Rust function to copy as a
-verbatim oracle. `ada/tests/run_controlsrv.sh` supplies the behavioral
+This is a new protocol, so there is no older function to copy as a verbatim
+oracle. `ada/tests/run_controlsrv.sh` supplies the behavioral
 differential instead: **16 operation cases** compare direct Ada CLI versus
 control-client stdout, stderr, exit status, and canonical outgoing daemon
 JSON. Attack cases cover wrong tokens (including follow), bad token

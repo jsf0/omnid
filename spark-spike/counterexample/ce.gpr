@@ -1,7 +1,0 @@
---  Proof-only project for the deliberately buggy v1.0.1-shaped variant.
---  Run:  eval `alr printenv` && gnatprove -P counterexample/ce.gpr --level=2
-project CE is
-   for Source_Dirs use (".");
-   for Object_Dir use "obj-ce/";
-   for Create_Missing_Dirs use "True";
-end CE;

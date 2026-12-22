@@ -29,15 +29,13 @@ if ! [ -x /usr/local/bin/wg ]; then
     }
 fi
 
-# GNAT is the ONLY compiler used by the production installer (W6.1):
+# GNAT is the only compiler used by the production installer:
 # daemon, CLI, control listener, and the proved SPARK core are all Ada.
-# Cargo/Rust is neither required nor invoked; Rust sources elsewhere in the
-# repository are unshipped differential oracles only.
 if ! [ -x /usr/local/bin/gnatmake ]; then
     echo "ERROR: GNAT (Ada compiler) not found - required to build omnid."
     echo "The all-Ada daemon and its proved SPARK core need GNAT:"
     echo "  cd /usr/ports/lang/gcc/16 && env SUBPACKAGE=-ada make install"
-    echo "(~20h on a small VM, unattended; see docs/SPARK-PORT-PLAN.md)"
+    echo "(~20h on a small VM, unattended)"
     exit 1
 fi
 
@@ -58,7 +56,7 @@ install -d -o _unbound -g _unbound -m 0755 /var/unbound/db
 python3 tools/install_unbound_anchor.py /var/unbound/db/root.key _unbound
 
 # W6.1: the daemon, CLI, and control listener are all-Ada. Keep one
-# generation of the previously installed Ada defaults for recovery; Rust
+# generation of the previously installed Ada defaults for recovery; legacy
 # rollback binaries are no longer built or installed. The root-only history
 # retention administrator uses the Python runtime already required here.
 _history_admin_previous=0
@@ -108,7 +106,7 @@ mkdir -p /var/omnid
 _install_work=$(mktemp -d /tmp/omnid-install.XXXXXX)
 chmod 0700 "$_install_work"
 
-# W6.1: retire the old Rust rollback pair and the gNMI gateway from the
+# W6.1: retire the legacy rollback pair and the gNMI gateway from the
 # target, including upgrades where an older installer enabled the gateway.
 # Native SSH + omnid_control is the replacement automation path.
 rcctl disable omnidgnmi 2>/dev/null || true
@@ -490,6 +488,6 @@ python3 /usr/local/libexec/omnid/history-retention --help >/dev/null
 rm -rf -- "$_install_work"
 _install_work=''
 trap '' EXIT
-echo "installed: all-Ada omnidd daemon + omnid client + omnid_control listener (W6.1; no Cargo/Rust/gNMI)"
+echo "installed: all-Ada omnidd daemon + omnid client + omnid_control listener (W6.1; Ada-only)"
 echo "rollback: previous Ada defaults at *.previous"
 echo "start with: omnid status"

@@ -3,7 +3,10 @@
 with Ada.Strings.Unbounded;
 with Ada.Containers;
 with Ada.Directories;
+with Interfaces;
+with Interfaces.C;
 with Omnid.Cfg;
+with Omnid.Csys;
 with Omnid.Jsonx;
 with Omnid.Sys;
 with Omnid.Artifact_Read;
@@ -18,6 +21,10 @@ package body Omnid.Unbound is
    use type US.Unbounded_String;
    use type Ada.Containers.Count_Type;
    use type Sys.Read_Kind;
+   use type Interfaces.Unsigned_64;
+   use type Interfaces.C.int;
+   use type Interfaces.C.unsigned;
+   use type Omnid.Csys.Open_Flags_T;
 
    function "+"
      (S : String) return US.Unbounded_String
@@ -130,7 +137,7 @@ package body Omnid.Unbound is
    ----------------------------------------------------------------
    --  generate (unbound.rs:62)
    ----------------------------------------------------------------
-   function Generate_At
+   function Generate_Unchecked_At
      (C : Cfg.Config_T; File_Root : String) return Str_Result is
       use Cfg.Rec_Maps;
       U : Cfg.Unbound_Section_T renames C.Unbound;
@@ -261,6 +268,23 @@ package body Omnid.Unbound is
          US.Append (Acc, ASCII.HT & "forward-first: no" & ASCII.LF);
       end if;
       return (Ok => True, Err => Acc);
+   end Generate_Unchecked_At;
+
+   --  The public generator is the final-artifact boundary.  Validation uses
+   --  Generate_Unchecked_At with its staging root because file-marker expansion
+   --  contains that root; the published artifact must be measured with the
+   --  actual publication root instead.
+   function Generate_At
+     (C : Cfg.Config_T; File_Root : String) return Str_Result is
+      R : constant Str_Result := Generate_Unchecked_At (C, File_Root);
+   begin
+      if not R.Ok then
+         return R;
+      end if;
+      if US.Length (R.Err) > Sys.Max_Hash_Input then
+         return Err ("Unbound artifact exceeds the 1 MiB state hash limit");
+      end if;
+      return R;
    end Generate_At;
 
    function Generate (C : Cfg.Config_T) return Str_Result is
@@ -290,14 +314,213 @@ package body Omnid.Unbound is
       return (Ok => True, Err => US.Null_Unbounded_String);
    end Stage_Native_Files;
 
+   --  Unbound validation reads both the main file and native file
+   --  inputs through the privileged parent.  Allocate a private directory
+   --  atomically so those pathnames cannot be replaced by another check.
+   protected Validation_Name_Lock is
+      procedure Next (Slot : out Interfaces.Unsigned_64);
+   private
+      Counter : Interfaces.Unsigned_64 := 0;
+   end Validation_Name_Lock;
+
+   protected body Validation_Name_Lock is
+      procedure Next (Slot : out Interfaces.Unsigned_64) is
+      begin
+         Slot := Counter;
+         Counter := Counter + 1;
+      end Next;
+   end Validation_Name_Lock;
+
+   function Img (N : Interfaces.Unsigned_64) return String is
+      S : constant String := N'Image;
+   begin
+      if S'Length > 0 and then S (S'First) = ' ' then
+         return S (S'First + 1 .. S'Last);
+      end if;
+      return S;
+   end Img;
+
+   function Img (N : Interfaces.C.int) return String is
+      S : constant String := N'Image;
+   begin
+      if S'Length > 0 and then S (S'First) = ' ' then
+         return S (S'First + 1 .. S'Last);
+      end if;
+      return S;
+   end Img;
+
+   --  The lock holder retains the legacy staging paths.  A contender
+   --  gets a private directory instead of waiting on a nested check.
+   function Acquire_Validation_Lock
+     (Tmpdir : String; Fd : out Interfaces.C.int; Unique : out Boolean)
+     return Sys.Op_Status
+   is
+      Rc : Interfaces.C.int;
+   begin
+      Fd := -1;
+      Unique := False;
+      if Tmpdir'Length = 0 then
+         return (Ok => False, Err => +"empty validation directory");
+      end if;
+      Fd := Omnid.Csys.C_Open
+        (Interfaces.C.To_C (Tmpdir),
+         Omnid.Csys.O_Rdonly or Omnid.Csys.O_Nofollow
+           or Omnid.Csys.O_Nonblock,
+         0);
+      if Fd < 0 then
+         return (Ok => False, Err => +"cannot open validation directory");
+      end if;
+      Rc := Omnid.Csys.C_Flock (Fd, Omnid.Csys.Lock_Ex_Nb);
+      if Rc = 0 then
+         return (Ok => True, Err => US.Null_Unbounded_String);
+      elsif Omnid.Csys.C_Errno.all = Omnid.Csys.E_Again then
+         Omnid.Csys.C_Close (Fd);
+         Fd := -1;
+         Unique := True;
+         return (Ok => True, Err => US.Null_Unbounded_String);
+      end if;
+      Omnid.Csys.C_Close (Fd);
+      Fd := -1;
+      return (Ok => False, Err => +"cannot lock validation directory");
+   exception
+      when others =>
+         if Fd >= 0 then
+            Omnid.Csys.C_Close (Fd);
+            Fd := -1;
+         end if;
+         raise;
+   end Acquire_Validation_Lock;
+
+   procedure Release_Validation_Lock (Fd : in out Interfaces.C.int) is
+      Old : constant Interfaces.C.int := Fd;
+   begin
+      Fd := -1;
+      if Old >= 0 then
+         if Omnid.Csys.C_Flock (Old, Omnid.Csys.Lock_Un) /= 0 then
+            null;
+         end if;
+         Omnid.Csys.C_Close (Old);
+      end if;
+   exception
+      when others =>
+         if Old >= 0 then
+            begin
+               Omnid.Csys.C_Close (Old);
+            exception
+               when others => null;
+            end;
+         end if;
+   end Release_Validation_Lock;
+
+   function Make_Validation_Dir (Tmpdir : String) return Sys.Stage_Result is
+      Fd : Interfaces.C.int := -1;
+      St : Omnid.Csys.Stat_T;
+      Pid : constant Interfaces.C.int := Omnid.Csys.C_Getpid;
+      Stamp : constant String := Img (Sys.Now_Ms);
+   begin
+      if Tmpdir'Length = 0 then
+         return (Ok => False, Path => US.Null_Unbounded_String,
+                 Err => +"empty Unbound validation directory");
+      end if;
+      Fd := Omnid.Csys.C_Open
+        (Interfaces.C.To_C (Tmpdir),
+         Omnid.Csys.O_Rdonly or Omnid.Csys.O_Nofollow
+           or Omnid.Csys.O_Nonblock,
+         0);
+      if Fd < 0 then
+         return (Ok => False, Path => US.Null_Unbounded_String,
+                 Err => +"cannot open Unbound validation directory");
+      end if;
+      if Omnid.Csys.C_Fstat (Fd, St) /= 0
+        or else (St.Mode and Omnid.Csys.S_Ifmt) /= Omnid.Csys.S_Ifdir
+      then
+         Omnid.Csys.C_Close (Fd);
+         Fd := -1;
+         return (Ok => False, Path => US.Null_Unbounded_String,
+                 Err => +"Unbound validation path is not a directory");
+      end if;
+      for Attempt in 0 .. 1023 loop
+         declare
+            Slot : Interfaces.Unsigned_64;
+            Leaf : US.Unbounded_String;
+            Rc : Interfaces.C.int;
+         begin
+            Validation_Name_Lock.Next (Slot);
+            Leaf := +("unbound-validate-" & Stamp & "-" & Img (Pid)
+                      & "-" & Img (Slot));
+            Rc := Omnid.Csys.C_Mkdirat
+              (Fd, Interfaces.C.To_C (US.To_String (Leaf)), 8#700#);
+            if Rc = 0 then
+               Omnid.Csys.C_Close (Fd);
+               Fd := -1;
+               return (Ok => True,
+                       Path => +(Tmpdir & "/" & US.To_String (Leaf)),
+                       Err => US.Null_Unbounded_String);
+            elsif Omnid.Csys.C_Errno.all /= Omnid.Csys.E_Exist then
+               Omnid.Csys.C_Close (Fd);
+               Fd := -1;
+               return (Ok => False, Path => US.Null_Unbounded_String,
+                       Err => +"cannot create Unbound validation directory");
+            end if;
+         end;
+      end loop;
+      Omnid.Csys.C_Close (Fd);
+      Fd := -1;
+      return (Ok => False, Path => US.Null_Unbounded_String,
+              Err => +"cannot allocate Unbound validation directory");
+   exception
+      when others =>
+         if Fd >= 0 then
+            Omnid.Csys.C_Close (Fd);
+         end if;
+         raise;
+   end Make_Validation_Dir;
+
+   procedure Delete_If_Exists (Path : String) is
+   begin
+      if Ada.Directories.Exists (Path) then
+         Ada.Directories.Delete_File (Path);
+      end if;
+   exception
+      when others => null;
+   end Delete_If_Exists;
+
+   procedure Cleanup_Validation_Dir
+     (Dir : US.Unbounded_String; U : Cfg.Unbound_Section_T)
+   is
+      Fc : Cfg.Rec_Maps.Cursor;
+      use type Cfg.Rec_Maps.Cursor;
+   begin
+      Fc := Cfg.Rec_Maps.First (U.Native_Files);
+      while Fc /= Cfg.Rec_Maps.No_Element loop
+         Delete_If_Exists
+           (US.To_String (Dir) & "/unbound-file-"
+            & Cfg.Rec_Maps.Key (Fc));
+         Cfg.Rec_Maps.Next (Fc);
+      end loop;
+      Delete_If_Exists (US.To_String (Dir) & "/unbound-validate.conf");
+      if Ada.Directories.Exists (US.To_String (Dir)) then
+         begin
+            Ada.Directories.Delete_Directory (US.To_String (Dir));
+         exception
+            when others => null;
+         end;
+      end if;
+   exception
+      --  All path conversion and directory operations are best effort.  The
+      --  caller releases the validation descriptor before entering here.
+      when others => null;
+   end Cleanup_Validation_Dir;
+
    ----------------------------------------------------------------
    --  validate (unbound.rs:139)
    ----------------------------------------------------------------
    function Validate
-     (C           : Cfg.Config_T;
-      Tmpdir      : String;
-      Test        : access function (P : String) return Run_R;
-      Iface_State : access function (Ifn : String) return Iface_R)
+     (C             : Cfg.Config_T;
+      Tmpdir        : String;
+      Test          : access function (P : String) return Run_R;
+      Iface_State   : access function (Ifn : String) return Iface_R;
+      Published_Root : String := "/var/unbound/etc")
      return Str_Result
    is
       use Cfg.Rec_Maps;
@@ -308,6 +531,15 @@ package body Omnid.Unbound is
       if not C.Unbound.Present then
          return (Ok => True, Err => US.Null_Unbounded_String);
       end if;
+      --  Measure the artifact that will actually be published.  In particular,
+      --  do not use the longer staging pathname in file-marker expansion here.
+      declare
+         Published : constant Str_Result := Generate_At (C, Published_Root);
+      begin
+         if not Published.Ok then
+            return Published;
+         end if;
+      end;
       --  live checks on listen interfaces (the route-adapter
       --  anticipation): exist now, or [interfaces.X] will create
       --  them before unbound applies
@@ -332,93 +564,140 @@ package body Omnid.Unbound is
          end;
       end loop;
       declare
-         G : constant Str_Result := Generate_At (C, Tmpdir);
+         Fd : Interfaces.C.int := -1;
+         Unique : Boolean := False;
+         L : Sys.Op_Status;
       begin
-         if not G.Ok then
-            return G;
+         L := Acquire_Validation_Lock (Tmpdir, Fd, Unique);
+         if not L.Ok then
+            return Err (US.To_String (L.Err));
          end if;
          declare
-            S : constant Str_Result := Stage_Native_Files (U, Tmpdir);
-         begin
-            if not S.Ok then
-               return S;
-            end if;
-         end;
-         declare
-            Text : US.Unbounded_String := G.Err;
-         begin
-            if not Sv.Is_Empty (Omit) then
-               --  strip the not-yet-existing interfaces from the
-               --  checkconf variant (lines() + filter + re-join)
-               declare
-                  Src   : constant String :=
-                    US.To_String (Text);
-                  Filt  : US.Unbounded_String;
-                  Pos   : Positive := Src'First;
-               begin
-                  while Pos <= Src'Last + 1 loop
-                     declare
-                        E : constant Natural :=
-                          (if Pos > Src'Last then Src'Last + 1
-                           else Line_End (Src, Pos));
-                        Lin : constant String :=
-                          Src (Pos .. E - 1);
-                        Drop : Boolean := False;
-                     begin
-                        if Starts_With (Lin, ASCII.HT
-                          & "interface: ")
-                        then
-                           for I in 1 .. Natural (Sv.Length (Omit)) loop
-                              if Ends_With (Lin,
-                                Sv.Element (Omit, I))
-                              then
-                                 Drop := True;
-                              end if;
-                           end loop;
-                        end if;
-                        if not Drop then
-                           US.Append (Filt, Lin & ASCII.LF);
-                        end if;
-                        --  Rust .lines(): a trailing LF adds NO
-                        --  phantom empty line to the rebuild
-                        exit when E >= Src'Last;
-                        Pos := E + 1;
-                     end;
-                  end loop;
-                  Text := Filt;
-               end;
-            end if;
-            --  write to the tmpdir and checkconf it
-            declare
-               P : constant String :=
-                 Tmpdir & "/unbound-validate.conf";
-               W : constant Sys.Op_Status :=
-                 Sys.Atomic_Write (P, US.To_String (Text), 8#600#);
-               R : Run_R;
+            Stage_Dir : US.Unbounded_String;
+            function Run_Validation return Str_Result is
+               G : constant Str_Result :=
+                 Generate_Unchecked_At (C, US.To_String (Stage_Dir));
             begin
-               if not W.Ok then
-                  return Err (US.To_String (W.Err));
+               if not G.Ok then
+                  return G;
                end if;
-               R := Test (P);
-               if not R.Ok then
-                  return Err (US.To_String (R.Rpc));
-               end if;
-               if R.Code = 0 then
-                  return (Ok => True, Err => US.Null_Unbounded_String);
-               end if;
-               --  diagnostics land on stdout/stderr; stderr wins
                declare
-                  Detail : US.Unbounded_String :=
-                    +Trim_Ascii (US.To_String (R.Err));
+                  S : constant Str_Result :=
+                    Stage_Native_Files (U, US.To_String (Stage_Dir));
                begin
-                  if US.Length (Detail) = 0 then
-                     Detail :=
-                       +Trim_Ascii (US.To_String (R.Outp));
+                  if not S.Ok then
+                     return S;
                   end if;
-                  return Err ("unbound-checkconf rejected the "
-                    & "config: " & US.To_String (Detail));
                end;
-            end;
+               declare
+                  Text : US.Unbounded_String := G.Err;
+               begin
+                  if not Sv.Is_Empty (Omit) then
+                     --  strip the not-yet-existing interfaces from the
+                     --  checkconf variant (lines() + filter + re-join)
+                     declare
+                        Src   : constant String := US.To_String (Text);
+                        Filt  : US.Unbounded_String;
+                        Pos   : Positive := Src'First;
+                     begin
+                        while Pos <= Src'Last + 1 loop
+                           declare
+                              E : constant Natural :=
+                                (if Pos > Src'Last then Src'Last + 1
+                                 else Line_End (Src, Pos));
+                              Lin : constant String := Src (Pos .. E - 1);
+                              Drop : Boolean := False;
+                           begin
+                              if Starts_With (Lin, ASCII.HT
+                                & "interface: ")
+                              then
+                                 for I in 1 .. Natural (Sv.Length (Omit)) loop
+                                    if Ends_With (Lin,
+                                      Sv.Element (Omit, I))
+                                    then
+                                       Drop := True;
+                                    end if;
+                                 end loop;
+                              end if;
+                              if not Drop then
+                                 US.Append (Filt, Lin & ASCII.LF);
+                              end if;
+                              --  Rust .lines(): a trailing LF adds NO
+                              --  phantom empty line to the rebuild
+                              exit when E >= Src'Last;
+                              Pos := E + 1;
+                           end;
+                        end loop;
+                        Text := Filt;
+                     end;
+                  end if;
+                  --  write to the selected staging directory and checkconf it
+                  declare
+                     P : constant String :=
+                       US.To_String (Stage_Dir) & "/unbound-validate.conf";
+                     W : constant Sys.Op_Status :=
+                       Sys.Atomic_Write (P, US.To_String (Text), 8#600#);
+                     R : Run_R;
+                  begin
+                     if not W.Ok then
+                        return Err (US.To_String (W.Err));
+                     end if;
+                     R := Test (P);
+                     if not R.Ok then
+                        return Err (US.To_String (R.Rpc));
+                     end if;
+                     if R.Code = 0 then
+                        return (Ok => True,
+                                Err => US.Null_Unbounded_String);
+                     end if;
+                     --  diagnostics land on stdout/stderr; stderr wins
+                     declare
+                        Detail : US.Unbounded_String :=
+                          +Trim_Ascii (US.To_String (R.Err));
+                     begin
+                        if US.Length (Detail) = 0 then
+                           Detail :=
+                             +Trim_Ascii (US.To_String (R.Outp));
+                        end if;
+                        return Err ("unbound-checkconf rejected the "
+                          & "config: " & US.To_String (Detail));
+                     end;
+                  end;
+               end;
+            end Run_Validation;
+            R : Str_Result;
+         begin
+            if Unique then
+               declare
+                  D : constant Sys.Stage_Result :=
+                    Make_Validation_Dir (Tmpdir);
+               begin
+                  if not D.Ok then
+                     Release_Validation_Lock (Fd);
+                     return Err (US.To_String (D.Err));
+                  end if;
+                  Stage_Dir := D.Path;
+               end;
+            else
+               Stage_Dir := +Tmpdir;
+            end if;
+            R := Run_Validation;
+            --  Legacy lock-holder files remain readable; contenders
+            --  remove only their private staging directory.
+            Release_Validation_Lock (Fd);
+            if Unique then
+               Cleanup_Validation_Dir (Stage_Dir, U);
+            end if;
+            return R;
+         exception
+            when others =>
+               Release_Validation_Lock (Fd);
+               if Unique
+                 and then Stage_Dir /= US.Null_Unbounded_String
+               then
+                  Cleanup_Validation_Dir (Stage_Dir, U);
+               end if;
+               raise;
          end;
       end;
    end Validate;

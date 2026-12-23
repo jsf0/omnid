@@ -41,7 +41,7 @@ package Omnid.Boundary.Commands with SPARK_Mode is
       (if Op = V_Secret_Set then C'Length in 1 .. 4096 and then Text.Valid_Utf8 (C)
          and then (for some Ch of C => Ch not in ' ' | ASCII.HT | ASCII.CR | ASCII.LF)) and then
       (if Op = V_Load then C'Length in 1 .. 2**20 and then Text.Valid_Utf8 (C)) and then
-      (if Op = V_Commit then M'Length <= 4 * 2**20 and then Text.Valid_Utf8 (M)) and then
+      (if Op = V_Commit then M'Length <= 4096 and then Text.Valid_Utf8 (M)) and then
       (if Op = V_Log then Sev in "" | "debug" | "info" | "note" | "warn" | "err" | "crit"));
    type Plan is private;
    function Action (P : Plan) return Verb;

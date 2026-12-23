@@ -1,6 +1,7 @@
 with Ada.Strings.Unbounded;
 with Ada.Unchecked_Deallocation;
 with Interfaces;
+with Omnid.Boundary.Text;
 
 package body Omnid.Jsonx is
 
@@ -354,8 +355,34 @@ package body Omnid.Jsonx is
      return US.Unbounded_String is
       T : String renames P.S.all;
       Acc : US.Unbounded_String;
+
+      procedure Append_Utf8
+        (Acc : in out US.Unbounded_String; V : Natural)
+      is
+      begin
+         if V <= 16#7F# then
+            US.Append (Acc, Character'Val (V));
+         elsif V <= 16#7FF# then
+            US.Append (Acc, Character'Val (16#C0# + V / 64));
+            US.Append (Acc, Character'Val (16#80# + (V mod 64)));
+         elsif V <= 16#FFFF# then
+            US.Append (Acc, Character'Val (16#E0# + V / 4096));
+            US.Append (Acc, Character'Val
+              (16#80# + ((V / 64) mod 64)));
+            US.Append (Acc, Character'Val (16#80# + (V mod 64)));
+         else
+            US.Append (Acc, Character'Val (16#F0# + V / 16#40000#));
+            US.Append (Acc, Character'Val
+              (16#80# + ((V / 16#1000#) mod 64)));
+            US.Append (Acc, Character'Val
+              (16#80# + ((V / 64) mod 64)));
+            US.Append (Acc, Character'Val (16#80# + (V mod 64)));
+         end if;
+      end Append_Utf8;
    begin
-      --  cursor sits BEFORE the opening quote; advance INSIDE
+      --  On entry P.Pos is immediately before the opening quote.  Thereafter
+      --  it denotes the current byte: each branch consumes exactly its own
+      --  character or escape and leaves P.Pos on the next unconsumed byte.
       P.Pos := P.Pos + 2;
       while P.Pos <= T'Last loop
          declare
@@ -374,21 +401,31 @@ package body Omnid.Jsonx is
                   case E is
                      when '"' =>
                         US.Append (Acc, '"');
+                        P.Pos := P.Pos + 2;
                      when '\' =>
                         US.Append (Acc, '\');
+                        P.Pos := P.Pos + 2;
                      when '/' =>
                         US.Append (Acc, '/');
+                        P.Pos := P.Pos + 2;
                      when 'b' =>
                         US.Append (Acc, ASCII.BS);
+                        P.Pos := P.Pos + 2;
                      when 'f' =>
                         US.Append (Acc, ASCII.FF);
+                        P.Pos := P.Pos + 2;
                      when 'n' =>
                         US.Append (Acc, ASCII.LF);
+                        P.Pos := P.Pos + 2;
                      when 'r' =>
                         US.Append (Acc, ASCII.CR);
+                        P.Pos := P.Pos + 2;
                      when 't' =>
                         US.Append (Acc, ASCII.HT);
+                        P.Pos := P.Pos + 2;
                      when 'u' =>
+                        --  Hex4 expects P.Pos on the 'u' and leaves it on
+                        --  the fourth hex digit.
                         P.Pos := P.Pos + 1;
                         declare
                            V : constant Natural := Hex4 (P);
@@ -396,39 +433,56 @@ package body Omnid.Jsonx is
                            if P.Bad then
                               return Acc;
                            end if;
-                           --  the shell emits BMP chars only via
-                           --  \u00xx control escapes; raw UTF-8
-                           --  everywhere else.  Encode <= 0x7F
-                           --  directly; else re-encode UTF-8.
-                           if V <= 16#7F# then
-                              US.Append (Acc,
-                                Character'Val (V));
-                           elsif V <= 16#7FF# then
-                              US.Append (Acc, Character'Val
-                                (16#C0# + V / 64));
-                              US.Append (Acc, Character'Val
-                                (16#80# + (V mod 64)));
+                           if V in 16#D800# .. 16#DBFF# then
+                              --  A high surrogate must be immediately
+                              --  followed by a complete low-surrogate escape.
+                              if P.Pos + 6 > T'Last
+                                or else T (P.Pos + 1) /= '\'
+                                or else T (P.Pos + 2) /= 'u'
+                              then
+                                 P.Bad := True;
+                                 return Acc;
+                              end if;
+                              P.Pos := P.Pos + 2;
+                              declare
+                                 Low : constant Natural := Hex4 (P);
+                                 Codepoint : Natural;
+                              begin
+                                 if P.Bad
+                                   or else Low not in 16#DC00# .. 16#DFFF#
+                                 then
+                                    P.Bad := True;
+                                    return Acc;
+                                 end if;
+                                 Codepoint := 16#10000#
+                                   + (V - 16#D800#) * 16#400#
+                                   + (Low - 16#DC00#);
+                                 Append_Utf8 (Acc, Codepoint);
+                              end;
+                           elsif V in 16#DC00# .. 16#DFFF# then
+                              P.Bad := True;
+                              return Acc;
                            else
-                              US.Append (Acc, Character'Val
-                                (16#E0# + V / 4096));
-                              US.Append (Acc, Character'Val
-                                (16#80#
-                                 + ((V / 64) mod 64)));
-                              US.Append (Acc, Character'Val
-                                (16#80# + (V mod 64)));
+                              Append_Utf8 (Acc, V);
                            end if;
+                           --  Hex4 leaves P.Pos on the last digit; move to
+                           --  the byte after the complete escape.
+                           P.Pos := P.Pos + 1;
                         end;
                      when others =>
                         P.Bad := True;
                         return Acc;
                   end case;
-                  P.Pos := P.Pos + 1;
                end;
+            elsif Character'Pos (C) < 16#20# then
+               --  JSON forbids raw control characters in strings.
+               P.Bad := True;
+               return Acc;
             else
                US.Append (Acc, C);
+               P.Pos := P.Pos + 1;
             end if;
          end;
-         P.Pos := P.Pos + 1;
       end loop;
       P.Bad := True;
       return Acc;
@@ -703,6 +757,11 @@ package body Omnid.Jsonx is
         (String, Json_String_Ref);
       P : P_State;
    begin
+      --  JSON text is UTF-8.  Validate the original bytes once, before the
+      --  input copy, so malformed raw sequences cannot be hidden by escapes.
+      if not Omnid.Boundary.Text.Valid_Utf8 (S) then
+         return (Ok => False, Value => Jnullv);
+      end if;
       --  Exactly one 1-based input copy; every reader renames this string
       --  rather than copying the whole document at each token.
       P.S := new String(1 .. S'Length);

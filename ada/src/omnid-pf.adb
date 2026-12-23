@@ -1,8 +1,10 @@
 --  Omnid.Pf body — see omnid-pf.ads for the port map.
 with Ada.Strings.Unbounded;
 with Interfaces;
+with Interfaces.C;
 with Omnid.Cfg;
 with Omnid.Boundary.Pf;
+with Omnid.Csys;
 with Omnid.Sys;
 
 package body Omnid.Pf is
@@ -10,6 +12,139 @@ package body Omnid.Pf is
    package Sys renames Omnid.Sys;
 
    use type US.Unbounded_String;
+   use type Interfaces.Unsigned_64;
+   use type Interfaces.C.int;
+   use type Omnid.Csys.Open_Flags_T;
+
+   --  Validation pathnames are inputs to the privileged parent.  A
+   --  process-unique counter and PID keep concurrent invocations from
+   --  replacing one another's final leaf, even when they start in the
+   --  same millisecond.
+   protected Validation_Name_Lock is
+      procedure Next (Slot : out Interfaces.Unsigned_64);
+   private
+      Counter : Interfaces.Unsigned_64 := 0;
+   end Validation_Name_Lock;
+
+   protected body Validation_Name_Lock is
+      procedure Next (Slot : out Interfaces.Unsigned_64) is
+      begin
+         Slot := Counter;
+         Counter := Counter + 1;
+      end Next;
+   end Validation_Name_Lock;
+
+   function Img (N : Interfaces.Unsigned_64) return String is
+      S : constant String := N'Image;
+   begin
+      if S'Length > 0 and then S (S'First) = ' ' then
+         return S (S'First + 1 .. S'Last);
+      end if;
+      return S;
+   end Img;
+
+   function Img (N : Interfaces.C.int) return String is
+      S : constant String := N'Image;
+   begin
+      if S'Length > 0 and then S (S'First) = ' ' then
+         return S (S'First + 1 .. S'Last);
+      end if;
+      return S;
+   end Img;
+
+   function Validation_Path (Tmpdir : String) return String is
+      Slot : Interfaces.Unsigned_64;
+      Pid : constant Interfaces.C.int := Omnid.Csys.C_Getpid;
+   begin
+      Validation_Name_Lock.Next (Slot);
+      return Tmpdir & "/validate-" & Img (Sys.Now_Ms) & "-"
+        & Img (Pid) & "-" & Img (Slot) & ".conf";
+   end Validation_Path;
+
+   procedure Cleanup_Validation_File (P : US.Unbounded_String) is
+   begin
+      declare
+         W : constant Sys.Op_Status := Sys.Unlink_Durable (US.To_String (P));
+         pragma Unreferenced (W);
+      begin
+         null;
+      end;
+   exception
+      --  Cleanup is best effort.  In particular, path conversion or unlink
+      --  failure must never prevent the caller from releasing its lock.
+      when others => null;
+   end Cleanup_Validation_File;
+
+   --  The legacy pathname is used only by the lock holder.  If another
+   --  validation already holds the directory lock, this invocation uses
+   --  its unique leaf instead of waiting (which also permits nesting).
+   function Acquire_Validation_Lock
+     (Tmpdir : String; Fd : out Interfaces.C.int; Unique : out Boolean)
+     return Sys.Op_Status
+   is
+      Rc : Interfaces.C.int;
+   begin
+      Fd := -1;
+      Unique := False;
+      if Tmpdir'Length = 0 then
+         return (Ok => False,
+                 Err => US.To_Unbounded_String ("empty validation directory"));
+      end if;
+      Fd := Omnid.Csys.C_Open
+        (Interfaces.C.To_C (Tmpdir),
+         Omnid.Csys.O_Rdonly or Omnid.Csys.O_Nofollow
+           or Omnid.Csys.O_Nonblock,
+         0);
+      if Fd < 0 then
+         return (Ok => False,
+                 Err => US.To_Unbounded_String
+                   ("cannot open validation directory"));
+      end if;
+      Rc := Omnid.Csys.C_Flock (Fd, Omnid.Csys.Lock_Ex_Nb);
+      if Rc = 0 then
+         return (Ok => True, Err => US.Null_Unbounded_String);
+      elsif Omnid.Csys.C_Errno.all = Omnid.Csys.E_Again then
+         Omnid.Csys.C_Close (Fd);
+         Fd := -1;
+         Unique := True;
+         return (Ok => True, Err => US.Null_Unbounded_String);
+      end if;
+      Omnid.Csys.C_Close (Fd);
+      Fd := -1;
+      return (Ok => False,
+              Err => US.To_Unbounded_String
+                ("cannot lock validation directory"));
+   exception
+      when others =>
+         if Fd >= 0 then
+            Omnid.Csys.C_Close (Fd);
+            Fd := -1;
+         end if;
+         raise;
+   end Acquire_Validation_Lock;
+
+   procedure Release_Validation_Lock (Fd : in out Interfaces.C.int) is
+      Old : constant Interfaces.C.int := Fd;
+   begin
+      --  Mark the caller descriptor closed before doing any C call.  A
+      --  subsequent cleanup exception therefore cannot cause a double release.
+      Fd := -1;
+      if Old >= 0 then
+         if Omnid.Csys.C_Flock (Old, Omnid.Csys.Lock_Un) /= 0 then
+            null;
+         end if;
+         Omnid.Csys.C_Close (Old);
+      end if;
+   exception
+      when others =>
+         if Old >= 0 then
+            begin
+               Omnid.Csys.C_Close (Old);
+            exception
+               when others => null;
+            end;
+         end if;
+   end Release_Validation_Lock;
 
    function "+"
      (S : String) return US.Unbounded_String
@@ -175,25 +310,64 @@ package body Omnid.Pf is
       Pf_Validate : access function (Path : String) return Run_R)
      return Str_Result
    is
-      P : constant String := Tmpdir & "/validate.conf";
-      W : constant Sys.Op_Status :=
-        Sys.Atomic_Write (P, Text, 8#600#);
+      Fd : Interfaces.C.int := -1;
+      Unique : Boolean := False;
+      P : US.Unbounded_String := US.Null_Unbounded_String;
+      L : Sys.Op_Status;
+      W : Sys.Op_Status;
    begin
-      if not W.Ok then
-         return (Ok => False, Err => W.Err);
+      L := Acquire_Validation_Lock (Tmpdir, Fd, Unique);
+      if not L.Ok then
+         return (Ok => False, Err => L.Err);
       end if;
-      declare
-         R : constant Run_R := Pf_Validate (P);
       begin
-         if not R.Ok then
-            return (Ok => False, Err => R.Err);
+         if Unique then
+            P := +Validation_Path (Tmpdir);
+         else
+            P := +(Tmpdir & "/validate.conf");
          end if;
-         if R.Code = 0 then
-            return (Ok => True, Err => US.Null_Unbounded_String);
+         W := Sys.Atomic_Write (US.To_String (P), Text, 8#600#);
+         if not W.Ok then
+            Release_Validation_Lock (Fd);
+            if Unique then
+               Cleanup_Validation_File (P);
+            end if;
+            return (Ok => False, Err => W.Err);
          end if;
-         return (Ok => False,
-           Err => +"pfctl -n rejected ruleset: "
-                   & Trim (US.To_String (R.Err)));
+         declare
+            function Run_Validation return Str_Result is
+               R : constant Run_R := Pf_Validate (US.To_String (P));
+            begin
+               if not R.Ok then
+                  return (Ok => False, Err => R.Err);
+               end if;
+               if R.Code = 0 then
+                  return (Ok => True, Err => US.Null_Unbounded_String);
+               end if;
+               return (Ok => False,
+                 Err => +"pfctl -n rejected ruleset: "
+                         & Trim (US.To_String (R.Err)));
+            end Run_Validation;
+            R : Str_Result;
+         begin
+            R := Run_Validation;
+            --  Preserve the legacy lock-holder artifact for read-back;
+            --  remove only the contender's private file.
+            Release_Validation_Lock (Fd);
+            if Unique then
+               Cleanup_Validation_File (P);
+            end if;
+            return R;
+         end;
+      exception
+         when others =>
+            --  Path construction and Atomic_Write are inside this handler:
+            --  every exception after lock acquisition releases the descriptor.
+            Release_Validation_Lock (Fd);
+            if Unique and then P /= US.Null_Unbounded_String then
+               Cleanup_Validation_File (P);
+            end if;
+            raise;
       end;
    end Validate;
 

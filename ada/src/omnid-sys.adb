@@ -208,6 +208,7 @@ package body Omnid.Sys is
       Require_Utf8 : Boolean := False) return Run_Result is
       Out_Fds, Err_Fds, Sync_Fds : Csys.Fd_Pair_T;
       Pid : IC.int;
+      Sync_Reserved_Fd : constant IC.int := 3;
    begin
       if Has_Nul (Cmd) then
          return Run_Result'(False, +("exec " & Cmd & ": bad path"));
@@ -259,18 +260,38 @@ package body Omnid.Sys is
          then
             Csys.C_Exit (127);
          end if;
-         --  Match Command::output: only the dup'd stdio descriptors survive
-         --  exec.  Retaining the original write ends here lets a daemonized
-         --  child hold our Drain open forever even after it redirects stdio.
-         Csys.C_Close (Out_Fds (1));
-         Csys.C_Close (Err_Fds (1));
-         --  the sync write end dies with the exec (CLOEXEC) or
-         --  carries one errno byte back if execv fails
-         if Csys.C_Fcntl (Sync_Fds (1), Csys.F_Setfd, Csys.Fd_Cloexec)
-           /= 0
+         --  Reserve the exec-status write end at fd 3 before closing
+         --  unrelated inherited descriptors.  The stdio copies above are
+         --  already established, so fd 3 may safely replace an old pipe end.
+         if Csys.C_Dup2 (Sync_Fds (1), Sync_Reserved_Fd) < 0 then
+            Csys.C_Exit (127);
+         end if;
+         --  Close old write ends which are not stdio or the reserved sync
+         --  descriptor.  closefrom below handles every descriptor >= 4.
+         if Out_Fds (1) /= 1 and then Out_Fds (1) /= 2
+           and then Out_Fds (1) /= Sync_Reserved_Fd
+         then
+            Csys.C_Close (Out_Fds (1));
+         end if;
+         if Err_Fds (1) /= 1 and then Err_Fds (1) /= 2
+           and then Err_Fds (1) /= Sync_Reserved_Fd
+         then
+            Csys.C_Close (Err_Fds (1));
+         end if;
+         if Sync_Fds (1) /= 1 and then Sync_Fds (1) /= 2
+           and then Sync_Fds (1) /= Sync_Reserved_Fd
+         then
+            Csys.C_Close (Sync_Fds (1));
+         end if;
+         --  The reserved sync write end dies with a successful exec (CLOEXEC)
+         --  or carries one errno byte back if execv fails.  Everything else
+         --  except stdio and that reserved descriptor is closed in the child.
+         if Csys.C_Fcntl
+           (Sync_Reserved_Fd, Csys.F_Setfd, Csys.Fd_Cloexec) /= 0
          then
             Csys.C_Exit (126);
          end if;
+         Csys.C_Closefrom (Sync_Reserved_Fd + 1);
          declare
             Argc : constant Natural := 1 + Natural (Args.Length);
             type Ptr_Array is
@@ -289,7 +310,7 @@ package body Omnid.Sys is
             Ebuf (1) :=
               Character'Val
                 (Interfaces.Unsigned_32 (Csys.C_Errno.all) and 16#FF#);
-            if Abiio.Write (Sync_Fds (1), Ebuf, 0) <= 0 then
+            if Abiio.Write (Sync_Reserved_Fd, Ebuf, 0) <= 0 then
                null;   --  best effort: the parent reads EOF
             end if;
             Csys.C_Exit (127);
@@ -768,7 +789,8 @@ package body Omnid.Sys is
          return -1;
       end if;
       if Path = PRIV_STAGE_DIR or else Path = Etc_Omnid or else Path = Var_Omnid then
-         return Csys.C_Open (IC.To_C (Path), Flags, Mode);
+         return Csys.C_Open
+           (IC.To_C (Path), Flags or Csys.O_Nonblock, Mode);
       end if;
       --  Exact trusted anchors were opened directly above.  Descendants
       --  start at the matching trusted anchor (/var/omnid, /etc/omnid, or
@@ -806,7 +828,8 @@ package body Omnid.Sys is
          end;
       end if;
       Current := Csys.C_Open
-        (IC.To_C (US.To_String (Anchor)), Csys.O_Rdonly or Csys.O_Nofollow, 0);
+        (IC.To_C (US.To_String (Anchor)),
+         Csys.O_Rdonly or Csys.O_Nonblock or Csys.O_Nofollow, 0);
       if Current < 0 then
          return -1;
       end if;
@@ -834,7 +857,7 @@ package body Omnid.Sys is
                end if;
                Next := Csys.C_Openat
                  (Current, IC.To_C (Component),
-                  Csys.O_Rdonly or Csys.O_Nofollow, 0);
+                  Csys.O_Rdonly or Csys.O_Nonblock or Csys.O_Nofollow, 0);
                if Next < 0 then
                   Csys.C_Close (Current);
                   return -1;
@@ -853,7 +876,8 @@ package body Omnid.Sys is
          end;
       end loop;
       Result := Csys.C_Openat
-        (Current, IC.To_C (US.To_String (Name)), Flags, Mode);
+        (Current, IC.To_C (US.To_String (Name)),
+         Flags or Csys.O_Nonblock, Mode);
       Csys.C_Close (Current);
       return Result;
    end Openat_Path;

@@ -164,9 +164,21 @@ package body Omnid.Daemon is
          return Txn.Check (S, Ops);
       elsif Op = B.V_Config then
          declare
-            Committed : constant Sys.Read_Result := St.Read_Committed (S);
-            Candidate : constant Sys.Read_Result := St.Read_Candidate (S);
+            Committed : Sys.Read_Result :=
+              (Kind => Sys.Read_Absent, others => <>);
+            Candidate : Sys.Read_Result :=
+              (Kind => Sys.Read_Absent, others => <>);
+            procedure Snapshot is
+            begin
+               Committed := St.Read_Committed (S);
+               Candidate := St.Read_Candidate (S);
+            end Snapshot;
+            Locked : constant Sys.Op_Status :=
+              St.With_Lock (S, Snapshot'Access);
          begin
+            if not Locked.Ok then
+               return Errv ("lock", Txt (Locked.Err));
+            end if;
             if Committed.Kind not in Sys.Read_Ok | Sys.Read_Absent then
                return Errv ("store", "read committed: "
                             & Sys.Read_Kind'Image (Committed.Kind));
@@ -328,9 +340,20 @@ package body Omnid.Daemon is
          end;
       elsif Op = B.V_Debug_Hash then
          declare
-            State : constant St.State_Result := St.Read_State (S);
-            Committed : constant Sys.Read_Result := St.Read_Committed (S);
+            State : St.State_Result;
+            Committed : Sys.Read_Result :=
+              (Kind => Sys.Read_Absent, others => <>);
+            procedure Snapshot is
+            begin
+               State := St.Read_State (S);
+               Committed := St.Read_Committed (S);
+            end Snapshot;
+            Locked : constant Sys.Op_Status :=
+              St.With_Lock (S, Snapshot'Access);
          begin
+            if not Locked.Ok then
+               return Errv ("lock", Txt (Locked.Err));
+            end if;
             if not State.Ok then return Errv ("store", "recorded state is unreadable"); end if;
             if Committed.Kind /= Sys.Read_Ok and then Committed.Kind /= Sys.Read_Absent then
                return Errv ("store", "committed configuration is unreadable");
@@ -661,7 +684,7 @@ package body Omnid.Daemon is
             if not Pending.Ok then
                if Ticks mod 60 = 1 then
                   Event.Emit ("PENDING_UNREADABLE",
-                    "pending.json unreadable — the commit-confirm safety net is DISABLED until the file is fixed or removed",
+                    "pending.json unreadable — new commits and rollbacks are REFUSED until the file is fixed or removed",
                     "{""detail"":""corrupt""}", Event.Warn);
                end if;
             elsif Pending.Present and then Pending.P.Deadline <= Sys.Now then
@@ -786,6 +809,15 @@ package body Omnid.Daemon is
    ----------------------------------------------------------------
    procedure Run_Child (Fd : IC.int) is
       S : St.Store_T;
+      Listener : IC.int := -1;
+      Rec : Jx.Json_Value := Jx.Jobjv;
+      Duplicate : Boolean := False;
+      Startup_Failed : Boolean := False;
+      Startup_Detail : US.Unbounded_String;
+      Accept_Backoff : Duration := 0.05;
+      Accept_Failures : Natural := 0;
+      Accept_EBADF : constant IC.int := 9;
+      Accept_EINVAL : constant IC.int := 22;
    begin
       Privops.Init (Fd);
       declare
@@ -822,25 +854,90 @@ package body Omnid.Daemon is
       Sys.Sweep_Tmpnew (Txt (S.Wal));
       Sys.Sweep_Tmpnew (Txt (S.Tmp));
       Sys.Sweep_Tmpnew ("/etc/omnid");
-      if Ada.Directories.Exists (Txt (S.Sock)) then
-         declare
-            Old : constant IC.int := Proto.Connect_Unix (Txt (S.Sock));
-         begin
-            if Old >= 0 then
-               Csys.C_Close (Old);
-               Event.Emit ("DAEMON_DUPLICATE",
-                 "another daemon is already listening; exiting", "{}", Event.Warn);
-               Csys.C_Exit (1);
-            end if;
-            if not Sys.Unlink_Durable (Txt (S.Sock)).Ok then null; end if;
-         end;
-      end if;
-      if St.Migrate (S) then
-         Event.Emit ("MIGRATED",
-           "migrated the committed config to /var/omnid/committed.conf", "{}", Event.Info);
-      end if;
+      --  Startup is one cross-process exclusion boundary.  In particular,
+      --  bind before recovery side effects: a duplicate then exits without
+      --  running migration/recovery, and stale-socket removal cannot race a
+      --  newly bound listener.
       declare
-         Rec  : Jx.Json_Value := Txn.Crash_Recovery (S, Privops.Ops_Bundle);
+         procedure Fail_Startup (Message : String) is
+         begin
+            Startup_Failed := True;
+            Startup_Detail := +Message;
+            if Listener >= 0 then
+               Csys.C_Close (Listener);
+               Listener := -1;
+               declare
+                  W : constant Sys.Op_Status :=
+                    Sys.Unlink_Durable (Txt (S.Sock));
+                  pragma Unreferenced (W);
+               begin
+                  null;
+               end;
+            end if;
+         end Fail_Startup;
+         procedure Startup is
+         begin
+            if Ada.Directories.Exists (Txt (S.Sock)) then
+               declare
+                  Old : constant IC.int := Proto.Connect_Unix (Txt (S.Sock));
+               begin
+                  if Old >= 0 then
+                     Csys.C_Close (Old);
+                     Duplicate := True;
+                     Event.Emit ("DAEMON_DUPLICATE",
+                       "another daemon is already listening; exiting",
+                       "{}", Event.Warn);
+                     return;
+                  end if;
+               end;
+               declare
+                  W : constant Sys.Op_Status :=
+                    Sys.Unlink_Durable (Txt (S.Sock));
+               begin
+                  if not W.Ok then
+                     Fail_Startup ("stale socket unlink failed: " & Txt (W.Err));
+                     return;
+                  end if;
+               end;
+            end if;
+            Listener := Proto.Bind_Unix (Txt (S.Sock));
+            if Listener < 0 then
+               Fail_Startup ("bind " & Txt (S.Sock) & " failed");
+               return;
+            end if;
+            if Csys.C_Chmod (IC.To_C (Txt (S.Sock)), 8#600#) /= 0 then
+               Fail_Startup ("chmod " & Txt (S.Sock)
+                 & " 0600 failed — REFUSING to serve");
+               return;
+            end if;
+            if St.Migrate (S) then
+               Event.Emit ("MIGRATED",
+                 "migrated the committed config to /var/omnid/committed.conf",
+                 "{}", Event.Info);
+            end if;
+            Jx.Free_Json (Rec);
+            Rec := Txn.Crash_Recovery (S, Privops.Ops_Bundle);
+            if not Bool_Field (Rec, "ok") then
+               Fail_Startup ("startup crash recovery failed: "
+                 & Jx.To_Compact (Rec));
+               return;
+            end if;
+         end Startup;
+         Locked : constant Sys.Op_Status := St.With_Lock (S, Startup'Access);
+      begin
+         if not Locked.Ok then
+            Sys.Syslog (3, "child: startup lock failed: " & Txt (Locked.Err));
+            Csys.C_Exit (1);
+         end if;
+         if Duplicate then
+            Csys.C_Exit (1);
+         end if;
+         if Startup_Failed then
+            Sys.Syslog (3, "child: " & Txt (Startup_Detail));
+            Csys.C_Exit (1);
+         end if;
+      end;
+      declare
          Conv : Jx.Json_Value := Txn.Audit (S, Privops.Ops_Bundle, True);
          Fixed : constant Boolean := Fixed_Flag (Conv);
          Recovered : constant Boolean := Bool_Field (Rec, "recovered");
@@ -878,18 +975,7 @@ package body Omnid.Daemon is
          Jx.Free_Json (D);
       end;
       declare
-         Listener : IC.int;
       begin
-         Listener := Proto.Bind_Unix (Txt (S.Sock));
-         if Listener < 0 then
-            Sys.Syslog (3, "child: bind " & Txt (S.Sock) & " failed");
-            Csys.C_Exit (1);
-         end if;
-         if Csys.C_Chmod (IC.To_C (Txt (S.Sock)), 8#600#) /= 0 then
-            Sys.Syslog (2, "child: chmod " & Txt (S.Sock)
-              & " 0600 failed — REFUSING to serve");
-            Csys.C_Exit (1);
-         end if;
          Reg.Prune_Txn_Archives (Txt (S.Artifacts));
          Wg.Sweep_Secrets (Txt (S.Tmp));
          declare
@@ -908,13 +994,32 @@ package body Omnid.Daemon is
                   Accepted : Boolean;
                begin
                   if Fd >= 0 then
+                     Accept_Failures := 0;
+                     Accept_Backoff := 0.05;
                      Job_Queue.Put (Fd, Accepted);
                      if not Accepted then
                         Sys.Syslog (4, "child: client queue full; rejecting connection");
                         Csys.C_Close (Fd);
                      end if;
                   else
-                     Sys.Syslog (4, "child: accept failed");
+                     declare
+                        Err : constant IC.int := Csys.C_Errno.all;
+                     begin
+                        if Accept_Failures < Natural'Last then
+                           Accept_Failures := Accept_Failures + 1;
+                        end if;
+                        if Err = Accept_EBADF or else Err = Accept_EINVAL then
+                           Sys.Syslog (2, "child: permanent accept failure errno "
+                             & IC.int'Image (Err) & "; exiting listener loop");
+                           Csys.C_Exit (1);
+                        end if;
+                        Sys.Syslog (4, "child: accept failed errno "
+                          & IC.int'Image (Err) & "; backoff "
+                          & Duration'Image (Accept_Backoff));
+                        delay Accept_Backoff;
+                        Accept_Backoff :=
+                          Duration'Min (Accept_Backoff * 2.0, 1.0);
+                     end;
                   end if;
                end;
             end loop;
@@ -988,6 +1093,25 @@ package body Omnid.Daemon is
       Csys.C_Exit (0);
    end On_Sigterm;
 
+   --  OpenBSD/r1 sigset_t is one 32-bit word (verified with a target C
+   --  probe).  Keep the binding local to the daemon rather than widening the
+   --  shared Csys ABI for this one supervisor race.
+   type Sigset_T is record
+      Word : IC.unsigned;
+   end record;
+   pragma Convention (C, Sigset_T);
+   pragma Compile_Time_Error (Sigset_T'Size /= 32,
+                              "OpenBSD sigset_t layout drift");
+   function C_Sigemptyset (Set : access Sigset_T) return IC.int
+     with Import, Convention => C, External_Name => "sigemptyset";
+   function C_Sigaddset (Set : access Sigset_T; Sig : IC.int) return IC.int
+     with Import, Convention => C, External_Name => "sigaddset";
+   function C_Sigprocmask
+     (How : IC.int; Set, Old_Set : access Sigset_T) return IC.int
+     with Import, Convention => C, External_Name => "sigprocmask";
+   Sig_Block   : constant IC.int := 1;
+   Sig_Setmask : constant IC.int := 3;
+
    type Cred_R is record
       Ok : Boolean := False;
       Uid, Gid : Interfaces.Unsigned_32 := 0;
@@ -1051,6 +1175,7 @@ package body Omnid.Daemon is
          Chown ("root:wheel", "/var/omnid/gnmi-token");
          declare
             Sp, Hb : Csys.Fd_Pair_T;
+            Sig_Set, Old_Sig_Set : aliased Sigset_T;
             Pid, Setter_Pid, Status : IC.int := 0;
          begin
             if Csys.C_Socketpair
@@ -1076,6 +1201,22 @@ package body Omnid.Daemon is
                Sys.Syslog (3, "supervisor: heartbeat CLOEXEC failed");
                Csys.C_Exit (1);
             end if;
+            --  SIGTERM is pending, not lost, across the first fork and PID
+            --  publication.  The child restores the old mask before entering
+            --  Server_Parent; the supervisor restores it immediately after
+            --  publishing Server_Pid, so a pending stop kills that generation.
+            if C_Sigemptyset (Sig_Set'Access) /= 0
+              or else C_Sigaddset (Sig_Set'Access, Csys.Sigterm) /= 0
+              or else C_Sigprocmask
+                (Sig_Block, Sig_Set'Access, Old_Sig_Set'Access) /= 0
+            then
+               Csys.C_Close (Sp (0));
+               Csys.C_Close (Sp (1));
+               Csys.C_Close (Hb (0));
+               Csys.C_Close (Hb (1));
+               Sys.Syslog (3, "supervisor: cannot block SIGTERM");
+               Csys.C_Exit (1);
+            end if;
             Pid := Csys.C_Fork;
             if Pid < 0 then
                Csys.C_Close (Sp (0));
@@ -1087,7 +1228,20 @@ package body Omnid.Daemon is
             elsif Pid = 0 then
                Csys.C_Close (Sp (1));
                Csys.C_Close (Hb (0));
+               if C_Sigprocmask
+                 (Sig_Setmask, Old_Sig_Set'Access, Sig_Set'Access) /= 0
+               then
+                  Csys.C_Exit (1);
+               end if;
                Server_Parent (Cred.Uid, Cred.Gid, Sp (0), Hb (1));
+               Csys.C_Exit (1);
+            end if;
+            Server_Pid := Pid;
+            if C_Sigprocmask
+              (Sig_Setmask, Old_Sig_Set'Access, Sig_Set'Access) /= 0
+            then
+               Sys.Syslog (3, "supervisor: cannot restore SIGTERM mask");
+               if Csys.C_Kill (Pid, Csys.Sigkill) /= 0 then null; end if;
                Csys.C_Exit (1);
             end if;
             Setter_Pid := Csys.C_Fork;
@@ -1104,7 +1258,6 @@ package body Omnid.Daemon is
                Setter_Loop (Sp (1));
                Csys.C_Exit (0);
             end if;
-            Server_Pid := Pid;
             Csys.C_Close (Sp (0));
             Csys.C_Close (Sp (1));
             Csys.C_Close (Hb (1));

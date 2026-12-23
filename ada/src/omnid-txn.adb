@@ -6,6 +6,7 @@ with Omnid.Boundary.Transactions;
 with Ada.Containers;
 with Ada.Containers.Indefinite_Vectors;
 with Ada.Directories;
+with Ada.Exceptions;
 with Ada.Strings.Unbounded;
 with Interfaces;
 with Omnid.Bgpd;
@@ -902,6 +903,19 @@ package body Omnid.Txn is
          Now  : constant Interfaces.Unsigned_64 := Sys.Now;
          D    : Deploy_R;
       begin
+         --  A corrupt pending record is not an absent timer.  Refuse every
+         --  new commit before apply so it cannot silently replace or clear
+         --  the only commit-confirm safety net.
+         declare
+            Existing_Pending : constant St.Pending_Result :=
+              St.Read_Pending (S);
+         begin
+            if not Existing_Pending.Ok then
+               Res := Errv_Json
+                 ("pending", "pending unreadable; commit refused");
+               return;
+            end if;
+         end;
          if Confirm_Present
            and then Confirm_Secs > Interfaces.Unsigned_64'Last - Now
          then
@@ -1072,8 +1086,41 @@ package body Omnid.Txn is
                   W : constant Sys.Op_Status := St.Clear_Pending (S);
                begin
                   if not W.Ok then
-                     Res := Errv_Json ("store", Txt (W.Err));
-                     return;
+                     --  The new deploy is already live and recorded.  Do
+                     --  not return a bare error and leave it committed while
+                     --  an older timer remains armed.  Re-deploy the previous
+                     --  blob through the verified ladder before returning
+                     --  the pending-clear error.
+                     declare
+                        Rungs : Rung_Vectors.Vector;
+                        Rb    : Revert_R;
+                        O     : Jx.Json_Value := Jx.Jobjv;
+                     begin
+                        if Old.Ok and then Txt (Old.Text) /= "" then
+                           Rung_Vectors.Append
+                             (Rungs,
+                              (Desired       => Old.Text,
+                               Old           => Cand.Text,
+                               Expect_Present => False,
+                               Expect        => +"",
+                               Labelv        => +"previous"));
+                        end if;
+                        Rb := Revert_Ladder
+                          (S, Ops, Rungs,
+                           "pending clear failed after non-confirming commit");
+                        Set_Bool (O, "ok", False);
+                        Set_Str (O, "stage", "store");
+                        Set_Str (O, "detail",
+                          Txt (W.Err) & "; automatic revert: "
+                          & (if Rb.Ok then "verified rung " & Txt (Rb.Rung)
+                             else Txt (Rb.Detail)));
+                        Jx.Set (O, "revert", Revert_Json (Rb));
+                        Res := O;
+                        --  Keep the new WAL as crash evidence.  In
+                        --  particular, do not report COMMIT_OK or remove it
+                        --  until the old timer and live state are consistent.
+                        return;
+                     end;
                   end if;
                end;
                --  A non-confirmed commit disarms any older timer before
@@ -1245,6 +1292,18 @@ package body Omnid.Txn is
 
       procedure Locked is
       begin
+         --  A numbered rollback also clears pending.json after its deploy;
+         --  never let that clear destroy an unreadable safety net.
+         declare
+            Existing_Pending : constant St.Pending_Result :=
+              St.Read_Pending (S);
+         begin
+            if not Existing_Pending.Ok then
+               Res := Errv_Json
+                 ("pending", "pending unreadable; rollback refused");
+               return;
+            end if;
+         end;
          if not N_Present then
             declare
                P : constant St.Pending_Result :=
@@ -1534,20 +1593,6 @@ package body Omnid.Txn is
          return Res;
       end if;
       declare
-         C : Cfg.Str_Vector.Cursor :=
-           Cfg.Str_Vector.First (Leftovers);
-         use type Cfg.Str_Vector.Cursor;
-      begin
-         while C /= Cfg.Str_Vector.No_Element loop
-            begin
-               if not Sys.Unlink_Durable (Cfg.Str_Vector.Element (C)).Ok then null; end if;
-            exception
-               when others => null;
-            end;
-            Cfg.Str_Vector.Next (C);
-         end loop;
-      end;
-      declare
          Dv : Jx.Json_Value := Jx.Jobjv;
       begin
          Set_Int (Dv, "wal_entries",
@@ -1565,23 +1610,82 @@ package body Omnid.Txn is
       declare
          Committed : constant Str_Or_Err :=
            Collapse (St.Read_Committed (S), "committed");
-         Committed_Txt : constant String :=
-           (if Committed.Ok then Txt (Committed.Text) else "");
          Rungs : Rung_Vectors.Vector;
          Rb : Revert_R;
       begin
+         --  An unreadable baseline cannot be verified as the recovery
+         --  target.  Keep every WAL entry for the next startup attempt.
+         if not Committed.Ok then
+            Set_Bool (Res, "ok", False);
+            Set_Bool (Res, "recovered", False);
+            Set_Str (Res, "stage", "store");
+            Set_Str (Res, "detail",
+              Txt (Committed.Err) & "; WAL preserved");
+            return Res;
+         end if;
          Rung_Vectors.Append (Rungs,
-           (Desired       => +Committed_Txt,
-            Old           => +Committed_Txt,
+           (Desired       => Committed.Text,
+            Old           => Committed.Text,
             Expect_Present => False,
             Expect        => +"",
             Labelv        => +"LKG"));
          Rb := Revert_Ladder (S, Ops, Rungs, "crash recovery");
+         Jx.Set (Res, "revert", Revert_Json (Rb));
+         --  A rescue rung is a safe fallback, not proof that the committed
+         --  configuration was restored.  Only the LKG rung authorizes WAL
+         --  deletion.
+         if not Rb.Ok or else Rb.Rung /= +"LKG" then
+            Set_Bool (Res, "ok", False);
+            Set_Bool (Res, "recovered", False);
+            Set_Str (Res, "stage", "recovery");
+            Set_Str (Res, "detail",
+              "committed configuration was not verified; WAL preserved");
+            return Res;
+         end if;
+         --  WAL evidence is deleted only after the verified LKG deploy.
+         --  Unlink errors are part of the recovery result, never ignored.
+         declare
+            C : Cfg.Str_Vector.Cursor :=
+              Cfg.Str_Vector.First (Leftovers);
+            use type Cfg.Str_Vector.Cursor;
+         begin
+            while C /= Cfg.Str_Vector.No_Element loop
+               declare
+                  Path : constant String := Cfg.Str_Vector.Element (C);
+                  W : constant Sys.Op_Status := Sys.Unlink_Durable (Path);
+               begin
+                  if not W.Ok then
+                     Set_Bool (Res, "ok", False);
+                     Set_Bool (Res, "recovered", False);
+                     Set_Str (Res, "stage", "wal");
+                     Set_Str (Res, "detail",
+                       "WAL unlink failed for " & Path & ": " & Txt (W.Err));
+                     return Res;
+                  end if;
+               end;
+               Cfg.Str_Vector.Next (C);
+            end loop;
+         end;
          Set_Bool (Res, "ok", True);
          Set_Bool (Res, "recovered", True);
-         Jx.Set (Res, "revert", Revert_Json (Rb));
+         return Res;
       end;
-      return Res;
+   exception
+      when E : others =>
+         --  In particular, a failed adapter callback must not turn into an
+         --  unhandled startup exception or discard the recovery evidence.
+         declare
+            O : Jx.Json_Value := Errv_Json
+              ("recovery", Ada.Exceptions.Exception_Message (E)
+               & "; WAL evidence retained");
+         begin
+            Set_Bool (O, "recovered", False);
+            if not Cfg.Str_Vector.Is_Empty (Leftovers) then
+               Set_Int (O, "wal_entries",
+                 Interfaces.Unsigned_64 (Cfg.Str_Vector.Length (Leftovers)));
+            end if;
+            return O;
+         end;
    end Crash_Recovery;
 
    ----------------------------------------------------------------
@@ -1639,9 +1743,24 @@ package body Omnid.Txn is
    end Check;
 
    function Diff (S : St.Store_T) return Jx.Json_Value is
-      Cand : constant Str_Or_Err :=
-        Collapse (St.Read_Candidate (S), "candidate");
+      Raw_Cand : Sys.Read_Result :=
+        (Kind => Sys.Read_Absent, others => <>);
+      Raw_Committed : Sys.Read_Result :=
+        (Kind => Sys.Read_Absent, others => <>);
+      Cand : Str_Or_Err;
+      Committed : Str_Or_Err;
+      procedure Snapshot is
+      begin
+         Raw_Cand := St.Read_Candidate (S);
+         Raw_Committed := St.Read_Committed (S);
+      end Snapshot;
+      Locked : constant Sys.Op_Status := St.With_Lock (S, Snapshot'Access);
    begin
+      if not Locked.Ok then
+         return Errv_Json ("lock", Txt (Locked.Err));
+      end if;
+      Cand := Collapse (Raw_Cand, "candidate");
+      Committed := Collapse (Raw_Committed, "committed");
       if not Cand.Ok then
          return Errv_Json ("candidate", Txt (Cand.Err));
       end if;
@@ -1656,9 +1775,6 @@ package body Omnid.Txn is
          declare
             Cand_Norm : constant Cfg.Text_Result_T :=
               Toml.Render_For_Display (P.Conf);
-            Raw_Committed : constant Sys.Read_Result := St.Read_Committed (S);
-            Committed : constant Str_Or_Err :=
-              Collapse (Raw_Committed, "committed");
             Committed_Norm : US.Unbounded_String := +"";
             D : Omnid.Diff.Str_Result;
             O : Jx.Json_Value := Jx.Jobjv;
@@ -1724,24 +1840,44 @@ package body Omnid.Txn is
    function Status
      (S : St.Store_T; Ops : Reg.Ops_Bundle)
      return Jx.Json_Value is
-      Raw_Committed : constant Sys.Read_Result := St.Read_Committed (S);
-      Committed : constant Str_Or_Err :=
-        Collapse (Raw_Committed, "committed");
-      Cand      : constant Str_Or_Err :=
-        Collapse (St.Read_Candidate (S), "candidate");
-      H         : constant St.Hist_Result := St.History (S);
-      Stt       : constant St.State_Result := St.Read_State (S);
-      Pnd       : constant St.Pending_Result :=
-        St.Read_Pending (S);
+      Raw_Committed : Sys.Read_Result :=
+        (Kind => Sys.Read_Absent, others => <>);
+      Raw_Cand : Sys.Read_Result :=
+        (Kind => Sys.Read_Absent, others => <>);
+      Committed : Str_Or_Err;
+      Cand      : Str_Or_Err;
+      H         : St.Hist_Result;
+      Stt       : St.State_Result;
+      Pnd       : St.Pending_Result;
+      procedure Snapshot is
+      begin
+         Raw_Committed := St.Read_Committed (S);
+         Raw_Cand := St.Read_Candidate (S);
+         H := St.History (S);
+         Stt := St.Read_State (S);
+         Pnd := St.Read_Pending (S);
+      end Snapshot;
+      Locked : constant Sys.Op_Status := St.With_Lock (S, Snapshot'Access);
       Sp        : constant Reg.Store_Paths_T := Store_Paths (S);
       Matches   : Boolean := False;
       Flags     : Drift_Flags;
       O         : Jx.Json_Value := Jx.Jobjv;
    begin
+      if not Locked.Ok then
+         return Errv_Json ("lock", Txt (Locked.Err));
+      end if;
+      Committed := Collapse (Raw_Committed, "committed");
+      Cand := Collapse (Raw_Cand, "candidate");
       if Raw_Committed.Kind /= Sys.Read_Ok
         and then Raw_Committed.Kind /= Sys.Read_Absent
       then
          return Errv_Json ("store", Txt (Committed.Err));
+      end if;
+      --  Do not project an unreadable timer as JSON null/absence.  An
+      --  explicit error is also valid on the public status reply path.
+      if not Pnd.Ok then
+         return Errv_Json
+           ("pending", "pending unreadable; commit-confirm state requires repair");
       end if;
       --  state_matches_live: recompute over the RECORDED universe and
       --  committed config so managed external files enter the preimage.

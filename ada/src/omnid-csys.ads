@@ -281,6 +281,9 @@ package Omnid.Csys is
    procedure C_Close (Fd : IC.int)
    with Import, Convention => C, External_Name => "close";
 
+   procedure C_Closefrom (Low_Fd : IC.int)
+   with Import, Convention => C, External_Name => "closefrom";
+
    function C_Renameat (Old_Fd : IC.int; Old_Path : IC.char_array;
      New_Fd : IC.int; New_Path : IC.char_array) return IC.int
    with Import, Convention => C, External_Name => "renameat";

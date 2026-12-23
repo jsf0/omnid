@@ -4,7 +4,9 @@ with Omnid.Boundary.Fields;
 with Ada.Strings.Unbounded;
 with Ada.Containers;
 with Interfaces;
+with Interfaces.C;
 with Omnid.Cfg;
+with Omnid.Csys;
 with Omnid.Jsonx;
 with Omnid.Sys;
 with Omnid.Artifact_Read;
@@ -17,10 +19,137 @@ package body Omnid.Dhcpd is
    package Sv    renames Cfg.Str_Vector;
    package Sys   renames Omnid.Sys;
 
+   use type Interfaces.Unsigned_64;
+   use type Interfaces.C.int;
+   use type Omnid.Csys.Open_Flags_T;
+   use type Interfaces.Unsigned_32;
+
+   --  Keep each privileged DHCP validation read on its own final leaf.
+   protected Validation_Name_Lock is
+      procedure Next (Slot : out Interfaces.Unsigned_64);
+   private
+      Counter : Interfaces.Unsigned_64 := 0;
+   end Validation_Name_Lock;
+
+   protected body Validation_Name_Lock is
+      procedure Next (Slot : out Interfaces.Unsigned_64) is
+      begin
+         Slot := Counter;
+         Counter := Counter + 1;
+      end Next;
+   end Validation_Name_Lock;
+
+   function Img (N : Interfaces.Unsigned_64) return String is
+      S : constant String := N'Image;
+   begin
+      if S'Length > 0 and then S (S'First) = ' ' then
+         return S (S'First + 1 .. S'Last);
+      end if;
+      return S;
+   end Img;
+
+   function Img (N : Interfaces.C.int) return String is
+      S : constant String := N'Image;
+   begin
+      if S'Length > 0 and then S (S'First) = ' ' then
+         return S (S'First + 1 .. S'Last);
+      end if;
+      return S;
+   end Img;
+
+   function Validation_Path (Tmpdir : String) return String is
+      Slot : Interfaces.Unsigned_64;
+      Pid : constant Interfaces.C.int := Omnid.Csys.C_Getpid;
+   begin
+      Validation_Name_Lock.Next (Slot);
+      return Tmpdir & "/dhcpd-validate-" & Img (Sys.Now_Ms) & "-"
+        & Img (Pid) & "-" & Img (Slot) & ".conf";
+   end Validation_Path;
+
+   procedure Cleanup_Validation_File (P : US.Unbounded_String) is
+   begin
+      declare
+         W : constant Sys.Op_Status := Sys.Unlink_Durable (US.To_String (P));
+         pragma Unreferenced (W);
+      begin
+         null;
+      end;
+   exception
+      --  Best-effort cleanup must not strand the validation flock.
+      when others => null;
+   end Cleanup_Validation_File;
+
+   --  Only the directory-lock holder uses the legacy pathname.  A
+   --  contender uses a unique leaf, so nesting never waits on itself.
+   function Acquire_Validation_Lock
+     (Tmpdir : String; Fd : out Interfaces.C.int; Unique : out Boolean)
+     return Sys.Op_Status
+   is
+      Rc : Interfaces.C.int;
+   begin
+      Fd := -1;
+      Unique := False;
+      if Tmpdir'Length = 0 then
+         return (Ok => False,
+                 Err => US.To_Unbounded_String ("empty validation directory"));
+      end if;
+      Fd := Omnid.Csys.C_Open
+        (Interfaces.C.To_C (Tmpdir),
+         Omnid.Csys.O_Rdonly or Omnid.Csys.O_Nofollow
+           or Omnid.Csys.O_Nonblock,
+         0);
+      if Fd < 0 then
+         return (Ok => False,
+                 Err => US.To_Unbounded_String
+                   ("cannot open validation directory"));
+      end if;
+      Rc := Omnid.Csys.C_Flock (Fd, Omnid.Csys.Lock_Ex_Nb);
+      if Rc = 0 then
+         return (Ok => True, Err => US.Null_Unbounded_String);
+      elsif Omnid.Csys.C_Errno.all = Omnid.Csys.E_Again then
+         Omnid.Csys.C_Close (Fd);
+         Fd := -1;
+         Unique := True;
+         return (Ok => True, Err => US.Null_Unbounded_String);
+      end if;
+      Omnid.Csys.C_Close (Fd);
+      Fd := -1;
+      return (Ok => False,
+              Err => US.To_Unbounded_String
+                ("cannot lock validation directory"));
+   exception
+      when others =>
+         if Fd >= 0 then
+            Omnid.Csys.C_Close (Fd);
+            Fd := -1;
+         end if;
+         raise;
+   end Acquire_Validation_Lock;
+
+   procedure Release_Validation_Lock (Fd : in out Interfaces.C.int) is
+      Old : constant Interfaces.C.int := Fd;
+   begin
+      Fd := -1;
+      if Old >= 0 then
+         if Omnid.Csys.C_Flock (Old, Omnid.Csys.Lock_Un) /= 0 then
+            null;
+         end if;
+         Omnid.Csys.C_Close (Old);
+      end if;
+   exception
+      when others =>
+         if Old >= 0 then
+            begin
+               Omnid.Csys.C_Close (Old);
+            exception
+               when others => null;
+            end;
+         end if;
+   end Release_Validation_Lock;
+
    use type US.Unbounded_String;
    use type Ada.Containers.Count_Type;
    use type Sys.Read_Kind;
-   use type Interfaces.Unsigned_32;
    use type Cfg.Str_Vector.Vector;
    use Interfaces;
 
@@ -334,17 +463,67 @@ package body Omnid.Dhcpd is
    ----------------------------------------------------------------
    function Validate_Text
      (Text, Tmpdir : String; Test : access function (P : String) return Run_R) return Str_Result is
-      P : constant String := Tmpdir & "/dhcpd-validate.conf";
-      W : constant Sys.Op_Status := Sys.Atomic_Write (P, Text, 8#600#);
+      Fd : Interfaces.C.int := -1;
+      Unique : Boolean := False;
+      P : US.Unbounded_String := US.Null_Unbounded_String;
+      L : Sys.Op_Status;
+      W : Sys.Op_Status;
    begin
-      if not W.Ok then return Err (US.To_String (W.Err)); end if;
-      declare R : constant Run_R := Test (P); begin
-         if not R.Ok then return Err (US.To_String (R.Rpc)); end if;
-         if R.Code = 0 then return (Ok => True, Err => US.Null_Unbounded_String); end if;
-         declare Detail : US.Unbounded_String := +Trim_Ascii (US.To_String (R.Err)); begin
-            if US.Length (Detail) = 0 then Detail := +Trim_Ascii (US.To_String (R.Outp)); end if;
-            return Err ("dhcpd -n rejected the config: " & US.To_String (Detail));
+      L := Acquire_Validation_Lock (Tmpdir, Fd, Unique);
+      if not L.Ok then return Err (US.To_String (L.Err)); end if;
+      begin
+         if Unique then
+            P := +Validation_Path (Tmpdir);
+         else
+            P := +(Tmpdir & "/dhcpd-validate.conf");
+         end if;
+         W := Sys.Atomic_Write (US.To_String (P), Text, 8#600#);
+         if not W.Ok then
+            Release_Validation_Lock (Fd);
+            if Unique then
+               Cleanup_Validation_File (P);
+            end if;
+            return Err (US.To_String (W.Err));
+         end if;
+         declare
+            function Run_Validation return Str_Result is
+               R : constant Run_R := Test (US.To_String (P));
+            begin
+               if not R.Ok then return Err (US.To_String (R.Rpc)); end if;
+               if R.Code = 0 then
+                  return (Ok => True, Err => US.Null_Unbounded_String);
+               end if;
+               declare
+                  Detail : US.Unbounded_String :=
+                    +Trim_Ascii (US.To_String (R.Err));
+               begin
+                  if US.Length (Detail) = 0 then
+                     Detail := +Trim_Ascii (US.To_String (R.Outp));
+                  end if;
+                  return Err ("dhcpd -n rejected the config: "
+                              & US.To_String (Detail));
+               end;
+            end Run_Validation;
+            R : Str_Result;
+         begin
+            R := Run_Validation;
+            --  Preserve the legacy lock-holder artifact for read-back;
+            --  remove only the contender's private file.
+            Release_Validation_Lock (Fd);
+            if Unique then
+               Cleanup_Validation_File (P);
+            end if;
+            return R;
          end;
+      exception
+         when others =>
+            --  Path construction and Atomic_Write are covered as well as
+            --  the validator callback; every exception releases the lock.
+            Release_Validation_Lock (Fd);
+            if Unique and then P /= US.Null_Unbounded_String then
+               Cleanup_Validation_File (P);
+            end if;
+            raise;
       end;
    end Validate_Text;
 

@@ -67,8 +67,8 @@ package Omnid.Unbound is
    ----------------------------------------------------------------
    function Generate (C : Cfg.Config_T) return Str_Result;
 
-   --  Generate with a selected external-file root. Validate uses its private
-   --  staging directory; all other callers use /var/unbound/etc via Generate.
+   --  Generate with a selected external-file root.  This enforces the final
+   --  artifact hash bound; staging validation uses the private unchecked form.
    function Generate_At
      (C : Cfg.Config_T; File_Root : String) return Str_Result;
 
@@ -77,10 +77,11 @@ package Omnid.Unbound is
    --  omit filter + checkconf.
    ----------------------------------------------------------------
    function Validate
-     (C           : Cfg.Config_T;
-      Tmpdir      : String;
-      Test        : access function (P : String) return Run_R;
-      Iface_State : access function (Ifn : String) return Iface_R)
+     (C             : Cfg.Config_T;
+      Tmpdir        : String;
+      Test          : access function (P : String) return Run_R;
+      Iface_State   : access function (Ifn : String) return Iface_R;
+      Published_Root : String := "/var/unbound/etc")
      return Str_Result;
 
    ----------------------------------------------------------------

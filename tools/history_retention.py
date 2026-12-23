@@ -21,6 +21,14 @@ from pathlib import Path
 CAP = 16 * 1024 * 1024
 CONFIG_CAP = 1024 * 1024
 PRIVATE_DIR_MODE = 0o700
+# Structural limits are checked by a lexical pass before json.loads can
+# allocate the complete object graph.  The aggregate limit counts token
+# bytes (including keys and string values), while the byte cap remains the
+# outer I/O limit.
+MAX_JSON_ROWS = 10_000
+MAX_JSON_NODES = 100_000
+MAX_JSON_AGGREGATE = CAP
+MAX_JSON_DEPTH = 64
 
 
 def fsync_dir(path):
@@ -32,7 +40,9 @@ def fsync_dir(path):
 
 
 def read_regular_at(directory, name, cap=CAP):
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+    fd = os.open(
+        name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+    )
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > cap:
@@ -115,10 +125,16 @@ def require_real_path(path):
 
 def open_directory(path, private=False):
     require_real_path(path)
-    fd = os.open(path.anchor, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(
+        path.anchor, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_DIRECTORY
+    )
     try:
         for component in path.parts[1:]:
-            next_fd = os.open(component, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+            next_fd = os.open(
+                component,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_DIRECTORY,
+                dir_fd=fd,
+            )
             st = os.fstat(next_fd)
             if not stat.S_ISDIR(st.st_mode) or (
                 stat.S_IMODE(st.st_mode) & 0o022
@@ -179,9 +195,100 @@ def make_directory(path, uid, gid, mode):
         os.close(fd)
 
 
+def check_json_budget(raw):
+    """Account for JSON structure without building a Python object graph.
+
+    The container stack is the source of truth for row boundaries.  A row is
+    a direct element of the root array; nested arrays/objects never close that
+    row early.  Malformed JSON is still rejected by json.loads after this
+    lexical accounting pass.
+    """
+    nodes = 0
+    rows = 0
+    aggregate = 0
+    stack = []
+    row_active = False
+    i = 0
+    size = len(raw)
+
+    def check_limits():
+        if (
+            nodes > MAX_JSON_NODES
+            or rows > MAX_JSON_ROWS
+            or aggregate > MAX_JSON_AGGREGATE
+            or len(stack) > MAX_JSON_DEPTH
+        ):
+            raise ValueError("history JSON structural budget exceeded")
+
+    while i < size:
+        char = raw[i]
+        if char in b" \t\r\n":
+            i += 1
+            continue
+
+        if char == ord('"'):
+            start = i
+            i += 1
+            while i < size:
+                if raw[i] == ord("\\"):
+                    i += 2
+                elif raw[i] == ord('"'):
+                    i += 1
+                    break
+                else:
+                    i += 1
+            nodes += 1
+            aggregate += min(i, size) - start
+            if len(stack) == 1 and stack[0] == ord("[") and not row_active:
+                rows += 1
+            check_limits()
+            continue
+
+        if char in (ord("["), ord("{")):
+            if len(stack) == 1 and stack[0] == ord("[") and not row_active:
+                rows += 1
+                row_active = True
+            stack.append(char)
+            nodes += 1
+            check_limits()
+            i += 1
+            continue
+
+        if char in (ord("]"), ord("}")):
+            expected = ord("[") if char == ord("]") else ord("{")
+            if stack and stack[-1] == expected:
+                stack.pop()
+                if len(stack) == 1 and stack[0] == ord("[") and row_active:
+                    row_active = False
+                if not stack:
+                    row_active = False
+            i += 1
+            continue
+
+        if char in (ord(","), ord(":")):
+            i += 1
+            continue
+
+        # A number, true/false/null, or an invalid token.  The latter are
+        # counted conservatively and are still rejected by json.loads.
+        start = i
+        while i < size and raw[i] not in b" \t\r\n,]}":
+            i += 1
+        nodes += 1
+        aggregate += i - start
+        if len(stack) == 1 and stack[0] == ord("[") and not row_active:
+            rows += 1
+        check_limits()
+
+
+def decode_json(raw):
+    check_json_budget(raw)
+    return json.loads(raw)
+
+
 def load_rows(history):
     raw, _ = read_regular(history / "index.json")
-    rows = json.loads(raw)
+    rows = decode_json(raw)
     if not isinstance(rows, list):
         raise TypeError("history index is not a list")
     return rows
@@ -199,7 +306,7 @@ def validate_rows(history, rows, expected_committed=None, allow_legacy=False):
         raise ValueError("empty retained generation is not allowed")
     directory = open_directory(history)
     try:
-        current_rows = json.loads(read_regular_at(directory, "index.json")[0])
+        current_rows = decode_json(read_regular_at(directory, "index.json")[0])
         if current_rows[-len(rows):] != rows:
             raise ValueError("history index changed during validation")
         previous = 0
@@ -250,24 +357,58 @@ def lock_context(path, exclusive):
         def __enter__(self):
             self.directory = open_directory(path.parent)
             self.fd = None
+            self.dir_acquired = False
+            self.file_acquired = False
             try:
-                self.fd = os.open(path.name, os.O_RDWR | os.O_NOFOLLOW, dir_fd=self.directory)
+                # Match Omnid.Store.With_Lock: the parent directory is the
+                # stable mutex; the legacy file lock remains for compatibility
+                # with existing lock users.  Never open the file before the
+                # directory lock, or a replacement inode can bypass exclusion.
+                fcntl.flock(
+                    self.directory,
+                    fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH,
+                )
+                self.dir_acquired = True
+                self.fd = os.open(
+                    path.name,
+                    os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=self.directory,
+                )
                 st = os.fstat(self.fd)
-                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                euid = os.geteuid()
+                if (
+                    not stat.S_ISREG(st.st_mode)
+                    or st.st_nlink != 1
+                    or (euid != 0 and st.st_uid != euid)
+                ):
                     raise ValueError("store lock must be a regular single-link file")
                 fcntl.flock(self.fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+                self.file_acquired = True
+                path_st = os.stat(
+                    path.name, dir_fd=self.directory, follow_symlinks=False
+                )
+                if (path_st.st_dev, path_st.st_ino) != (st.st_dev, st.st_ino):
+                    raise ValueError("store lock pathname changed")
                 return self
             except Exception:
                 if self.fd is not None:
+                    if self.file_acquired:
+                        fcntl.flock(self.fd, fcntl.LOCK_UN)
                     os.close(self.fd)
+                if self.dir_acquired:
+                    fcntl.flock(self.directory, fcntl.LOCK_UN)
                 os.close(self.directory)
                 raise
 
         def __exit__(self, typ, value, traceback):
             try:
-                fcntl.flock(self.fd, fcntl.LOCK_UN)
+                if self.fd is not None:
+                    if self.file_acquired:
+                        fcntl.flock(self.fd, fcntl.LOCK_UN)
+                    os.close(self.fd)
             finally:
-                os.close(self.fd)
+                if self.dir_acquired:
+                    fcntl.flock(self.directory, fcntl.LOCK_UN)
                 os.close(self.directory)
     return StoreLock()
 

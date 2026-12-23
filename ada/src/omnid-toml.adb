@@ -46,6 +46,7 @@ package body Omnid.Toml is
 
    HT : constant Character := ASCII.HT;
    LF : constant Character := ASCII.LF;
+   Max_Nesting_Depth : constant Natural := 64;
 
    --  ======================= string helpers =====================
 
@@ -1048,34 +1049,35 @@ package body Omnid.Toml is
    procedure Free (V : in out Val_Ref) is
       procedure Unchecked_Free is new Ada.Unchecked_Deallocation
         (Object => Value_T, Name => Val_Ref);
-      W : Val_Ref := V;
+      Pending : Val_Vecs.Vector;
+      W       : Val_Ref;
    begin
-      if W = null then
+      if V = null then
          return;
       end if;
-      declare
-         C : Val_Vecs.Cursor := Val_Vecs.First (W.Arr);
-         E : Ent_Vecs.Cursor := Ent_Vecs.First (W.Tbl);
-      begin
-         while Val_Vecs.Has_Element (C) loop
-            declare
-               X : Val_Ref := Val_Vecs.Element (C);
-            begin
-               Free (X);
-            end;
-            Val_Vecs.Next (C);
-         end loop;
-         while Ent_Vecs.Has_Element (E) loop
-            declare
-               X : Val_Ref := Ent_Vecs.Element (E).Ref;
-            begin
-               Free (X);
-            end;
-            Ent_Vecs.Next (E);
-         end loop;
-      end;
-      Unchecked_Free (W);
-      V := null;
+      --  Use a heap work list rather than the Ada call stack.  In
+      --  particular, error cleanup must not recursively destroy a tree
+      --  whose depth was only bounded by the input byte cap.
+      Val_Vecs.Append (Pending, V);
+      V := null;  --  also prevents a second cleanup after an exception
+      while not Val_Vecs.Is_Empty (Pending) loop
+         W := Val_Vecs.Last_Element (Pending);
+         Val_Vecs.Delete_Last (Pending);
+         declare
+            C : Val_Vecs.Cursor := Val_Vecs.First (W.Arr);
+            E : Ent_Vecs.Cursor := Ent_Vecs.First (W.Tbl);
+         begin
+            while Val_Vecs.Has_Element (C) loop
+               Val_Vecs.Append (Pending, Val_Vecs.Element (C));
+               Val_Vecs.Next (C);
+            end loop;
+            while Ent_Vecs.Has_Element (E) loop
+               Val_Vecs.Append (Pending, Ent_Vecs.Element (E).Ref);
+               Ent_Vecs.Next (E);
+            end loop;
+         end;
+         Unchecked_Free (W);
+      end loop;
    end Free;
 
    function Find_Entry (V : Value_T; Key : String) return Natural is
@@ -1447,6 +1449,11 @@ package body Omnid.Toml is
          begin
             Scan_Key_Segment (S, P, Seg);
             Seg_Vecs.Append (Path, Seg);
+            if Natural (Seg_Vecs.Length (Path)) > Max_Nesting_Depth then
+               Fail_At
+                 (Seg.Pos, 1, "invalid nesting",
+                  "maximum depth 64 exceeded");
+            end if;
          end;
          Skip_WS (S, P);
          if P > S'Last or else (S (P) /= '.' and then S (P) /= Term) then
@@ -2079,7 +2086,7 @@ package body Omnid.Toml is
       B      : US.Unbounded_String;
       V      : Val_Ref;
    begin
-      if (C = '[' or else C = '{') and then Depth >= 64 then
+      if (C = '[' or else C = '{') and then Depth >= Max_Nesting_Depth then
          Fail_At (P, 1, "invalid nesting", "maximum depth 64 exceeded");
       end if;
       case C is

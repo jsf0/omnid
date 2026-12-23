@@ -31,6 +31,8 @@ package body Omnid.Store is
      renames US.To_String;
 
    use type IC.int;
+   use type IC.unsigned;
+   use type IC.unsigned_long_long;
    use type Interfaces.Unsigned_64;
    use type Ada.Containers.Count_Type;
    use type Sys.Read_Kind;
@@ -90,6 +92,19 @@ package body Omnid.Store is
       end if;
       return Path (Path'First .. Slash - 1);
    end Parent_Of;
+
+   function Leaf_Of (Path : String) return String is
+      use Ada.Strings;
+      Slash : constant Natural :=
+        SF.Index (Path, "/", Going => Backward);
+   begin
+      if Slash = 0 then
+         return Path;
+      elsif Slash = Path'Last then
+         return "";
+      end if;
+      return Path (Slash + 1 .. Path'Last);
+   end Leaf_Of;
 
    procedure Mk_Dir_All (Path : String) is
    begin
@@ -412,6 +427,12 @@ package body Omnid.Store is
             C : constant Character := T (P);
          begin
             if C = '"' then
+               --  Decoded JSON strings cross the store trust boundary as
+               --  UTF-8.  Reject any invalid sequence, including a surrogate
+               --  produced by a decoder path rather than raw input bytes.
+               if not Sys.Valid_Utf8 (U (Acc)) then
+                  return;
+               end if;
                P := P + 1;
                Out_S := Acc;
                Ok := True;
@@ -500,6 +521,10 @@ package body Omnid.Store is
                                     Append_Utf8 (Acc, Cp);
                                  end;
                               end;
+                           elsif V in 16#DC00# .. 16#DFFF# then
+                              --  An isolated low surrogate is not a Unicode
+                              --  scalar value and must not become UTF-8.
+                              return;
                            else
                               Append_Utf8 (Acc, V);
                            end if;
@@ -1181,6 +1206,8 @@ package body Omnid.Store is
       --  Zero is reserved for exhaustion and every append must extend history.
       if Item.Seq = 0
         or else U (Item.File) /= Omnid.Boundary.Restore.Filename (Item.Seq)
+        or else not Omnid.Boundary.Public_Values.Txn_Id (U (Item.Txn_Id))
+        or else not Omnid.Boundary.Public_Values.Comment (U (Item.Comment))
         or else not Digest.Ok or else Digest.Hex /= U (Item.Sha256)
         or else (V.Length > 0
           and then Item.Seq <= V.Element (Natural (V.Length)).Seq)
@@ -1315,11 +1342,13 @@ package body Omnid.Store is
    function With_Lock (S : Store_T; Op : access procedure)
      return Sys.Op_Status
    is
-      Fd       : IC.int;
-      Deadline : Interfaces.Unsigned_64;
+      Dir_Fd, Fd : IC.int := -1;
+      Dir_St, File_St, Path_St : Csys.Stat_T;
+      Lock_Leaf : constant String := Leaf_Of (U (S.Lock));
+      Dir_Acquired, File_Acquired : Boolean := False;
+      Dir_Errored, File_Errored : Boolean := False;
+      Deadline : Interfaces.Unsigned_64 := Sys.Monotonic_Ms + 25_000;
       Backoff  : Duration := 0.05;
-      Acquired : Boolean := False;
-      Errored  : Boolean := False;
       --  Public callers always receive the generic lock error.  Isolated
       --  tests may opt into the exception text; production must not set it.
       function Lock_Debug return Boolean is
@@ -1328,32 +1357,101 @@ package body Omnid.Store is
       exception
          when others => return False;
       end Lock_Debug;
+
+      function Managed_Owner (Uid : IC.unsigned) return Boolean is
+        (Csys.C_Geteuid = 0 or else Uid = Csys.C_Geteuid);
+
+      procedure Acquire_Lock
+        (Lock_Fd : IC.int;
+         Limit   : Interfaces.Unsigned_64;
+         Wait    : in out Duration;
+         Got     : out Boolean;
+         Failed  : out Boolean)
+      is
+      begin
+         Got := False;
+         Failed := False;
+         loop
+            if Csys.C_Flock (Lock_Fd, Csys.Lock_Ex_Nb) = 0 then
+               Got := True;
+               return;
+            end if;
+            --  EWOULDBLOCK (EAGAIN=35 on OpenBSD): another holder.
+            if Csys.C_Errno.all /= Csys.E_Again then
+               Failed := True;
+               return;
+            end if;
+            --  v0.13.3: a DEADLINE, not an infinite retry — fail
+            --  inside the client's socket timeout window
+            exit when Sys.Monotonic_Ms >= Limit;
+            delay Wait;
+            Wait := Duration'Min (Wait * 2.0, 2.0);
+         end loop;
+      end Acquire_Lock;
+
+      procedure Close_All is
+      begin
+         if Fd >= 0 then
+            if File_Acquired and then Csys.C_Flock (Fd, Csys.Lock_Un) /= 0 then
+               null;
+            end if;
+            Csys.C_Close (Fd);
+            Fd := -1;
+            File_Acquired := False;
+         end if;
+         if Dir_Fd >= 0 then
+            if Dir_Acquired and then Csys.C_Flock (Dir_Fd, Csys.Lock_Un) /= 0 then
+               null;
+            end if;
+            Csys.C_Close (Dir_Fd);
+            Dir_Fd := -1;
+            Dir_Acquired := False;
+         end if;
+      end Close_All;
    begin
-      Fd := Csys.C_Open
-        (IC.To_C (U (S.Lock)), Csys.O_Rdwr or Csys.O_Creat, 8#600#);
+      loop
+         Backoff := 0.05;
+         --  The directory is the stable mutex: replacing the legacy lock
+      --  pathname cannot give a second store caller a different lock.
+      --  Keep the file lock as well for compatibility with the root history
+      --  helper and existing file-lock users when the pathname is unchanged.
+      --  The helper needs the same stable directory lock to close its own
+      --  replacement race; that helper-side change is outside this fix.
+      Dir_Fd := Csys.C_Open
+        (IC.To_C (Parent_Of (U (S.Lock))),
+         Csys.O_Rdonly or Csys.O_Nofollow or Csys.O_Nonblock, 0);
+      if Dir_Fd < 0 then
+         return Sys.Op_Status'(False, +"open lock directory failed");
+      end if;
+      if Csys.C_Fstat (Dir_Fd, Dir_St) /= 0
+        or else (Dir_St.Mode and Csys.S_Ifmt) /= Csys.S_Ifdir
+        or else not Managed_Owner (Dir_St.Uid)
+      then
+         Close_All;
+         return Sys.Op_Status'(False, +"invalid lock directory");
+      end if;
+
+      Fd := Csys.C_Openat
+        (Dir_Fd, IC.To_C (Lock_Leaf),
+         Csys.O_Rdwr or Csys.O_Creat or Csys.O_Nofollow or Csys.O_Nonblock,
+         8#600#);
       if Fd < 0 then
+         Close_All;
          return Sys.Op_Status'(False, +"open lock file failed");
       end if;
-      Deadline := Sys.Monotonic_Ms + 25_000;
-      loop
-         if Csys.C_Flock (Fd, Csys.Lock_Ex_Nb) = 0 then
-            Acquired := True;
-            exit;
-         end if;
-         --  EWOULDBLOCK (EAGAIN=11): someone else holds it
-         if Csys.C_Errno.all /= Csys.E_Again then
-            Errored := True;
-            exit;
-         end if;
-         --  v0.13.3: a DEADLINE, not an infinite retry — fail
-         --  inside the client's socket timeout window
-         exit when Sys.Monotonic_Ms >= Deadline;
-         delay Backoff;
-         Backoff := Duration'Min (Backoff * 2.0, 2.0);
-      end loop;
-      if not Acquired then
-         Csys.C_Close (Fd);
-         if Errored then
+      if Csys.C_Fstat (Fd, File_St) /= 0
+        or else (File_St.Mode and Csys.S_Ifmt) /= Csys.S_Ifreg
+        or else File_St.Nlink /= 1
+        or else not Managed_Owner (File_St.Uid)
+      then
+         Close_All;
+         return Sys.Op_Status'(False, +"invalid lock file");
+      end if;
+
+      Acquire_Lock (Dir_Fd, Deadline, Backoff, Dir_Acquired, Dir_Errored);
+      if not Dir_Acquired then
+         Close_All;
+         if Dir_Errored then
             return Sys.Op_Status'(False, +"flock failed");
          end if;
          return Sys.Op_Status'
@@ -1361,31 +1459,60 @@ package body Omnid.Store is
             +"control-plane lock held for >25s by another operation");
       end if;
 
-      --  v1.0.1: an EXCEPTION inside the op must never leak the
-      --  fd (and with it the flock) — one panicking op must not
-      --  wedge every mutating op with LOCK-HELD until restart
-      begin
-         Op.all;
-         if Csys.C_Flock (Fd, Csys.Lock_Un) /= 0 then
-            null;
+      Backoff := 0.05;
+      Acquire_Lock (Fd, Deadline, Backoff, File_Acquired, File_Errored);
+      if not File_Acquired then
+         Close_All;
+         if File_Errored then
+            return Sys.Op_Status'(False, +"flock failed");
          end if;
-         Csys.C_Close (Fd);
-         return Sys.Op_Status'(True, US.Null_Unbounded_String);
-      exception
-         when E : others =>
-            if Csys.C_Flock (Fd, Csys.Lock_Un) /= 0 then
-               null;
-            end if;
-            Csys.C_Close (Fd);
-            if Lock_Debug then
-               return Sys.Op_Status'(False, +("lock exception: " & Ada.Exceptions.Exception_Message (E)));
-            end if;
-            return Sys.Op_Status'
-              (False,
-               +("operation raised under the control-plane lock"
-                 & " (lock released) — this is a BUG in omnid:"
-                 & " report the op that triggered it"));
-      end;
+         return Sys.Op_Status'
+           (False,
+            +"control-plane lock held for >25s by another operation");
+      end if;
+
+      --  Fail closed if the pathname was replaced between open and lock
+      --  acquisition.  The directory lock remains the exclusion boundary
+      --  for store callers even if a replacement happens later.
+      if Csys.C_Lstat (IC.To_C (U (S.Lock)), Path_St) /= 0
+        or else Path_St.Dev /= File_St.Dev
+        or else Path_St.Ino /= File_St.Ino
+      then
+         Close_All;
+         if Sys.Monotonic_Ms >= Deadline then
+            return Sys.Op_Status'(False, +"lock pathname changed");
+         end if;
+         delay 0.05;
+      else
+         --  v1.0.1: an EXCEPTION inside the op must never leak either fd
+         --  (and with it either flock) — one panicking op must not wedge every
+         --  mutating op with LOCK-HELD until restart.
+         begin
+            Op.all;
+            Close_All;
+            return Sys.Op_Status'(True, US.Null_Unbounded_String);
+         exception
+            when E : others =>
+               Close_All;
+               if Lock_Debug then
+                  return Sys.Op_Status'(False, +("lock exception: " & Ada.Exceptions.Exception_Message (E)));
+               end if;
+               return Sys.Op_Status'
+                 (False,
+                  +("operation raised under the control-plane lock"
+                    & " (lock released) — this is a BUG in omnid:"
+                    & " report the op that triggered it"));
+         end;
+      end if;
+      end loop;
+      return Sys.Op_Status'(False, +"lock pathname changed");
+   exception
+      --  Path conversion, C_Lstat, and lock acquisition are fallible too.
+      --  This outer boundary covers them as well as the operation callback.
+      when others =>
+         Close_All;
+         return Sys.Op_Status'
+           (False, +"lock operation raised; locks released");
    end With_Lock;
 
 end Omnid.Store;

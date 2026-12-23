@@ -76,7 +76,7 @@ command -v ktrace >/dev/null && command -v kdump >/dev/null || {
 
 # Positive control: the child's deliberate exec probe must abort under pledge.
 Name=probe-child
-start_trace "$Name" "$A/bin/w4_sys_test" harden-child
+start_trace "$Name" "$A/bin/sys_test" harden-child
 RC=$?
 finish_trace "$Name" || fail "decode child probe trace"
 grep -q 'PLDG  execve' "$OUT/$Name.dump" \
@@ -85,7 +85,7 @@ grep -q 'PLDG  execve' "$OUT/$Name.dump" \
 
 # Parent probe: normal hardening and its permitted /dev/pf open must be clean.
 Name=probe-parent
-start_trace "$Name" "$A/bin/w4_sys_test" harden-parent
+start_trace "$Name" "$A/bin/sys_test" harden-parent
 RC=$?
 finish_trace "$Name" || fail "decode parent probe trace"
 if [ "$RC" = 0 ] && no_pledge_violations "$Name" && has_hardening_calls "$Name"; then

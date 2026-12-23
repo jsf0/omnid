@@ -40,7 +40,7 @@ rm -f "$SEC/omnid-bgpd-keymiss"
 
 python3 "$T/../../tools/golden_oracle.py" sys_oracle bgpd "$OROOT" \
   > "$OUT/oracle-bgpd.txt" 2> "$OUT/oracle-bgpd.err"
-"$A/bin/w4_bgpd_test" "$AROOT" \
+"$A/bin/bgpd_test" "$AROOT" \
   > "$OUT/ada-bgpd.txt" 2> "$OUT/ada-bgpd.err"
 
 #  the fixtures are done being read either way

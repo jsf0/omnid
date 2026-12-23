@@ -1,4 +1,4 @@
---  w4_txn_test — the W4.6.2 txn differential harness (Ada side).
+--  txn_test — the W4.6.2 txn differential harness (Ada side).
 --  Mirrors the oracle's txn_oracle bin case for case: the parse_cfg
 --  corpus (txn_corpus.txt), the redact corpora, and the FULL
 --  transactional pipeline over a real store fixture — commit /

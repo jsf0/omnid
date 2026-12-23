@@ -26,7 +26,7 @@ W4_RESOLV_ROOT="$OROOT" \
 W4_ROUTE_ROOT="$OROOT" \
   python3 "$T/../../tools/golden_oracle.py" sys_oracle registry "$OROOT" \
   > "$OUT/oracle-registry.txt" 2> "$OUT/oracle-registry.err"
-"$A/bin/w4_registry_test" "$AROOT" \
+"$A/bin/registry_test" "$AROOT" \
   > "$OUT/ada-registry.txt" 2> "$OUT/ada-registry.err"
 
 if [ ! -s "$OUT/oracle-registry.txt" ] || [ ! -s "$OUT/ada-registry.txt" ]; then

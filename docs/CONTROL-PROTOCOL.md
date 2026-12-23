@@ -1,10 +1,10 @@
-# omnid control protocol — W5.1 request core + W5.2 transport
+# omnid control protocol
 
 This document specifies the Ada-native control protocol implemented by
 `spark-core/src/omnid-control.ad[sb]` and
 `ada/src/omnid-controlsrv.ad[sb]`. It is the fixed-text replacement for
-the retired gNMI gateway, not a second privileged dispatch path. The W5.2
-listener validates these frames and translates accepted operations through
+the retired gNMI gateway, not a second privileged dispatch path. The listener
+validates these frames and translates accepted operations through
 the existing Ada CLI's daemon call and renderer.
 
 ## 1. Request framing
@@ -95,7 +95,7 @@ and overflow rejected.
 | `rollback` | `n-or-empty` | Empty selects the pending path; otherwise a canonical `u64` rollback count |
 | `commit` | `confirm-secs-or-empty`, `comment` | Empty timer omits `confirm_secs` and selects the daemon default; empty comment omits the comment field |
 | `secret_rm` | `name` | Remove a secret; the proved name/path validators still run downstream |
-| `secret_set` | `name`, `content` | Store a secret; content is capped at **4096 bytes**, empty content is preserved, and text validity is checked before JSON construction |
+| `secret_set` | `name`, `content` | Store a secret; content is capped at **4096 bytes**, empty or whitespace-only content is rejected, and text validity is checked before JSON construction |
 | `audit` | `fix`, `quiet` | Binary flags; `quiet` retains the CLI's rendering/cron distinction |
 | `log` | `n`, `json`, `min-severity`, `follow` | Canonical `u64` count, binary JSON and follow flags, and empty/`warn`/`err`/`crit` severity |
 
@@ -112,7 +112,7 @@ restore` are deliberately absent from this table. They require root and are
 not forwarded as daemon or control-listener mutation operations. Wire
 `history` with no arguments retains its read-only listing behavior.
 
-## 4. Response framing (W5.2)
+## 4. Response framing
 
 A response uses the same prefix, netstrings, and terminator:
 
@@ -154,7 +154,7 @@ as `absent (0 entries)`, renders unreadable history explicitly, and exits 1
 for the unreadable observation. The `history` operation itself remains an
 error when its index is unreadable.
 
-### 4.1 Streaming `log follow=1` (W5.4)
+### 4.1 Streaming `log follow=1`
 
 An accepted follow request uses the same half-closed request and the same
 five-field response grammar, but the server keeps the connection open and
@@ -196,9 +196,8 @@ daemon:      /var/omnid/sock
 prevents the `_omnid` child from unlinking/replacing the listener and
 harvesting an operator token, or renaming a parent directory to achieve the
 same result. `install.sh` creates and normalizes this directory and preserves
-the control token across upgrades. Through v1.4.0 it also restored the
-legacy gNMI token after the recursive `/var/omnid` chown; W6.1 instead
-removes that retired gateway credential and its production artifacts.
+the control token across upgrades. The retired gateway credential and its
+production artifacts are removed during installation.
 
 `OMNID_CONTROL_SOCKET`, `OMNID_CONTROL_TOKEN`, and `OMNID_SOCKET` are
 isolated-fixture overrides; production defaults are unchanged once installed.
@@ -252,30 +251,22 @@ frames, invalid UTF-8, oversized secrets, and token disclosure in
 output/logs. Rejection cases run without a daemon fixture, so an attempted
 forward would fail the test.
 
-W5.4's `ada/tests/run_control_follow.sh` drives both the local Ada CLI and
-the streaming reference client against a dynamic daemon fixture. It proves
+`ada/tests/run_control_follow.sh` drives both the local Ada CLI and the
+streaming reference client against a dynamic daemon fixture. It covers
 four-poll stdout/stderr and request parity, JSON/severity propagation,
 deduplication, continuation through an empty middle frame, the exact retry
 note and recovery after a one-poll daemon EOF, status service during an active
 follow, and listener survival/reuse after client disconnect. The suite is
-invoked by `run_controlsrv.sh`, so the existing 23-suite battery includes it.
+invoked by `run_controlsrv.sh`, so the 30-suite battery includes it.
 
-W5.3 adds production build/install and rc enablement. The installer creates
-the root-owned `/var/omnid-control` authentication island after normalizing
-the legacy store, generates the token only when absent, preserves its bytes
-across upgrades, and rejects symlink/non-regular token paths before writing.
-After a confirmed stop the rc script removes the root-owned socket. Automatic
-stale-socket recovery is restricted to boot (`INRC=1`); a failed or manual
-start never unlinks bind-conflict evidence. `ada/tests/run_control_live.sh`
-is the post-install read-only verification path. On r1 it passed **24/24
-checks both before and after an actual cold boot**; token and committed-config
-hashes survived, audit stayed clean, and fresh daemon/watchdog JSONL records
-plus TCP/DNS health were verified.
-
-W5.4 adds streaming follow and the 26-check live verification path: three
-frames through the installed service, status during an active follow, and
-status after client disconnect, in addition to the original 23 other checks.
-On r1 all 26 checks pass before and after an actual cold boot; the control
-token and committed-config hashes are preserved, and fresh boot JSONL records
-are present. Native ssh remains the remote path; TCP/TLS stay deferred under
-YAGNI.
+Production build/install and rc enablement are handled by `install.sh`. The
+installer creates the root-owned `/var/omnid-control` authentication island
+after normalizing the legacy store, generates the token only when absent,
+preserves its bytes across upgrades, and rejects symlink/non-regular token
+paths before writing. After a confirmed stop the rc script removes the
+root-owned socket. Automatic stale-socket recovery is restricted to boot
+(`INRC=1`); a failed or manual start never unlinks bind-conflict evidence.
+`ada/tests/run_control_live.sh` is the post-install read-only verification
+path for token/config preservation, audit cleanliness, service health, and
+cold-boot behavior. Native SSH remains the remote path; TCP/TLS stay deferred
+under YAGNI.

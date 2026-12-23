@@ -34,7 +34,7 @@ mkdir -p "$OROOT" "$AROOT"
 
 python3 "$T/../../tools/golden_oracle.py" sys_oracle sysctl "$OROOT" \
   > "$OUT/oracle-sysctl.txt" 2> "$OUT/oracle-sysctl.err"
-"$A/bin/w4_sysctl_test" "$AROOT" \
+"$A/bin/sysctl_test" "$AROOT" \
   > "$OUT/ada-sysctl.txt" 2> "$OUT/ada-sysctl.err"
 
 if [ ! -s "$OUT/oracle-sysctl.txt" ]; then

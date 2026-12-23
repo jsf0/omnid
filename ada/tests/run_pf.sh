@@ -21,7 +21,7 @@ mkdir -p "$OROOT/tmp" "$OROOT/artifacts" "$AROOT/tmp" "$AROOT/artifacts"
 
 W4_SVC_ROOT="$OROOT" python3 "$T/../../tools/golden_oracle.py" sys_oracle pf "$OROOT" \
   > "$OUT/oracle-pf.txt" 2> "$OUT/oracle-pf.err"
-"$A/bin/w4_pf_test" "$AROOT" \
+"$A/bin/pf_test" "$AROOT" \
   > "$OUT/ada-pf.txt" 2> "$OUT/ada-pf.err"
 
 if [ ! -s "$OUT/oracle-pf.txt" ] || [ ! -s "$OUT/ada-pf.txt" ]; then

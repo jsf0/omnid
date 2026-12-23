@@ -74,7 +74,7 @@ rm -f "$SEC/omnid-wg-miss"
 
 python3 "$T/../../tools/golden_oracle.py" sys_oracle wg "$OROOT" \
   > "$OUT/oracle-wg.txt" 2> "$OUT/oracle-wg.err"
-"$A/bin/w4_wg_test" "$AROOT" \
+"$A/bin/wg_test" "$AROOT" \
   > "$OUT/ada-wg.txt" 2> "$OUT/ada-wg.err"
 
 #  the fixtures are done being read either way

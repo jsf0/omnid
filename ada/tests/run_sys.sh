@@ -30,7 +30,7 @@ PASS=0
 FAIL=0
 
 for MODE in main harden-child harden-parent; do
-  "$A/bin/w4_sys_test" "$MODE" > "$OUT/ada-$MODE.txt" 2> "$OUT/ada-$MODE.err"
+  "$A/bin/sys_test" "$MODE" > "$OUT/ada-$MODE.txt" 2> "$OUT/ada-$MODE.err"
   python3 "$T/../../tools/golden_oracle.py" sys_oracle "$MODE" \
     > "$OUT/oracle-$MODE.txt" 2> "$OUT/oracle-$MODE.err"
 
@@ -72,7 +72,7 @@ echo "PASS intentional divergence [unreadable artifact]"
 
 # Regression: a background child with redirected stdio must release the
 # captured pipes immediately; it must not hold them via duplicate descriptors.
-"$A/bin/w4_sys_test" daemon-fds > "$OUT/ada-daemon-fds.txt" 2>&1
+"$A/bin/sys_test" daemon-fds > "$OUT/ada-daemon-fds.txt" 2>&1
 python3 "$T/../../tools/golden_oracle.py" sys_oracle daemon-fds \
   > "$OUT/oracle-daemon-fds.txt" 2>&1
 python3 -c 'import pathlib, sys
@@ -100,7 +100,7 @@ for SIDE in ada oracle; do
   chmod 0600 /var/omnid/tmp/iked-validate.conf
   chown _omnid:_omnid /var/omnid/tmp/iked-validate.conf
   if [ "$SIDE" = ada ]; then
-    "$A/bin/w4_sys_test" iked-root-write > "$OUT/ada-iked-root.txt" 2>&1
+    "$A/bin/sys_test" iked-root-write > "$OUT/ada-iked-root.txt" 2>&1
   else
     python3 "$T/../../tools/golden_oracle.py" sys_oracle iked-root-write \
       > "$OUT/oracle-iked-root.txt" 2>&1

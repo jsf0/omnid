@@ -3,7 +3,7 @@
 # Format: "### <label>" starts a case; the input is every line up to
 # a line that is exactly "@@@", joined with LF.  A trailing LF is
 # appended to the joined input UNLESS the label ends with "!nonl".
-# Both readers (sys_oracle mode "toml" and w4_toml_test) parse this
+# Both readers (sys_oracle mode "toml" and toml_test) parse this
 # SAME file and print PARSE-OK<<< normalized render >>>OK or
 # PARSE-ERR<<< error text >>>ERR; run_toml.sh byte-diffs the two.
 #

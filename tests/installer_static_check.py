@@ -8,6 +8,7 @@ required = [
     'rebuild_child_tree /etc/omnid _omnid:_omnid "$_install_work/etc.check"',
     '_install_work=$(mktemp -d /tmp/omnid-install.XXXXXX)',
     'python3 tools/install_unbound_anchor.py /var/unbound/db/root.key _unbound',
+    'pkg_add python || {',
     'resolv.conf.seed resolv.conf bgpd.conf',
     'trap rollback_on_exit EXIT',
     'rcctl check omnid',
@@ -24,6 +25,7 @@ forbidden = [
     '/tmp/omnid-install-etc.check',
     'chown _unbound:_unbound /var/unbound/db/root.key',
     'unbound-anchor -a /var/unbound/db/root.key',
+    'pkg_add python3',
 ]
 present = [x for x in forbidden if x in install]
 if missing or present:

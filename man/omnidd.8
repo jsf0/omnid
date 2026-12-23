@@ -1,4 +1,4 @@
-.Dd $Mdocdate: November 11 2026$
+.Dd $Mdocdate: December 22 2026$
 .Dt OMNIDD 8
 .Os
 .Sh NAME
@@ -132,7 +132,11 @@ In-flight transaction journals.
 .It Pa /var/omnid/pending.json
 Commit-confirm deadline (survives restarts).
 .It Pa /var/omnid/sock
-Root-only control socket (the CLI's transport).
+Root-only daemon socket (the CLI's transport).
+.It Pa /var/omnid-control/sock
+Authenticated control-listener socket.
+.It Pa /var/omnid-control/token
+Root-only control authentication token.
 .It Pa /var/omnid/artifacts/
 Generated per-daemon configs; the
 .Pa /etc

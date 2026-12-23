@@ -85,7 +85,7 @@ run_side() {
     W4_WATCHER_LOG="$log" \
       "$GOLDEN_REAL_DIR/sys_oracle" watcher "$root" &
   else
-    "$A/bin/w4_watcher_test" "$root" "$log" &
+    "$A/bin/watcher_test" "$root" "$log" &
   fi
   wpid=$!
   $driver "$root"

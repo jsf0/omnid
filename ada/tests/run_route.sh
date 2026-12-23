@@ -27,7 +27,7 @@ mkdir -p "$OROOT/routes" "$OROOT/ifaces" "$AROOT/routes" "$AROOT/ifaces"
 
 python3 "$T/../../tools/golden_oracle.py" sys_oracle route "$OROOT" \
   > "$OUT/oracle-route.txt" 2> "$OUT/oracle-route.err"
-"$A/bin/w4_route_test" "$AROOT" \
+"$A/bin/route_test" "$AROOT" \
   > "$OUT/ada-route.txt" 2> "$OUT/ada-route.err"
 
 if [ ! -s "$OUT/oracle-route.txt" ]; then

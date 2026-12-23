@@ -5,6 +5,8 @@ file describes the desired state. Each change is validated, applied, and
 verified before it is committed; if anything fails, omnid restores a verified
 working configuration automatically.
 
+Source: https://github.com/jsf0/omnid
+
 ## What it manages
 
 - Firewall rules and NAT
@@ -18,14 +20,26 @@ working configuration automatically.
 
 ## Install
 
-Run the installer as root on the OpenBSD target:
+The release validation target is OpenBSD 8.0 on amd64 with GNAT 16. Run the
+installer as root on the target:
 
 ```sh
 ./install.sh
 ```
 
-The build uses the Ada/GNAT toolchain. The installer also installs or checks
-`wireguard-tools`, which is needed to apply WireGuard secrets through files.
+Prerequisites are GNAT 16, Python 3, and `wireguard-tools` (`wg(8)`). The
+installer installs Python 3 and `wireguard-tools` when they are missing; GNAT
+must be installed first. Python is required by the anchor, history-retention,
+build, and control-client tools.
+
+If `unbound-anchor` cannot create the DNSSEC root anchor, installation stops
+with an error. For an explicitly offline installation, set
+`OMNID_ALLOW_OFFLINE_ANCHOR=1`; the installer then continues with a warning
+and DNSSEC commits will fail until an anchor is installed.
+
+The installer preserves the previous `/var/omnid` and `/etc/omnid` trees as
+`.install-backup.<pid>` directories for rollback. Review them after a
+successful upgrade and remove old backups when they are no longer needed.
 
 ## Quick start
 
@@ -61,10 +75,10 @@ omnid status
 ```
 
 For a risky change, arm a confirmation timer. Omnid reverts automatically if
-you do not confirm in time:
+you do not confirm within 120 seconds:
 
 ```sh
-omnid commit --confirm 5 --comment "risky change"
+omnid commit --confirm 120 --comment "risky change"
 omnid confirm
 ```
 
@@ -85,13 +99,16 @@ paths described in `DESIGN.md`.
 
 ## Safety model
 
-- Nothing becomes live until validation and verification succeed.
+- Changes are validated before apply and verified afterward; only a verified
+  transaction is committed.
 - Failed applies and verifies trigger a verified revert ladder.
 - Confirmation deadlines are stored on disk and survive SSH or daemon
   interruption.
 - A watcher detects drift and can repair it from the committed configuration.
-- Secret values are kept in root-only files under `/var/omnid/secrets/` and
-  referenced by name, rather than embedded in the configuration or history.
+- The managed secret store is preferred: secret values live in root-only
+  files under `/var/omnid/secrets/` and are referenced by name. Legacy/native
+  embedded keys and native credential files remain supported for
+  compatibility, but new configurations should prefer the secret store.
 
 ## Documentation
 
@@ -102,10 +119,11 @@ paths described in `DESIGN.md`.
 - `docs/IO-BOUNDARY.md` — privileged I/O boundary
 - `docs/GOLDEN-ORACLES.md` — regression replay and provenance
 - `man/` — operator and daemon manual pages
+- `LICENSE` — MIT license
 
 ## Tests
 
-Run the host core suites with Bash:
+Run the proved-core host suites with Bash:
 
 ```sh
 cd spark-core
@@ -114,11 +132,19 @@ for t in tests/run_*.sh; do
 done
 ```
 
-On the OpenBSD target, run the target battery as root:
+The Ada target battery contains 30 suites. Run it as root on OpenBSD:
 
 ```sh
 sh ada/tests/runall.sh
 ```
 
-See the two component READMEs for prerequisites, individual suites, and
-safety notes before running destructive target tests.
+A focused regression suite is also available:
+
+```sh
+sh ada/tests/run_regressions.sh
+```
+
+On non-OpenBSD hosts, that focused suite runs the portable Python/source and
+pure Ada checks and explicitly skips the OpenBSD runtime probes. See the
+component READMEs for prerequisites, individual suites, and safety notes
+before running destructive target tests.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 from pathlib import Path
 
-path = Path('/root/omnid/ada/src/omnid-sys.adb') if Path('/root/omnid/ada/src/omnid-sys.adb').exists() else Path(__file__).resolve().parents[1] / 'src/omnid-sys.adb'
+path = Path(__file__).resolve().parents[1] / 'src/omnid-sys.adb'
 text = path.read_text()
 old_read = 'Slot : constant Interfaces.Unsigned_64 := Tmpnew_Counter'
 old_write = 'Tmpnew_Counter := Slot + 1'

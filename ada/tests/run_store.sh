@@ -24,7 +24,7 @@ sh "$A/build_r1.sh" > "$OUT/ada-build.log" 2>&1 \
 PASS=0
 FAIL=0
 
-"$A/bin/w4_store_test" > "$OUT/ada-store.txt" 2> "$OUT/ada-store.err"
+"$A/bin/store_test" > "$OUT/ada-store.txt" 2> "$OUT/ada-store.err"
 python3 "$T/../../tools/golden_oracle.py" sys_oracle store \
   > "$OUT/oracle-store.txt" 2> "$OUT/oracle-store.err"
 

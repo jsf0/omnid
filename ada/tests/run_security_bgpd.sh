@@ -7,7 +7,7 @@ OUT="$T/out"
 mkdir -p "$OUT" "$A/bin" "$A/obj"
 cd "$A"
 gnatmake -D "$A/obj" -I"$A/src" -I"$A/../spark-core/src" \
-  -o "$A/bin/w4_bgpd_test" w4_bgpd_test.adb \
+  -o "$A/bin/bgpd_test" bgpd_test.adb \
   > "$OUT/security-bgpd-build.log" 2>&1 || {
     cat "$OUT/security-bgpd-build.log"; exit 1;
   }
@@ -24,7 +24,7 @@ awk 'BEGIN{s="";for(i=0;i<81;i++)s=s "a";print s}' > "$SEC/omnid-bgpd-pwlong"
 printf '\n' > "$SEC/omnid-bgpd-keyempty"
 rm -f "$SEC/omnid-bgpd-keymiss"
 rm -rf /tmp/omnid-security-bgpd
-"$A/bin/w4_bgpd_test" /tmp/omnid-security-bgpd > "$OUT/security-bgpd.txt" 2> "$OUT/security-bgpd.err" || true
+"$A/bin/bgpd_test" /tmp/omnid-security-bgpd > "$OUT/security-bgpd.txt" 2> "$OUT/security-bgpd.err" || true
 rm -f "$SEC"/omnid-bgpd-*
 python3 "$T/security_bgpd_check.py" "$OUT/security-bgpd.txt" && \
   ksh "$T/run_security_bgpd_retry.sh"

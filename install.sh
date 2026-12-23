@@ -14,7 +14,22 @@ prepare_artifact_path() {
 cd "$(dirname "$0")"
 . ./install-tree.sh
 
-# wg(8) (wireguard-tools) is omnid's ONE package dependency: it is the
+# Python 3 is required by the anchor, history-retention, build, and
+# control-client tools. OpenBSD base does not provide it.
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "Python 3 not found - installing (required by omnid tooling)"
+    pkg_add python || {
+        echo "ERROR: could not install Python 3."
+        echo "On an offline box, pkg_add python and re-run this installer."
+        exit 1
+    }
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "ERROR: Python 3 is required but is not available in PATH."
+    exit 1
+fi
+
+# wg(8) (wireguard-tools) is the other package dependency: it is the
 # only file-based way to apply WireGuard private keys/PSKs (wg(8)
 # reads them from 0600 files), keeping secrets out of ps(1)-visible
 # argv. There is no wg(8) in the base system.
@@ -55,7 +70,7 @@ done
 install -d -o _unbound -g _unbound -m 0755 /var/unbound/db
 python3 tools/install_unbound_anchor.py /var/unbound/db/root.key _unbound
 
-# W6.1: the daemon, CLI, and control listener are all-Ada. Keep one
+# The daemon, CLI, and control listener are all-Ada. Keep one
 # generation of the previously installed Ada defaults for recovery; legacy
 # rollback binaries are no longer built or installed. The root-only history
 # retention administrator uses the Python runtime already required here.
@@ -106,7 +121,7 @@ mkdir -p /var/omnid
 _install_work=$(mktemp -d /tmp/omnid-install.XXXXXX)
 chmod 0700 "$_install_work"
 
-# W6.1: retire the legacy rollback pair and the gNMI gateway from the
+# Retire the legacy rollback pair and the gNMI gateway from the
 # target, including upgrades where an older installer enabled the gateway.
 # Native SSH + omnid_control is the replacement automation path.
 rcctl disable omnidgnmi 2>/dev/null || true
@@ -134,7 +149,7 @@ mkdir -p /var/omnid-priv
 chown root:wheel /var/omnid-priv
 chmod 0700 /var/omnid-priv
 
-# v1.4.0/W5.3: authentication tokens are ROOT ownership islands, normalized
+# Authentication tokens are ROOT ownership islands, normalized
 # AFTER the recursive chown above.  The new control socket and token live in
 # a root-owned sibling of /var/omnid, not below it: the _omnid child can write
 # /var/omnid and could otherwise rename a socket/directory and harvest the
@@ -485,9 +500,13 @@ if [ "$_ready" != 1 ]; then
     exit 1
 fi
 python3 /usr/local/libexec/omnid/history-retention --help >/dev/null
+if [ ! -f /var/unbound/db/root.key ]; then
+    echo "WARNING: DNSSEC root anchor is not installed; [unbound] dnssec"
+    echo "commits will fail until unbound-anchor can run or the installer is re-run."
+fi
 rm -rf -- "$_install_work"
 _install_work=''
 trap '' EXIT
-echo "installed: all-Ada omnidd daemon + omnid client + omnid_control listener (W6.1; Ada-only)"
+echo "installed: all-Ada omnidd daemon + omnid client + omnid_control listener (Ada-only)"
 echo "rollback: previous Ada defaults at *.previous"
 echo "start with: omnid status"

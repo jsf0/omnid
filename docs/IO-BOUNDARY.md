@@ -15,7 +15,7 @@ The production rule is that OS-facing Ada code exchanges **owned, admitted value
 - directory enumeration uses the pinned OpenBSD `getdents` layout and then opens candidate files to verify regular type, effective-UID ownership, link count, size, and inode;
 - secret listings and WAL recovery reject an invalid entry instead of silently treating it as an empty store. Temporary cleanup deletes only admitted temporary names; deleting a symlink removes the link, never its target.
 
-`Omnid.Boundary.Directory_Entries` proves the name/action policy. The syscalls, descriptor lifetime, fsync/rename behavior, and OpenBSD ABI are adapter obligations and are exercised on r1. A same-UID process that can already modify a private managed tree is not a separate privilege boundary; the protection here is against pathname confusion, non-managed UIDs, and accidental trust of filesystem shape.
+`Omnid.Boundary.Directory_Entries` proves the name/action policy. The syscalls, descriptor lifetime, fsync/rename behavior, and OpenBSD ABI are adapter obligations and are exercised on the OpenBSD target. A same-UID process that can already modify a private managed tree is not a separate privilege boundary; the protection here is against pathname confusion, non-managed UIDs, and accidental trust of filesystem shape.
 
 Watcher descriptors use the same no-follow traversal and retain the verified regular file for kqueue monitoring. Bootstrap ownership changes use `Chown_Exec` with exact SPARK-admitted `chown` plans for the managed tree, IKED artifact, and legacy GNMI token; `Daemon` no longer passes a caller-selected owner/path directly to `Sys.Run`.
 

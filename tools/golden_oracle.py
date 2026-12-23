@@ -40,6 +40,10 @@ def normalized_args():
         return [file_hash(args[0]), "<output-file>"]
     if program == "sha256_ref":
         return [file_hash(a) if Path(a).is_file() else a for a in args]
+    if program == "omnid" and args and args[0] == "load":
+        return [args[0], file_hash(args[1]), *args[2:]]
+    if program == "sys_oracle" and args and args[0] in {"rpc", "toml"}:
+        return [args[0], *(file_hash(a) if Path(a).is_file() else a for a in args[1:])]
     return args
 
 

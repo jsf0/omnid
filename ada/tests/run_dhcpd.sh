@@ -21,7 +21,7 @@ mkdir -p "$OROOT" "$AROOT"
 
 python3 "$T/../../tools/golden_oracle.py" sys_oracle dhcpd "$OROOT" \
   > "$OUT/oracle-dhcpd.txt" 2> "$OUT/oracle-dhcpd.err"
-"$A/bin/w4_dhcpd_test" "$AROOT" \
+"$A/bin/dhcpd_test" "$AROOT" \
   > "$OUT/ada-dhcpd.txt" 2> "$OUT/ada-dhcpd.err"
 
 if [ ! -s "$OUT/oracle-dhcpd.txt" ] || [ ! -s "$OUT/ada-dhcpd.txt" ]; then

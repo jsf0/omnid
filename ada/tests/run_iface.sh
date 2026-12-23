@@ -34,7 +34,7 @@ seed_samples() {
 
   printf 'lo1: flags=2008049<UP,LOOPBACK,RUNNING,MULTICAST,LRO> mtu 8000\012\011index 6 priority 0 llprio 3\012\011groups: lo\012\011description: omnid test iface\012\011inet 127.0.1.1 netmask 0xffffffff\012\011inet 127.0.1.2 netmask 0xffffff00\012' > "$R/samples/sample.txt"
 
-  printf 'vio0: flags=6808843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST,AUTOCONF4,LRO> mtu 1500\012\011inet 45.77.111.139 netmask 0xfffffe00 broadcast 45.77.111.255\012' > "$R/samples/vio.txt"
+  printf 'vio0: flags=6808843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST,AUTOCONF4,LRO> mtu 1500\012\011inet 192.0.2.139 netmask 0xfffffe00 broadcast 192.0.2.255\012' > "$R/samples/vio.txt"
 
   printf 'athn0: flags=8943<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST,AUTOCONF4> mtu 1500\012\011index 4 priority 4 llprio 3\012\011media: IEEE802.11 autoselect mode 11n hostap\012\011status: active\012\011ieee80211: nwid AccessPointName chan 1  wpakey wpaprotos wpa2\012\011inet 192.168.2.1 netmask 0xffffff00 broadcast 192.168.2.255\012' > "$R/samples/wlan.txt"
 
@@ -108,7 +108,7 @@ rm -f "$SEC/omnid-if-miss"
 
 W4_SVC_ROOT="$OROOT" python3 "$T/../../tools/golden_oracle.py" sys_oracle iface "$OROOT" \
   > "$OUT/oracle-iface.txt" 2> "$OUT/oracle-iface.err"
-"$A/bin/w4_iface_test" "$AROOT" \
+"$A/bin/iface_test" "$AROOT" \
   > "$OUT/ada-iface.txt" 2> "$OUT/ada-iface.err"
 
 #  the fixtures are done being read either way

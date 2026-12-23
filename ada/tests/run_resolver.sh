@@ -28,7 +28,7 @@ mkdir -p "$OROOT" "$AROOT"
 
 python3 "$T/../../tools/golden_oracle.py" sys_oracle resolver "$OROOT" \
   > "$OUT/oracle-resolver.txt" 2> "$OUT/oracle-resolver.err"
-"$A/bin/w4_resolver_test" "$AROOT" \
+"$A/bin/resolver_test" "$AROOT" \
   > "$OUT/ada-resolver.txt" 2> "$OUT/ada-resolver.err"
 
 if [ ! -s "$OUT/oracle-resolver.txt" ]; then

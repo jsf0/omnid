@@ -1,4 +1,4 @@
-.Dd $Mdocdate: November 11 2026$
+.Dd $Mdocdate: December 22 2026$
 .Dt OMNID 8
 .Os
 .Sh NAME
@@ -196,7 +196,7 @@ re-deploys the committed configuration and verifies the repair.
 (also
 .Fl q )
 is the cron shape: silent with exit 0 when clean, full report with
-exit 1 on drift, and a short report with exit 0 when a repair was
+exit 1 on drift, and the same full report with exit 0 when a repair was
 performed.
 .It Cm secret Cm set Ar name
 Store a secret (read from stdin, never argv or shell history) as a
@@ -210,7 +210,7 @@ referenced from the configuration by
 .Ic md5_password_file
 or
 .Ic psk_file .
-Maximum size 4096 bytes.
+Maximum size 4096 bytes. Empty or whitespace-only content is rejected.
 .It Cm secret Cm ls
 List stored secret names (never values).
 .It Cm secret Cm rm Ar name

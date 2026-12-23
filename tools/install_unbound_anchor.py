@@ -93,10 +93,13 @@ def main():
     try:
         if generated:
             generator = shutil.which("unbound-anchor")
+            offline = os.environ.get("OMNID_ALLOW_OFFLINE_ANCHOR") == "1"
             if generator is None:
-                os.unlink(stage)
-                print("WARNING: unbound-anchor not found; DNSSEC commits will fail until re-run")
-                return 0
+                if offline:
+                    print("WARNING: unbound-anchor not found; continuing in explicit offline mode")
+                    print("DNSSEC commits will fail until the anchor is installed.")
+                    return 0
+                abort("unbound-anchor not found; install it or set OMNID_ALLOW_OFFLINE_ANCHOR=1 for offline installation")
             try:
                 result = subprocess.run(
                     [generator, "-a", stage], timeout=GENERATOR_TIMEOUT_SECS, check=False
@@ -104,10 +107,11 @@ def main():
             except subprocess.TimeoutExpired:
                 result = None
             if result is None or result.returncode != 0:
-                os.unlink(stage)
-                print("WARNING: unbound-anchor failed (offline box?); [unbound] dnssec")
-                print("commits will fail until this installer is re-run with network.")
-                return 0
+                if offline:
+                    print("WARNING: unbound-anchor failed; continuing in explicit offline mode")
+                    print("DNSSEC commits will fail until the anchor is installed.")
+                    return 0
+                abort("unbound-anchor failed; install it, restore network access, or set OMNID_ALLOW_OFFLINE_ANCHOR=1 for offline installation")
         else:
             fd = os.open(stage, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
             try:

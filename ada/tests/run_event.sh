@@ -24,7 +24,7 @@ OMNID_EVENT_LOG="$OROOT/log/events.jsonl" \
   python3 "$T/../../tools/golden_oracle.py" sys_oracle event "$OROOT" \
   > "$OUT/oracle-event.txt" 2> "$OUT/oracle-event.err"
 OMNID_EVENT_LOG="$AROOT/log/events.jsonl" \
-  "$A/bin/w4_event_test" "$AROOT" \
+  "$A/bin/event_test" "$AROOT" \
   > "$OUT/ada-event.txt" 2> "$OUT/ada-event.err"
 
 if [ ! -s "$OUT/oracle-event.txt" ] || [ ! -s "$OUT/ada-event.txt" ]; then

@@ -9,14 +9,16 @@ are proved with GNATprove and tested with checked-in golden inputs and outputs.
 From this directory:
 
 ```sh
-alr -n with gnatprove
-alr -n gnatprove --level=3 -j16 --timeout=120
+alr -n gnatprove --level=3 -j16 --timeout=120 --checks-as-errors
 alr -n build
 ```
 
-The first command may download the GNATprove toolchain. Every core package
-must be referenced by `src/omnid_core.adb`; otherwise GNATprove can silently
-omit it from the analyzed closure.
+GNATprove is declared in `alire.toml`; no separate `alr with` bootstrap is
+needed. After proving, inspect `obj/development/gnatprove/gnatprove.out` and
+require the expected units, totals, and zero unproved checks. Every core
+package must be referenced by `src/omnid_core.adb`; otherwise GNATprove can
+silently omit it from the analyzed closure. Python 3 is required by the
+repository's test and installation tooling.
 
 ## Test
 

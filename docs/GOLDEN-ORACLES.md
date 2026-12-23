@@ -15,8 +15,9 @@ historical references; the current tree does not need a second build system.
 - `ada/tests/golden/watcher-*.txt` — four raw watcher transcripts.
 
 `tools/golden_oracle.py` replays these entries. A missing key exits 97 with a
-diagnostic, so changed inputs cannot silently pass. File-input keys use content
-hashes where temporary paths are intentionally unstable. Binary output is
+diagnostic, so changed inputs cannot silently pass. CLI `load` inputs and the
+RPC/TOML corpus inputs use content hashes, making replay independent of the
+checkout path; fixture directory arguments remain unchanged. Binary output is
 base64-encoded in JSON rather than passing through UTF-8 or shell variables.
 
 ## Reproduce the tests

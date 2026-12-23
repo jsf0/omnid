@@ -20,7 +20,7 @@ mkdir -p "$OROOT" "$AROOT"
 
 python3 "$T/../../tools/golden_oracle.py" sys_oracle unbound "$OROOT" \
   > "$OUT/oracle-unbound.txt" 2> "$OUT/oracle-unbound.err"
-"$A/bin/w4_unbound_test" "$AROOT" \
+"$A/bin/unbound_test" "$AROOT" \
   > "$OUT/ada-unbound.txt" 2> "$OUT/ada-unbound.err"
 
 if [ ! -s "$OUT/oracle-unbound.txt" ] || [ ! -s "$OUT/ada-unbound.txt" ]; then

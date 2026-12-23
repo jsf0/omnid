@@ -10,7 +10,7 @@
 --
 --  Every format rule below was probe-pinned against the verbatim
 --  Rust oracle (ada/tests/sys_oracle, mode "toml"); the corpus in
---  w4_toml_test.adb re-derives the same cases and the differential
+--  toml_test.adb re-derives the same cases and the differential
 --  (run_toml.sh) keeps them byte-identical.
 --
 --  The parse direction (toml::from_str parity incl. error texts) is

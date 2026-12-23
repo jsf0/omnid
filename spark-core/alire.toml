@@ -1,10 +1,12 @@
 name = "omnid_core"
-description = "Shiny new project"
-version = "0.1.0-dev"
+description = "Proved SPARK core for omnid"
+version = "2.1.0"
 
-authors = ["Your Name"]
-maintainers = ["Your Name <example@example.com>"]
-maintainers-logins = ["github-username"]
+authors = ["Joseph <83840578+jsf0@users.noreply.github.com>"]
+maintainers = ["Joseph <83840578+jsf0@users.noreply.github.com>"]
+maintainers-logins = ["jsf0"]
+website = "https://github.com/jsf0/omnid"
+licenses = "MIT"
 
 executables = ["omnid_core"]
 [[depends-on]]

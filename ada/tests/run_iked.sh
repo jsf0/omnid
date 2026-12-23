@@ -38,7 +38,7 @@ rm -f "$SEC/omnid-iked-missing"
 
 python3 "$T/../../tools/golden_oracle.py" sys_oracle iked "$OROOT" \
   > "$OUT/oracle-iked.txt" 2> "$OUT/oracle-iked.err"
-"$A/bin/w4_iked_test" "$AROOT" \
+"$A/bin/iked_test" "$AROOT" \
   > "$OUT/ada-iked.txt" 2> "$OUT/ada-iked.err"
 
 #  the fixtures are done being read either way

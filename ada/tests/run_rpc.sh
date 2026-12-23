@@ -10,12 +10,12 @@ mkdir -p "$OUT"
 
 echo "== building Ada RPC harness (GNAT 16)"
 (cd "$A" && gnatmake -D "$A/obj" -I"$A/src" -I"$A/../spark-core/src" \
-  -o "$A/bin/w4_rpc_test" w4_rpc_test.adb) > "$OUT/ada-rpc-build.log" 2>&1 \
+  -o "$A/bin/rpc_test" rpc_test.adb) > "$OUT/ada-rpc-build.log" 2>&1 \
   || { echo "Ada build FAILED:"; cat "$OUT/ada-rpc-build.log"; exit 1; }
 
 python3 "$T/../../tools/golden_oracle.py" sys_oracle rpc \
   "$T/rpc_corpus.txt" "$T/rpc_invalid_corpus.txt" > "$OUT/oracle-rpc.txt"
-"$A/bin/w4_rpc_test" "$T/rpc_corpus.txt" "$T/rpc_invalid_corpus.txt" \
+"$A/bin/rpc_test" "$T/rpc_corpus.txt" "$T/rpc_invalid_corpus.txt" \
   > "$OUT/ada-rpc.txt" 2> "$OUT/ada-rpc.err"
 
 if diff -u "$OUT/oracle-rpc.txt" "$OUT/ada-rpc.txt" > "$OUT/diff-rpc.txt"; then
@@ -28,10 +28,10 @@ else
 fi
 
 (cd "$A" && gnatmake -D "$A/obj" -I"$A/src" -I"$A/../spark-core/src" \
-  -o "$A/bin/w4_privops_test" w4_privops_test.adb) \
+  -o "$A/bin/privops_test" privops_test.adb) \
   > "$OUT/ada-privops-build.log" 2>&1 \
   || { echo "FAIL privops build"; cat "$OUT/ada-privops-build.log"; exit 1; }
-"$A/bin/w4_privops_test" > "$OUT/ada-privops.txt" 2> "$OUT/ada-privops.err"
+"$A/bin/privops_test" > "$OUT/ada-privops.txt" 2> "$OUT/ada-privops.err"
 printf 'bootstrap=TRUE, 666, 666\nping=TRUE\nbundle.sysctl=TRUE,TRUE,1\n' \
   > "$OUT/expected-privops.txt"
 if diff -u "$OUT/expected-privops.txt" "$OUT/ada-privops.txt" \

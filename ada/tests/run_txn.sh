@@ -39,7 +39,7 @@ OMNID_EVENT_LOG="$OROOT/log/events.jsonl" \
 TXN_CHECK_CORPUS="$T/txn_corpus.txt" \
 TXN_SPARK_TESTS="$R/spark-core/tests" \
 OMNID_EVENT_LOG="$AROOT/log/events.jsonl" \
-  "$A/bin/w4_txn_test" "$AROOT" "$T/txn_corpus.txt" \
+  "$A/bin/txn_test" "$AROOT" "$T/txn_corpus.txt" \
      "$R/spark-core/tests" \
   > "$OUT/ada-txn.txt" 2> "$OUT/ada-txn.err"
 

@@ -1,4 +1,4 @@
-# omnid — design (v1.0)
+# omnid — design
 
 A transactional, unified control plane for OpenBSD: one canonical config
 file, atomic works-or-reverts commits, health-verified applies, verified
@@ -8,7 +8,7 @@ routes, WireGuard, the DHCP server, the DNS forwarder, kernel sysctls,
 and the box resolver, and OpenSSH-style privilege separation.
 `mgd`-shaped, built on OpenBSD primitives.
 
-## The five requirements (from the product discussion, Nov 2026)
+## Design requirements
 
 1. **No config drift.** One canonical TOML file is the only source of
    truth; per-daemon configs are generated artifacts (banner, atomic
@@ -85,7 +85,9 @@ and the box resolver, and OpenSSH-style privilege separation.
 /var/omnid/wal/                 in-flight transaction journals
 /var/omnid/pending.json         commit-confirm deadline (survives restarts)
 /var/omnid/state.json           txn id + combined state hash + hashed universe
-/var/omnid/sock                 root-only Unix socket (0600)
+/var/omnid/sock                 root-only daemon Unix socket (0600)
+/var/omnid-control/sock         authenticated control-listener socket (0600)
+/var/omnid-control/token        root-only control authentication token (0600)
 ```
 
 **v0.2 design fix — committed blob vs canonical mirror:** in v0.1 the
@@ -233,7 +235,7 @@ slicing, offset advancement, or event consumption; invalid writes return zero
 rather than advancing. `Kevent_Add` passes an aliased local record, and
 `Kevent_Read` bounds both the requested and returned counts by the actual
 four-event array. Fixed-layout syscalls remain in `Omnid.Csys`; their target
-layouts are checked by the r1 C ABI probe and are not mislabeled SPARK-proved.
+layouts are checked by the target C ABI probe and are not mislabeled SPARK-proved.
 The kernel's data truth and libc behavior remain external assumptions backed
 by those probes, real-I/O controls, differentials, and ktrace.
 
@@ -334,7 +336,7 @@ routes -> pf -> dhcpd** (v0.4).
   regeneration AND, for live radios, the parsed ieee80211 state
   (nwid/chan/mode/hostap, wpakey by presence). Keyword order is the
   source-verified v0.6 sequence (nwid before wpakey, media before
-  mode). netstart facts, all VM-verified on the target: lines are
+  mode). netstart facts, all verified on the target: lines are
   split on RAW whitespace with no quote processing (nwids with
   spaces are rejected at model check, as are leading-dash nwids —
   the apply path refuses dash-prefixed tokens); comment lines are
@@ -369,7 +371,7 @@ routes -> pf -> dhcpd** (v0.4).
   validate pre-commit (and validate must omit interfaces the
   interfaces adapter will create later in the same commit, checking
   them itself instead). unbound's SIGHUP is NOT a config reload
-  (VM-verified: a port change survives SIGHUP), so changes are stop +
+  (target-verified: a port change survives SIGHUP), so changes are stop +
   start; unchanged re-deploys never bounce DNS. `listen` entries are
   emitted as interface NAMES (unbound binds their addresses at
   start — renumbering an interface therefore needs a restart, which
@@ -430,7 +432,7 @@ routes -> pf -> dhcpd** (v0.4).
   typed-to-typed config change on a RUNNING daemon is a SIGHUP
   **reload**, not a restart: bgpd re-reads
   /etc/bgpd.conf and soft-reconfigures without dropping established
-  sessions (VM-verified: all four bgpd PIDs survive the HUP; an
+  sessions (target-verified: all four bgpd PIDs survive the HUP; an
   `omnid audit --fix` after a hand-edit reloads too, still without a
   restart). Managed: router_id, local_as, fib_update, neighbors
   (remote/remote_as/description/multihop/local_address, and
@@ -702,7 +704,7 @@ OpenBSD exposes any process's argv to every local user via ps(1)
 (there is no kern.ps_argsopen — that is FreeBSD — and no per-process
 argv hiding). The old apply path (`ifconfig wgX wgkey <key>`) put the
 wg private key, PSKs — and separately the wireless wpakey — in
-ps(1)-readable argv of a root process; a probe user on the target VM
+ps(1)-readable argv of a root process; a probe user on the target
 captured a root process's argv this way. The fix:
 
 - Apply through wg(8): `wg set <if> private-key <file>` and
@@ -715,7 +717,7 @@ captured a root process's argv this way. The fix:
   exec returns; crashes are covered by sweeps at deploy start and in
   crash recovery.
 - wg(8) does not self-pledge and runs on the parent's inherited
-  promise set (VM-verified under the exact parent pledge+unveil);
+  promise set (target-verified under the exact parent pledge+unveil);
   /usr/local/bin/wg is unveiled "rx".
 - Per-peer `wg set`, not `setconf`: a peer the request does not
   mention is untouched, preserving managed-subset semantics
@@ -947,7 +949,7 @@ they are never rediscovered)
   unbound DAEMON does not self-pledge — it runs directly on the
   parent's set, chrooted to /var/unbound (unveil r), dropped to
   `_unbound` (id/getpw), like dhcpd. Its SIGHUP is NOT a config
-  reload (VM-verified: a port change survives SIGHUP) — config
+  reload (target-verified: a port change survives SIGHUP) — config
   changes need stop + start. checkconf even resolves `interface:`
   names via getaddrinfo, which makes it a better validator than
   expected — but means configtest variants must omit interfaces that
@@ -984,7 +986,7 @@ they are never rediscovered)
   converges the committed config (including service restarts)
   before the base daemons start at boot.
 
-## route(8) traps (all ktrace/VM-verified, v0.4.1)
+## route(8) traps (all ktrace/target-verified, v0.4.1)
 
 - `-net X/32` is rejected ("netmask missing") — /32 destinations must
   use the `-host` form in add, get AND delete.

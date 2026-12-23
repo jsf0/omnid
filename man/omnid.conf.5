@@ -1,4 +1,4 @@
-.Dd $Mdocdate: December 12 2026$
+.Dd $Mdocdate: December 22 2026$
 .Dt OMNID.CONF 5
 .Os
 .Sh NAME
@@ -28,15 +28,16 @@ a section with
 .Ic enabled = false
 means its config artifact is managed but the daemon is kept
 stopped.
-Secrets never appear in the file: key material lives in the managed
-secret store
-.Pa ( /var/omnid/secrets ,
+The managed secret store is preferred: key material lives in root-only
+files under
+.Pa /var/omnid/secrets ,
 populated by
-.Ic omnid secret set )
+.Ic omnid secret set ,
 and is referenced by
 .Ic *_file
-keys, so the config blob and the transaction history carry paths,
-not keys.
+keys, so the config blob and transaction history carry paths, not keys.
+Legacy and native embedded keys and native credential files remain supported
+for compatibility; new configurations should prefer the secret store.
 .Sh SECTIONS
 .Ss [management]
 Injected ahead of every operator firewall rule: an
@@ -212,7 +213,10 @@ or, with DNS-over-TLS,
 so the certificate is validated),
 .Ic dnssec
 (validate answers; the root trust anchor is seeded by
-.Pa install.sh ) ,
+.Pa install.sh .
+If generation is unavailable, installation requires an explicit
+.Ev OMNID_ALLOW_OFFLINE_ANCHOR=1
+offline mode and reports that DNSSEC commits will fail until an anchor exists) ,
 and
 .Ic records
 (static A records keyed by FQDN; the zone becomes a fully

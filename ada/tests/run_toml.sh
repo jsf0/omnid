@@ -17,7 +17,7 @@ sh "$A/build_r1.sh" > "$OUT/ada-build.log" 2>&1 \
 
 python3 "$T/../../tools/golden_oracle.py" sys_oracle toml "$T/toml_corpus.txt" \
   > "$OUT/oracle-toml.txt" 2> "$OUT/oracle-toml.err"
-"$A/bin/w4_toml_test" "$T/toml_corpus.txt" \
+"$A/bin/toml_test" "$T/toml_corpus.txt" \
   > "$OUT/ada-toml.txt" 2> "$OUT/ada-toml.err"
 
 if [ ! -s "$OUT/oracle-toml.txt" ] || [ ! -s "$OUT/ada-toml.txt" ]; then

@@ -1,7 +1,7 @@
 --  Omnid.Toml (body) — the to_string_pretty byte-parity renderer.
 --
 --  All rules below are ORACLE-PINNED (toml 0.8.23 / toml_edit
---  0.22.27; probes 2026-12-06; corpus in w4_toml_test.adb):
+--  0.22.27; probes 2026-12-06; corpus in toml_test.adb):
 --
 --  * blocks: struct fields in DECLARATION order, scalars before
 --    sub-tables; BTreeMap keys sorted; EVERY map/struct table gets

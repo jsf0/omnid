@@ -3,6 +3,7 @@
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HELPER="$ROOT/tools/install_unbound_anchor.py"
+PYTHON=$(command -v python3)
 FIX=/var/tmp/omnid-unbound-anchor-regression
 MOCK="$FIX/mock-bin"
 PASS=0
@@ -17,7 +18,7 @@ if [ ! -f "$HELPER" ]; then
   exit 1
 fi
 rm -rf -- "$FIX"
-mkdir -p "$FIX/mock-bin"
+mkdir -p "$FIX/mock-bin" "$FIX/empty-bin"
 cat > "$MOCK/unbound-anchor" <<'EOF'
 #!/bin/ksh
 [ "$1" = "-a" ] || exit 2
@@ -27,6 +28,9 @@ chmod 0755 "$MOCK/unbound-anchor"
 run_helper() {
   PATH="$MOCK:/usr/bin:/usr/sbin:/bin:/sbin:/usr/local/bin" \
     python3 "$HELPER" "$FIX/service/db/root.key" _unbound
+}
+run_helper_without_generator() {
+  PATH="$FIX/empty-bin" "$PYTHON" "$HELPER" "$FIX/service/db/root.key" _unbound
 }
 reset_tree() {
   rm -rf -- "$FIX/service"
@@ -107,6 +111,22 @@ if run_helper && [ "$(cat "$FIX/service/db/root.key")" = "; synthetic RFC5011 an
   pass "missing anchor is generated into staging and atomically installed"
 else
   fail "missing-anchor generation control"
+fi
+
+# Missing generator fails closed unless offline operation is explicit.
+reset_tree
+if ! run_helper_without_generator >/dev/null 2>&1 \
+   && [ ! -e "$FIX/service/db/root.key" ]; then
+  pass "missing generator fails closed by default"
+else
+  fail "missing generator default boundary"
+fi
+reset_tree
+OMNID_ALLOW_OFFLINE_ANCHOR=1 run_helper_without_generator >/dev/null 2>&1
+if [ "$?" -eq 0 ] && [ ! -e "$FIX/service/db/root.key" ]; then
+  pass "explicit offline mode permits installation without an anchor"
+else
+  fail "explicit offline mode boundary"
 fi
 
 printf 'unbound-anchor-regression PASS=%d FAIL=%d\n' "$PASS" "$FAIL"

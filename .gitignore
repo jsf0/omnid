@@ -1,3 +1,8 @@
 __pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+tests/out/
 spark-core/tests/corpus-ct/
 spark-core/tests/out-*/
